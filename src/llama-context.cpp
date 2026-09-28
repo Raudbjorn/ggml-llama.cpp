@@ -300,6 +300,20 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// --prefetch-experts-slots and --prefetch-weights-slots share one set of staging slots: the larger
+// count wins and the kinds combine
+static void llama_sched_set_prefetch(ggml_backend_sched_t sched, const llama_cparams & cparams) {
+    uint32_t kinds = 0;
+    const int expert_slots = cparams.moe_cache_size > 0 ? 0 : cparams.prefetch_experts_slots;
+    if (expert_slots >= 2) {
+        kinds |= GGML_SCHED_PREFETCH_EXPERTS;
+    }
+    if (cparams.prefetch_weights_slots >= 2) {
+        kinds |= GGML_SCHED_PREFETCH_DENSE;
+    }
+    ggml_backend_sched_set_prefetch(sched, std::max(expert_slots, cparams.prefetch_weights_slots), kinds);
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -558,6 +572,7 @@ llama_context::llama_context(
     cparams.moe_cache_size         = params.moe_cache_size;
     cparams.moe_cache_cpu_share    = params.moe_cache_cpu_share;
     cparams.prefetch_experts_slots = params.prefetch_experts_slots;
+    cparams.prefetch_weights_slots = params.prefetch_weights_slots;
     cparams.sched_async_cpu        = params.sched_async_cpu;
     cparams.moe_spec_router_k      = params.moe_spec_router_k > 0 ? (uint32_t) params.moe_spec_router_k : 0;
 
@@ -1103,8 +1118,7 @@ void llama_context::sched_new(const sched_params & params) {
             moe_cache_eligible ? moe_cache_requested : "off");
 
     ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
-    ggml_backend_sched_set_prefetch_experts_slots(
-            sched.get(), cparams.moe_cache_size > 0 ? 0 : cparams.prefetch_experts_slots);
+    llama_sched_set_prefetch(sched.get(), cparams);
 
     // cparams.sched_async_cpu is what runs (llama_get_sched_async_cpu): the graph pins the expert
     // merge only for the worker, and an eval callback keeps every split off it
@@ -5283,6 +5297,7 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.sched_async_cpu             =*/ false,
         /*.prefetch_experts_slots      =*/ 0,
+        /*.prefetch_weights_slots      =*/ 0,
         /*.moe_spec_router_k           =*/ 0,
         /*.samplers                    =*/ nullptr,
         /*.n_samplers                  =*/ 0,

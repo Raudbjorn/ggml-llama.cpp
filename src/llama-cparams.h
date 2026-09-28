@@ -66,6 +66,7 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
     uint32_t moe_spec_router_k = 0; // llama-moe-trace diagnostic, see llama_context_params
+    int prefetch_weights_slots = 0; // --prefetch-weights-slots: dense weight H2D staging slots (0 = off, >=2 enables; shares slots with the experts count)
     int prefetch_experts_slots = 0; // --prefetch-experts-slots: MoE expert H2D staging slots (0 = off, >=2 enables full-tensor lookahead prefetch; capped at 4)
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer

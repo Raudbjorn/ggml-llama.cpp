@@ -459,6 +459,11 @@ extern "C" {
         // backend with a private stream (SYCL on Level Zero v1); elsewhere it stays off.
         int prefetch_experts_slots;  // set via llama_context_default_params() / llama_context_from_params
 
+        // --prefetch-weights-slots: the same lookahead prefetch for host-resident dense weights that an op
+        // offloaded to the device consumes (dense models on partial offload, prefill). Shares the staging
+        // slots with prefetch_experts_slots; the larger count wins. 0 = off.
+        int prefetch_weights_slots;
+
         // [EXPERIMENTAL] diagnostic for llama-moe-trace: where the architecture supports it (qwen3moe,
         // qwen35moe), every MoE layer also evaluates its router on the layer input before attention and
         // exposes the top k ids as "ffn_moe_spec_topk-<il>" to the eval callback. Nothing consumes them,
