@@ -369,6 +369,19 @@ extern "C" {
     //                  memory when the weights are mmap-backed. Capped at GGML_SCHED_MAX_PREFETCH_SLOTS.
     GGML_API void                 ggml_backend_sched_set_prefetch_experts_slots(ggml_backend_sched_t sched, int slots);
 
+    // Kinds of host-resident weights ggml_backend_sched_set_prefetch() stages (bitmask)
+    #define GGML_SCHED_PREFETCH_EXPERTS 1u // MUL_MAT_ID weights, whole tensor, when the ubatch routes at least 2*n_expert ids
+    #define GGML_SCHED_PREFETCH_DENSE   2u // any other host weight consumed by an op offloaded to the device (dense models
+                                           // on partial offload, e.g. --n-cpu-ffn or -ngl below the layer count; prefill only,
+                                           // since op offload needs a batch of GGML_OP_OFFLOAD_MIN_BATCH rows)
+
+    // General form of ggml_backend_sched_set_prefetch_experts_slots(): the same slots, lookahead and
+    // private stream, for the given kinds. Each split stages at most one weight (the largest that
+    // qualifies) and only weights exactly one split consumes. slots < 2 or kinds == 0 disables.
+    // Staging cost = slots * largest staged tensor on the device, plus the same in pinned host memory
+    // when the weights are mmap-backed; none of it is part of the compute buffer.
+    GGML_API void                 ggml_backend_sched_set_prefetch(ggml_backend_sched_t sched, int slots, uint32_t kinds);
+
     //
     // Meta backend
     //

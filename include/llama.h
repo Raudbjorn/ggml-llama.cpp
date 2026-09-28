@@ -437,6 +437,11 @@ extern "C" {
         // backend with a private stream (SYCL on Level Zero v1); elsewhere it stays off.
         int prefetch_experts_slots;  // set via llama_context_default_params() / llama_context_from_params
 
+        // --prefetch-weights-slots: the same lookahead prefetch for host-resident dense weights that an op
+        // offloaded to the device consumes (dense models on partial offload, prefill). Shares the staging
+        // slots with prefetch_experts_slots; the larger count wins. 0 = off.
+        int prefetch_weights_slots;
+
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)

@@ -211,6 +211,19 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// --prefetch-experts-slots and --prefetch-weights-slots share one set of staging slots: the larger
+// count wins and the kinds combine
+static void llama_sched_set_prefetch(ggml_backend_sched_t sched, const llama_cparams & cparams) {
+    uint32_t kinds = 0;
+    if (cparams.prefetch_experts_slots >= 2) {
+        kinds |= GGML_SCHED_PREFETCH_EXPERTS;
+    }
+    if (cparams.prefetch_weights_slots >= 2) {
+        kinds |= GGML_SCHED_PREFETCH_DENSE;
+    }
+    ggml_backend_sched_set_prefetch(sched, std::max(cparams.prefetch_experts_slots, cparams.prefetch_weights_slots), kinds);
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -427,6 +440,7 @@ llama_context::llama_context(
 
     cparams.op_offload = params.op_offload;
     cparams.prefetch_experts_slots = params.prefetch_experts_slots;
+    cparams.prefetch_weights_slots = params.prefetch_weights_slots;
     cparams.kv_unified = params.kv_unified;
 
     // initialized later
@@ -911,7 +925,7 @@ void llama_context::sched_reserve() {
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes,
                                        cparams.pipeline_parallel, cparams.op_offload));
     ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
-    ggml_backend_sched_set_prefetch_experts_slots(sched.get(), cparams.prefetch_experts_slots);
+    llama_sched_set_prefetch(sched.get(), cparams);
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -1008,7 +1022,7 @@ void llama_context::sched_reserve() {
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                                                    max_nodes, false, cparams.op_offload));
                 ggml_backend_sched_set_moe_cache(sched.get(), moe_cache_mode, cparams.moe_cache_budget_mib);
-                ggml_backend_sched_set_prefetch_experts_slots(sched.get(), cparams.prefetch_experts_slots);
+                llama_sched_set_prefetch(sched.get(), cparams);
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -4319,6 +4333,7 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.prefetch_experts_slots      =*/ 0,
+        /*.prefetch_weights_slots      =*/ 0,
         /*.samplers                    =*/ nullptr,
         /*.n_samplers                  =*/ 0,
         /*.ctx_other                   =*/ nullptr,

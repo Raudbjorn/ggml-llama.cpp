@@ -537,6 +537,7 @@ struct common_params {
     enum llama_pooling_type      pooling_type      = LLAMA_POOLING_TYPE_UNSPECIFIED; // pooling type for embeddings
     enum llama_attention_type    attention_type    = LLAMA_ATTENTION_TYPE_UNSPECIFIED; // attention type for embeddings
     enum llama_flash_attn_type   flash_attn_type   = LLAMA_FLASH_ATTN_TYPE_AUTO; // whether to use Flash Attention
+    int prefetch_weights_slots = 0; // --prefetch-weights-slots: dense weight H2D staging slots (0 = off, >=2 enables lookahead prefetch of host-resident dense weights on partial offload; shares slots with --prefetch-experts-slots)
     int prefetch_experts_slots = 0; // --prefetch-experts-slots: MoE expert H2D staging slots (0 = off, >=2 enables full-tensor lookahead prefetch of ncmoe-offloaded weights in large batches; recommended 3; capped at 4)
 
     struct common_params_sampling    sampling;

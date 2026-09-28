@@ -1880,6 +1880,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--prefetch-weights-slots"}, "N",
+        "dense weight H2D staging slots (default 0 = off; N>=2 enables lookahead prefetch of host-resident dense weights that an op offloaded to the GPU consumes, i.e. dense models on partial offload (-ngl below the layer count, --n-cpu-ffn, -ot ...=CPU) during prefill; capped at 4). Uploads overlap the previous split's compute instead of stalling the GPU per weight. Shares the staging slots with --prefetch-experts-slots (the larger count wins). GPU memory cost = N x largest staged tensor, plus the same in pinned host memory for mmap-backed weights, outside --fit's estimate. Needs a backend with a private copy stream (SYCL on Level Zero v1); otherwise it warns and stays off.",
+        [](common_params & params, const std::string & value) {
+            params.prefetch_weights_slots = std::stoi(value);
+        }
+    ));
+    add_opt(common_arg(
         {"-p", "--prompt"}, "PROMPT",
         "prompt to start generation with; for system message, use -sys",
         [](common_params & params, const std::string & value) {

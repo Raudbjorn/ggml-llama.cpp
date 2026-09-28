@@ -83,6 +83,7 @@ test parameters:
   -ot --override-tensor <tensor name pattern>=<buffer type>;...
                                             (default: disabled)
   -nopo, --no-op-offload <0|1>              (default: 0)
+  --prefetch-weights-slots <n>              (default: 0)
   --no-host <0|1>                           (default: 0)
   --repack <0|1>                            (default: 1)
 
