@@ -2399,6 +2399,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         return v != NULL && atoi(v) != 0;
     }();
     int     st_staged = 0, st_drain = 0, st_block_w = 0, st_block_o = 0;
+    // TEMP (drop before the PR): switches for the replay test in the dense prefetch plan
+    static const bool temp_no_uid_bump      = getenv("GGML_SCHED_PREFETCH_TEMP_NO_UID_BUMP") != NULL;
+    static const bool temp_no_cursor_reset  = getenv("GGML_SCHED_PREFETCH_TEMP_NO_CURSOR_RESET") != NULL;
     size_t  st_staged_bytes = 0, st_block_w_bytes = 0, st_block_o_bytes = 0;
     int64_t st_drain_us = 0, st_block_w_us = 0, st_block_o_us = 0;
 
@@ -2435,7 +2438,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // replayable; correctness does not depend on it (see the uid bump before each launch).
     if (sched->prefetch_enabled && !sched->callback_eval) {
         ggml_backend_sched_prefetch_scan(sched);
-        sched->prefetch_cur = 0;
+        if (!temp_no_cursor_reset) {
+            sched->prefetch_cur = 0;
+        }
     }
 
     // Prime the pipeline: fire prefetch for splits [0, LOOKAHEAD]
@@ -2674,7 +2679,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             // launch or the previous one read a slot; the backend then compares the addresses
             // and re-records only if one actually changed.
             const bool staged_now = split_prefetch_slot != -1;
-            if (staged_now || split->prefetch_staged_last) {
+            if (!temp_no_uid_bump && (staged_now || split->prefetch_staged_last)) {
                 split->graph.uid = ggml_graph_next_uid();
             }
             split->prefetch_staged_last = staged_now;
