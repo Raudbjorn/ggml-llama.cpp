@@ -23,6 +23,11 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`, its
 padded target verification path. The source's coupling to cumulative-probability
 drafting is intentionally excluded.
 
+Recovery provenance: draft-state exclusion below restores older R09.9 from
+`strt/ggml-llama-plans/docs/plans/kmic68-09-padded-verify.md` under the
+research-rescue root (SHA256
+`45d6d723eec75b1d0c07c0c3df5dc4212bb4f985cd46d9cb7370d27b88276f88`).
+
 ## EARS requirements
 
 - **R09.1 (State-driven):** WHILE fixed-width verification is enabled and the target batch is eligible, the server target-batch builder shall give each speculative slot exactly the configured total verification-row width.
@@ -39,6 +44,7 @@ drafting is intentionally excluded.
 - **R09.12 (State-driven):** WHILE the target uses recurrent state or a backend without masked KV-row support, fixed-width verification shall use the current unpadded path.
 - **R09.13 (State-driven):** WHILE fixed-width verification is active, the target graph shall retain fixed verification output capacity with a dynamic real-row validity mapping.
 - **R09.14 (Ubiquitous):** The KV slot mapping shall preserve one row-aligned entry per verification input and mark every padding entry with the reserved invalid sentinel.
+- **R09.15 (State-driven):** WHILE fixed-width verification is active, `common_speculative_process` shall exclude padding rows from draft KV, recurrent state, deferred-token state, and hidden-state injection.
 
 ## Approach
 
@@ -73,22 +79,34 @@ drafting is intentionally excluded.
    cache `GGML_OP_SET_ROWS` calls. CPU/SYCL kernels test it before address
    calculation; all other SET_ROWS callers retain existing negative-index error
    semantics. Unsupported backends force the unpadded path.
-8. Tag padded verification ubatches with a P09 verification-cycle ID. Increment
+8. Preserve row validity through the server's `common_speculative_process`
+   handoff and every drafter's `process` consumer. Exclude padding before
+   deriving per-sequence ranges, updating draft state, or injecting hidden
+   states. Keep each real row mapped to its original target feature row;
+   compacting tokens alone must not shift indices into unfiltered target
+   embeddings. Prove this for draft-simple, EAGLE3, DFlash/DSpark, and MTP,
+   including deferred MTP rows. An unsupported drafter or state path makes the
+   whole target batch ineligible before padding is added.
+9. Tag padded verification ubatches with a P09 verification-cycle ID. Increment
    P09-owned reuse/rebuild/step counters at the actual decision branch in
    `llama_context::process_ubatch` (current lines 1853-1896), and expose them
    through structured server metrics. P04 may join by cycle ID when present but
    is not required for implementation or verification.
-9. Add tests for row-flag propagation; slot search/allocation; apply/head/metadata
-   invariants; recovery; pre-offset sentinel handling; scoped SET_ROWS behavior;
-   fixed output capacity under alternating short/long drafts; invalid-logit
-   invisibility; real acceptance mapping; multi-slot all-or-none fallback; and
-   disabled byte-for-byte shapes.
+10. Add tests for row-flag propagation; slot search/allocation; apply/head/metadata
+    invariants; recovery; pre-offset sentinel handling; scoped SET_ROWS behavior;
+    fixed output capacity under alternating short/long drafts; invalid-logit
+    invisibility; real acceptance mapping; multi-slot all-or-none fallback; and
+    disabled byte-for-byte shapes. Cover draft-state exclusion and original
+    target feature-row mapping with unequal per-slot draft lengths, then compare
+    the next draft against the unpadded control.
 
 ## Critical files & anchors
 
 - `common/speculative.cpp:3067-3115` - `common_speculative_n_max`.
 - `tools/server/server-context.cpp:663-701` - real target verification segment assembly.
 - `tools/server/server-context.cpp:4280-4355` - acceptance consumes only `spec_i_batch`.
+- `tools/server/server-context.cpp:4133` and `common/speculative.cpp:3610-3635` - batch handoff to all speculative implementations.
+- `common/speculative.cpp:367,730,1293,1907` - draft-simple, EAGLE3, DFlash/DSpark, and MTP batch consumers and target feature-row mapping.
 - `common/common.h:1098-1104` - `common_batch` row construction and validity flag.
 - `include/llama.h` and `src/llama-batch.cpp:170-252,784-850` - batch sidecars and ubatch propagation.
 - `src/llama-graph.cpp:200-232` - output-ID capacity, validity mapping, and reuse.
@@ -125,6 +143,11 @@ Expected evidence:
 - row-validity tests show padding allocates no KV cell, advances no head, updates
   no metadata, survives recovery, and is checked before stream offsets;
 - committed K/V hashes and positions are identical to off mode;
+- every supported drafter consumes only real rows with the original target
+  feature-row correspondence; draft KV, recurrent/deferred state, and the next
+  draft's tokens match the unpadded control;
+- an unsupported drafter/state path selects all-or-none unpadded fallback before
+  any slot receives padding;
 - alternating short/long drafts keep constant `n_outputs` and output tensor
   shapes, while only the dynamic validity mapping changes;
 - automatic width resolves correctly; oversized mode falls back with the
@@ -142,7 +165,8 @@ Expected evidence:
 - Width counts the complete target verification segment, including its sampled
   seed row.
 - The supported path is ordinary causal transformer KV on CPU/SYCL; recurrent,
-  cross-attention, or unsupported backends fall back unpadded.
+  cross-attention, unsupported backends, or drafters without padding-safe batch
+  processing fall back unpadded.
 - The sentinel is an internal row-validity marker checked before offset math;
   scoped SET_ROWS skipping is enabled only for validated KV-cache calls.
 - P09 owns its graph-decision counters. P04 is an optional correlation source,

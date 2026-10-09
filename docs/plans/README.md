@@ -1,10 +1,38 @@
-# Plan set: adopt Kmic-68/llama.cpp findings
+# Repository plans
+
+This directory contains the Kmic-68 plan set and the
+[research-rescue recovery](research-rescue-2026-10-09.md). Plans describe future
+work; their presence does not establish implementation or successful validation.
+
+## Recovered research plans
+
+Recovered on 2026-10-09 from `/mnt/mrgr/research-rescue/`, checked against
+`77bd2604c`. The [ledger](research-rescue-2026-10-09.md) records retained,
+completed, superseded and parked work; the
+[inventory](research-rescue-inventory.json) records source paths and SHA-256s.
+
+| Plan | Focus | Prerequisite |
+| --- | --- | --- |
+| [RR01](rescue-01-dense-weight-prefetch.md) | Dense host-weight prefetch, lifetime and replay safety | RR05 safe-copy and lifecycle gates before staging experiments |
+| [RR02](rescue-02-decode-attribution.md) | Q4_K cliffs, grouped fallback, graph update and submission attribution | Current dispatch/profile evidence before optimization |
+| [RR03](rescue-03-backend-capability-gaps.md) | SYCL TQ support, OpenVINO skipped IDs, supported-target validation | Enumerate actual support/dispatch mismatches |
+| [RR04](rescue-04-quality-and-capacity.md) | Effective KV policy, quality/capacity and InnerQ consumer proof | Applicable model/corpus and unchanged acceptance gates |
+| [RR05](rescue-05-stack-copy-engine-and-placement.md) | Copy-path safety, expert staging lifecycle, MoE locality | Current stack and placement provenance |
+| [RR06](rescue-06-speculative-validation.md) | Checkpoint failure recovery, MTP parity and reservation evidence | Reproduce each claimed gap before fixing it |
+
+RR02-RR06 can begin independently. RR01 can begin placement attribution while
+RR05 checks the safe-copy path. Kmic P01-P04 instrumentation can be reused when
+available; it is not a blanket hard dependency for the recovered plans.
+The shared verification discipline below applies to both sets, with focused
+tests selected for each change. Historical measurements are not current gates.
+
+## Kmic-68 findings and provenance
 
 Source of findings: `Kmic-68/llama.cpp`, branch `p100-optimizations` at tip
 `ae35056eba07a52dc85c91b035170013d5e46220`, compared at merge base
 `f46bc30cb6a7f68a67e34a00061e20a4ad1eff43`. The twelve plans select findings
 and excerpts from that pinned tip; the merge base is only the comparison point.
-This source pin applies to every plan's provenance below.
+This source pin applies to the twelve Kmic plans' provenance below.
 CUDA/Pascal-SASS-only work (`fattn-gemm`, `gemm-fold`,
 `fattn-q4p`, `mmvq`, and `gdn-chunked`) remains out of scope.
 
@@ -24,12 +52,13 @@ Requirements Syntax (EARS)*:
 - Optional feature: `WHERE <feature included>, the <system> shall <response>.`
 
 Angle brackets above are template notation only. A final requirement shall use
-a stable `RNN.M` identifier, exactly one of the five structures, one concrete
+a stable `RNN.M` identifier for Kmic plans or `RRNN.M` for recovered plans,
+exactly one of the five structures, one concrete
 repository component, and one testable response. Final requirement text shall
 not contain template placeholders. Implementation rationale, scope notes,
 measurement gates, and rollback policy belong outside the requirement sentence.
 
-## Plan inventory
+## Kmic plan inventory
 
 | Plan | Title | Kind | Hard dependency | Evidence input |
 | --- | --- | --- | --- | --- |

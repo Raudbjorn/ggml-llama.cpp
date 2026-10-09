@@ -13,7 +13,10 @@ low-value target verification rows at deep context without replacing existing
 stops or adaptive width.
 
 The eligible scope is host-loop EAGLE3, DFlash/DFlash2, and non-chained MTP.
-Chained MTP and draft-simple have no supported host stop point. DSpark is
+Chained MTP and draft-simple remain outside this plan. Chained MTP does have a
+host selection loop over packed token/probability rows, but it runs after the
+chain has been computed; extending it would not avoid that chain execution and
+needs separate evidence. DSpark is
 explicitly excluded: its confidence-head value is not a calibrated token
 probability. DFlash/DFlash2 decode the noise block before host filtering, so P10
 can reduce target verification rows there but cannot avoid that draft decode.
@@ -27,6 +30,13 @@ is unavailable until the P04/P01 calibration report has been recorded.
 Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`, its
 `p_cum`, `p_cum_min`, and cumulative stop beside the existing `p_min`
 stop. P100 threshold values are not defaults for the A770.
+
+Recovery provenance: the chained host-loop observation comes from
+`strt/ggml-llama-plans/docs/plans/kmic68-10-pcum-draft-width.md` under the
+research-rescue root (SHA256
+`fd2cf9380428a6a0e6e4e0248220d47b802f58f4d3501b39124614dfffb2151d`),
+checked against `common/speculative.cpp:2208-2228`. Its broader chained feature
+scope is not restored.
 
 ## EARS requirements
 
