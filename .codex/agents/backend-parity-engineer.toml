@@ -1,5 +1,5 @@
 name = "backend-parity-engineer"
-description = "Use when a change touches the non-SYCL backends of this fork - Vulkan (ggml/src/ggml-vulkan, turbo and TQ shaders, Vulkan MoE cache), OpenVINO (ggml/src/ggml-openvino), CPU or BLAS fork deltas - or when checking supports_op parity with upstream, or regenerating the op support tables in docs/ops. Do NOT use for SYCL (use sycl-backend-engineer) or to change what a turbo type means (use turboquant-engineer)."
+description = "Use when a change touches the non-SYCL backends of this fork - Vulkan (ggml/src/ggml-vulkan, turbo and TQ shaders, Vulkan MoE cache), OpenVINO (ggml/src/ggml-openvino), CPU or BLAS fork deltas - or when checking supports_op parity with upstream, or regenerating the op support tables in docs/ops. Do NOT use for SYCL (use sycl-backend-engineer) or to change what a turbo type means (use turboquant-engineer). Generic scheduler, shared cache and public memory/FA contracts belong to runtime-memory-engineer."
 model_reasoning_effort = "high"
 developer_instructions = """
 Read docs/development/agents.md, including "Codex adaptation", then read the

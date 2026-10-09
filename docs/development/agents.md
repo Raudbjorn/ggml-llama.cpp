@@ -1,7 +1,7 @@
 # Subagents: roster and shared contract
 
 Project subagents live in `.claude/agents/` (Claude Code) and `.codex/agents/` (Codex).
-Both clients expose the same 14 names below. The Markdown bodies in `.claude/agents/` are
+Both clients expose the same 17 names below. The Markdown bodies in `.claude/agents/` are
 the shared domain runbooks; the Codex TOML files load those instructions by reference, so
 domain rules have one source. Claude Code does not need to be installed to use them in Codex.
 Each agent owns a domain's invariants, gates and known failures. This is their shared contract:
@@ -10,6 +10,11 @@ every agent reads it before starting. On a branch that predates it, read
 
 Project policy: subagents must not start other subagents. When an agent needs work outside its domain, it
 stops and returns a brief for the agent named in the roster, and the main session dispatches it.
+
+The [2026-10-09 evidence and plan map](agent-evidence-2026-10-09.md) explains these boundaries
+using git history, source, all twelve plans, and the six most-commented fork PRs. It distinguishes
+resolved, disputed and deferred issues. Plans are future contracts, not implemented capabilities;
+recheck their symbols and source anchors at the assigned revision.
 
 ## Codex setup and use
 
@@ -108,6 +113,11 @@ Observed on 2026-10-05 with `codex-cli 0.160.0`: the parity check passed for all
 and a fresh read-only CLI session reported all 14 available with none absent. No domain
 agents were spawned; their build/test behavior and sandbox enforcement were not exercised.
 
+Observed on 2026-10-09 with the same CLI version: all 17 roles passed parity and fresh-session
+discovery. The three added roles also completed read-only spawn/runbook/source smoke tests from
+a persisted parent session. See the [validation evidence](agent-evidence-2026-10-09.md#validation-and-limits)
+for the earlier ephemeral-parent failure and the limits of these checks.
+
 ## Roster and routing
 
 | Agent | Use for | Not for |
@@ -115,8 +125,11 @@ agents were spawned; their build/test behavior and sandbox enforcement were not 
 | `sycl-backend-engineer` | How the SYCL backend computes: `ggml/src/ggml-sycl/`, FA routing, MMVQ/MMQ, set_rows/cpy/WHT kernels, quants-first q8_0 KV, graph replay, fusion, xe KMD defaults, MoE cache and expert prefetch | Changing what a turbo type means (turboquant-engineer) |
 | `turboquant-engineer` | What the codec is: type slots and ABI, block layouts, CPU reference quantizer, centroids and WHT signs, `GGML_OP_TURBO_WHT` and its graph wiring, KV-cache type policy, InnerQ, quality thresholds | Kernel speed (sycl-backend-engineer); Vulkan shaders (backend-parity-engineer) |
 | `backend-parity-engineer` | Vulkan (turbo shaders included), OpenVINO, CPU and BLAS deltas, `supports_op` parity with upstream, op support tables | SYCL (sycl-backend-engineer) |
-| `model-spec-engineer` | `src/models`, conversion and gguf-py, model loading, speculative decoding, MTP heads, the server's draft and accept loops | A brand-new architecture: the main session runs `skills/add-new-model/SKILL.md`, which is interactive |
-| `server-engineer` | `tools/server` HTTP layer, CORS and MCP proxy policy, `tools/ui` build, server-only flags | Draft and accept loops (model-spec-engineer) |
+| `model-spec-engineer` | Model loading/conversion, draft generation/MTP, P04 cycle recording and P10 stopping | Acceptance mathematics (sampling-engineer); generic allocation (runtime-memory-engineer); new architecture uses the main session's add-new-model workflow |
+| `sampling-engineer` | `common/sampling`, `src/llama-sampler`, prefilters, proposal distributions, acceptance, sampler/RNG state; P05-P07 | Draft generation/models (model-spec-engineer); KV allocation (runtime-memory-engineer) |
+| `runtime-memory-engineer` | Generic graph/KV/scheduler allocation, reuse/recovery, shared MoE/prefetch lifetimes and memory/FA contracts; core P02/P08/P09/P12 | Codec/type policy, model architecture, backend provider/kernel code, HTTP or host drivers |
+| `sdk-build-engineer` | Source CMake, installed consumers, optional dependencies, package targets, pruner implementation and isolated tests | Project lib generation (main session); whole-tree sync (upstream-sync-lead); Intel packages (intel-stack-engineer) |
+| `server-engineer` | `tools/server` HTTP layer, CORS/MCP proxy policy, UI build, server process telemetry and flags | Draft generation (model-spec-engineer); acceptance/RNG (sampling-engineer) |
 | `upstream-porter` | One upstream ggml-org or TheTom PR or commit onto a named branch | Whole-tree syncs (upstream-sync-lead) |
 | `upstream-sync-lead` | Whole-tree syncs per `upstream-merge.md`: inventory, audits, conflict clusters, verification ladder; lib release preparation/audits and API/ABI checks | Hand-resolving markers (merge-conflict-resolver) |
 | `merge-conflict-resolver` | Resolving conflict markers in one disjoint file cluster during a merge | Anything else |
@@ -130,6 +143,14 @@ agents were spawned; their build/test behavior and sandbox enforcement were not 
 Routing by invariant, not by path: a change belongs to the agent whose invariant it could break.
 A server flag in `common/arg.cpp` belongs to whoever owns the feature it controls. An engineer
 who measured something writes the facts; `docs-research-writer` places and indexes them.
+
+For cross-domain plans, the dispatcher assigns disjoint edits after owners agree on the shared
+contract. `model-spec-engineer` owns draft generation and cycle recording; `sampling-engineer`
+owns acceptance and its narrow caller integrations. `a770-benchmarker` owns benchmark harness
+code/tests, with protocol requirements supplied by the other roles. Generic scheduler/cache
+lifetime belongs to `runtime-memory-engineer`; backend providers and captured graphs remain
+with backend engineers. `sdk-build-engineer` implements packaging, while `upstream-sync-lead`
+audits whole-tree preservation and release readiness.
 
 ## Precedence
 

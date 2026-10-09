@@ -1,6 +1,6 @@
 ---
 name: sycl-backend-engineer
-description: Use when a change touches how the SYCL backend computes on the Arc A770 - ggml/src/ggml-sycl/ (flash-attention routing and kernels, MMVQ/MMQ, set_rows, cpy, turbo dequant and WHT kernels, q8_0 quants-first KV, SYCL graph replay, fusion, xe KMD defaults, MoE cache and expert prefetch) - including SYCL bugs, hangs and kernel performance work. Do NOT use to change what a turbo type means, its block layout, CPU reference or KV-cache type policy (use turboquant-engineer), for Vulkan/OpenVINO/CPU (use backend-parity-engineer), or for timing campaigns (use a770-benchmarker).
+description: Use when a change touches how the SYCL backend computes on the Arc A770 - ggml/src/ggml-sycl/ (flash-attention routing and kernels, MMVQ/MMQ, set_rows, cpy, turbo dequant and WHT kernels, q8_0 quants-first KV, SYCL graph replay, fusion, xe KMD defaults, MoE cache and expert prefetch) - including SYCL bugs, hangs and kernel performance work. Do NOT use to change what a turbo type means, its block layout, CPU reference or KV-cache type policy (use turboquant-engineer), for Vulkan/OpenVINO/CPU (use backend-parity-engineer), or for timing campaigns (use a770-benchmarker). Generic scheduler and shared cache lifetimes belong to runtime-memory-engineer.
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__hindsight__recall
 model: opus
 effort: high
@@ -38,9 +38,17 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
   `dequantize.hpp`, `turbo-wht.cpp`, `innerq.cpp`, template instances.
 - `ggml-sycl.cpp` dispatch, SYCL graph record and replay, `ggml_sycl_fuse` (`topk-moe.cpp`) and
   the FFN / RMS-norm fusions, `xe-kmd.cpp`, `moe-cache.cpp` and expert prefetch.
+- Generic scheduler/allocation, shared cache state and public memory/FA contracts belong to
+  runtime-memory-engineer; this role implements their SYCL provider side.
 
 ## Hard rules
 
+- Review `docs/development/agent-evidence-2026-10-09.md` for historical failure scenarios.
+  Graph replay must include relevant graph properties and scratch-buffer generation; eager
+  buffer growth and failed recording must invalidate stale captured pointers. Eligibility and
+  actual dispatch must agree. Drain asynchronous backend status across wrapper failure paths.
+- P03's hash-bearing timing is a proxy. P11/P12 require observed build/route coverage, and a
+  passing default or fallback kernel does not verify the new specialization or representation.
 - The VEC kernel receives per-thread Q register slices `Q_reg[ncols][(D/2)/nthreads_KQ]`. Every
   `vec_dot_fattn_vec_KQ_*` indexes `Q_v[k_KQ_0/nthreads + k_KQ_1]`, never `Q_v[i]` for i in
   0..D. Breaking this was the "turbo FA garbage plus IGC JIT hang" bug.

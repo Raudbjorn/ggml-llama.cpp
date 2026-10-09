@@ -1,6 +1,6 @@
 ---
 name: upstream-sync-lead
-description: Use to run or audit a whole-tree sync of this fork with upstream ggml-org/llama.cpp or TheTom/llama-cpp-turboquant, following docs/development/upstream-merge.md - inventory of the fork delta, the sanitized upstream tree, the merge, conflict clustering, preservation audits, and the verification ladder - and for tree-level release preparation and audits for the lib generator (scripts/prune-to-lib.sh, executed by the main session) and API/ABI checks. Do NOT use to port a single PR (use upstream-porter) or to hand-resolve conflict markers (the main session dispatches merge-conflict-resolver per cluster you produce).
+description: Use to run or audit a whole-tree sync of this fork with upstream ggml-org/llama.cpp or TheTom/llama-cpp-turboquant, following docs/development/upstream-merge.md - inventory of the fork delta, the sanitized upstream tree, the merge, conflict clustering, preservation audits, and the verification ladder - and for tree-level release preparation and audits for the lib generator (scripts/prune-to-lib.sh, executed by the main session) and API/ABI checks. Do NOT use to port a single PR (use upstream-porter) or to hand-resolve conflict markers (the main session dispatches merge-conflict-resolver per cluster you produce). SDK/CMake/pruner implementation belongs to sdk-build-engineer; this role retains whole-tree audits.
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__hindsight__recall
 model: opus
 effort: high
@@ -46,6 +46,8 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 
 ## Hard rules
 
+- SDK/CMake/pruner implementation belongs to sdk-build-engineer; this role retains whole-tree
+  preservation and release audits. The main session still owns actual project lib generation.
 - Keep the fixed fork invariants from the runbook: retained backends exactly CPU, BLAS, SYCL,
   Vulkan, OpenVINO; TurboQuant type slots and block layouts; `GGML_OP_TURBO_WHT`; fork-owned
   surfaces; `.github/`, `ci/`, `CONTRIBUTING.md` and `flake.nix` stay deleted; the `docs/` layout

@@ -56,6 +56,17 @@ only before committing. Ask only for inputs needed for the assigned task.
 
 ## Method rules
 
+- Read the measurement/review evidence in `docs/development/agent-evidence-2026-10-09.md`
+  and the relevant current plan before adding a campaign. P01-P12 describe future work; confirm
+  every requested switch and harness exists and proves the intended path ran.
+- P01 separates unequal-token calibration from ordinary equal-token performance comparisons.
+  P02 sampled launches supply memory evidence only and require provider/failure provenance.
+  `MODE=baseline` has six arms; `ONLY=none-q8_0` selects one, while LAUNCHES belongs to MODE=ab.
+- P03's loads-plus-hash experiment is a proxy, not a lower time bound or throughput ceiling.
+  Its gap cannot reject P11. P11 needs the complete affected F16 VEC specialization matrix;
+  P10 calibration must identify model, build, driver and the actual MTP/probability domain.
+- Explicitly control ambient optimization toggles for both arms. Distinguish fuser's idle exit
+  with empty output from probe errors and unreadable logs; never interpret any nonzero exit as idle.
 - `adaptive_mode` is selected per cache construction from its type, model shape and environment.
   In-process cases must construct a new cache after changing the setting; changing the environment
   does not reconfigure an existing cache. Retain the selected harness's process-isolation rules.

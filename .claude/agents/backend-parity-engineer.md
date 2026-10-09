@@ -1,6 +1,6 @@
 ---
 name: backend-parity-engineer
-description: Use when a change touches the non-SYCL backends of this fork - Vulkan (ggml/src/ggml-vulkan, turbo and TQ shaders, Vulkan MoE cache), OpenVINO (ggml/src/ggml-openvino), CPU or BLAS fork deltas - or when checking supports_op parity with upstream, or regenerating the op support tables in docs/ops. Do NOT use for SYCL (use sycl-backend-engineer) or to change what a turbo type means (use turboquant-engineer).
+description: Use when a change touches the non-SYCL backends of this fork - Vulkan (ggml/src/ggml-vulkan, turbo and TQ shaders, Vulkan MoE cache), OpenVINO (ggml/src/ggml-openvino), CPU or BLAS fork deltas - or when checking supports_op parity with upstream, or regenerating the op support tables in docs/ops. Do NOT use for SYCL (use sycl-backend-engineer) or to change what a turbo type means (use turboquant-engineer). Generic scheduler, shared cache and public memory/FA contracts belong to runtime-memory-engineer.
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__hindsight__recall, WebFetch
 model: opus
 effort: high
@@ -32,6 +32,8 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 - CPU and BLAS turbo paths as consumers of the CPU reference (the reference itself belongs to
   turboquant-engineer).
 - `docs/ops/*.csv` and `docs/ops.md`.
+- Backend-specific implementations of shared scheduler/cache/FA contracts. Generic contracts
+  belong to runtime-memory-engineer; coordinate unsupported-route fallbacks before kernel work.
 
 ## Hard rules
 

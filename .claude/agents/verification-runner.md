@@ -52,7 +52,14 @@ with branch and trailer lines supplied. Ask only for inputs needed for the assig
   `test-sycl-status-propagation`; `xe-kmd.cpp`: `test-sycl-xe-defaults`.
 - Codec or KV policy: `test-turbo-quant`, `test-quantize-fns`, `test-kv-cache-adaptive-mode`,
   `tests/test-turbo-attention-architectures.sh`.
-- Speculative or MTP: `test-qwen4exp-mtp*`, `test-speculative-adaptive`.
+- Speculative or MTP: `test-qwen4exp-mtp` with `--q8-kv` and, for authorized SYCL runs,
+  `--backend SYCL0` with/without `--q8-kv`; `test-speculative-adaptive`. Inspect argument parsing:
+  unknown flags are ignored by the current MTP executable and can produce a vacuous pass.
+- Sampling: `test-sampling`, `test-backend-sampler` and the plan's exact/distribution tests;
+  confirm seeds, sparse support, fallback and state/RNG lifecycle, not just compilation.
+- Shared runtime: `test-alloc`, `test-batch-alloc` and focused reservation/reuse/recovery tests.
+- SDK/pruner: `scripts/test-prune-to-lib.sh` (disposable fixture, no configure), plus authorized
+  configure/build/install/external-consumer checks for actual CMake changes.
 - MoE cache: `test-moe-cache`, `test-moe-cache-fit`.
 - Server: `test-server-cors-proxy-policy`, `tools/server/tests/unit` via `./tests.sh`.
 - Upstream shims: `test-upstream-api-shims`. Args: `test-arg-parser`.

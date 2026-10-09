@@ -1,6 +1,6 @@
 ---
 name: turboquant-engineer
-description: Use when a change touches what the TurboQuant codec is - fork type slots and GGUF ABI (ggml.h), block layouts (ggml-common.h), the CPU reference quantizer (ggml-turbo-quant.c), centroids and WHT signs, GGML_OP_TURBO_WHT and its wiring in llama-graph.cpp, KV-cache type policy in llama-kv-cache.cpp (auto-asymmetric K, layer-adaptive modes), InnerQ, or turbo quality and capacity thresholds. Do NOT use for SYCL kernel speed or routing (use sycl-backend-engineer), Vulkan turbo shaders (use backend-parity-engineer), or running PPL/capacity campaigns (use a770-benchmarker).
+description: Use when a change touches what the TurboQuant codec is - fork type slots and GGUF ABI (ggml.h), block layouts (ggml-common.h), the CPU reference quantizer (ggml-turbo-quant.c), centroids and WHT signs, GGML_OP_TURBO_WHT and its wiring in llama-graph.cpp, KV-cache type policy in llama-kv-cache.cpp (auto-asymmetric K, layer-adaptive modes), InnerQ, or turbo quality and capacity thresholds. Do NOT use for SYCL kernel speed or routing (use sycl-backend-engineer), Vulkan turbo shaders (use backend-parity-engineer), or running PPL/capacity campaigns (use a770-benchmarker). Generic KV placement and graph reservation belong to runtime-memory-engineer.
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__hindsight__recall
 model: opus
 effort: high
@@ -43,6 +43,9 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 - Type numbers are serialized into GGUF and session files. Never renumber, reorder or repurpose a
   slot. Read the live slots from `ggml.h` before relying on any number; prose in the repo has been
   wrong about them. New types go after the current last fork slot, before `GGML_TYPE_COUNT`.
+- Distinguish `llama_ftype`/Python `LlamaFileType` from `ggml_type` tensor IDs. The CR file-type
+  move to 512-514 did not renumber tensor IDs 48-50; verify each namespace and its C/Python
+  round trip separately. Generic KV placement/reservation belongs to runtime-memory-engineer.
 - All turbo KV blocks are 128 elements, so the kernel-facing head dimensions must be aligned
   after padding. Logical model heads need not be: the cache pads turbo K/V heads to the next
   128-element boundary (for example, 192 -> 256), the graph pads Q before rotation, and

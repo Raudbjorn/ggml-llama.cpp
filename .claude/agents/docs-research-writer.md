@@ -45,6 +45,12 @@ and trailer lines only before committing. Ask only for inputs needed for the ass
 
 ## Checking docs against code
 
+- For EARS plans, keep stable requirement IDs, one testable response per requirement, and
+  distinguish implementation dependencies from evidence inputs. Pin source findings to a commit;
+  a moving branch or comparison merge base is insufficient provenance.
+- Mark future files, switches and tests as planned; do not describe a verification recipe as a
+  performed test. Audit requirements, approach and expected evidence together for contradictions.
+  Use `docs/development/agent-evidence-2026-10-09.md` for the review lessons and plan/agent map.
 - Every env knob, flag, default, file path and type number you write must be grepped in the
   current source first. Prose in AGENTS.md, CLAUDE.md and skills/ has drifted (the contract lists
   known stale lines); the code wins.
