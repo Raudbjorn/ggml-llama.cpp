@@ -1,0 +1,7 @@
+{
+  "intel-environment.html": "https://intel.github.io/llvm/EnvironmentVariables.html",
+  "gpt-oss-20b-config.json": "https://huggingface.co/openai/gpt-oss-20b/raw/main/config.json",
+  "llama-pr-29265.json": "https://api.github.com/repos/ggml-org/llama.cpp/pulls/29265",
+  "llama-sycl.md": "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/docs/backend/SYCL.md",
+  "xe_gt_ccs_mode.c": "https://raw.githubusercontent.com/torvalds/linux/master/drivers/gpu/drm/xe/xe_gt_ccs_mode.c"
+}

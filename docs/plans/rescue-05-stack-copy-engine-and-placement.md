@@ -78,9 +78,14 @@ The rescued software-stack surveys remain background in
 advice and older package versions are not A770 SYCL evidence. Refresh primary
 sources and installed binaries before using any recommendation.
 
-Multi-CCS needs an explicit hardware experiment: capture actual `ccs_mode`,
-clients holding DRM nodes, runtime queue behavior and slice allocation. A listed
-engine does not prove concurrent compute or a speedup. Keep topology changes
+The [October 6-7 campaign](../research/sycl/a770-matrix-2026-10-07/FINAL-REPORT.md),
+recovered after this plan was written, already exercised multiple CCS modes
+and reports losses on its workloads. Read its
+[later audit](../research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md)
+before scheduling a new experiment. Reopening needs a changed workload or
+mechanism, with actual `ccs_mode`, DRM clients, runtime queue behavior and slice
+allocation recorded. A listed engine does not prove concurrent compute or a
+speedup. Keep topology changes
 separate from copy-path A/B; do not bake a reboot or compositor shutdown into
 routine tests. Persistent-cache changes likewise need a reproduced failure,
 not the checkpoint note's one observed warmup crash.

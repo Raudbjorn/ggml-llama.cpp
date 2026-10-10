@@ -5,6 +5,10 @@ Kmic amendments. Existing corrected research remains canonical. This recovery
 compares the archive with repository revision `77bd2604c`; it does not execute
 the plans or establish new hardware, quality or performance results.
 
+Follow-up: the [October 10 Hindsight recovery](../research/hindsight-recovery-2026-10-10.md)
+adds sources outside this rescue archive, including later multi-CCS and MKL
+evidence. Read that recovery before relying on this ledger's historical gaps.
+
 ## Archive integrity and coverage
 
 Source: `/mnt/mrgr/research-rescue/`. Every one of the 2,652 entries in its

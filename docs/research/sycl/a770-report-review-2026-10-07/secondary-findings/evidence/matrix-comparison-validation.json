@@ -1,0 +1,18 @@
+{
+  "checked_utc": "2026-10-07T21:21:05.502463+00:00",
+  "local_links_valid": 257,
+  "original_reports_hash_verified": 7,
+  "matrix_files_inventory": 3394,
+  "externally_changing_files": [
+    {
+      "path": "wgclean-aborted-relaunch/wg16.r0.vmstat",
+      "initial_bytes": 1113117,
+      "current_bytes": 1118577,
+      "initial_sha256": "e4e2234f5cafd809f6f4be11a367db4ed2df89e0d7a4ea2d42172a3727be3bdf",
+      "current_sha256": "22616df94ed8e1a23c173816c45770e2a7ead52cc4d9d9844a9f9775d8fd05cf"
+    }
+  ],
+  "harness_changes": [],
+  "recomputation_checks": "attention labels/signs; runtime failed/empty filtering; 980 speculation summary/raw pairs",
+  "note": "The aborted-run vmstat file grew during read-only review; none of the recomputed timing/response sources changed. No source writes performed."
+}
