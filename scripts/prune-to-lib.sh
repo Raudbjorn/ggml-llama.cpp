@@ -19,10 +19,22 @@ DO_CHECK=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --from)   SRC_REF="$2";    shift 2 ;;
-        --branch) LIB_BRANCH="$2"; shift 2 ;;
-        --no-check) DO_CHECK=0;    shift ;;
-        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    --from)
+        SRC_REF="$2"
+        shift 2
+        ;;
+    --branch)
+        LIB_BRANCH="$2"
+        shift 2
+        ;;
+    --no-check)
+        DO_CHECK=0
+        shift
+        ;;
+    *)
+        echo "unknown argument: $1" >&2
+        exit 2
+        ;;
     esac
 done
 
@@ -69,6 +81,10 @@ PRUNE_PATHS=(
     requirements
     skills
     # Root guidance and agent runbooks require development docs removed from the SDK.
+    .claude/agents
+    .codex/agents
+    AGENTS.md
+    CLAUDE.md
     bench-a770
     benches
     sweep-logs
@@ -114,12 +130,12 @@ if [ "$DO_CHECK" = 1 ]; then
     echo "configure sanity check (CPU-only) ..."
     CHECK_DIR="$WT/.prune-check"
     if ! cmake -S "$WT" -B "$CHECK_DIR" \
-            -DLLAMA_DOWNLOAD=OFF \
-            -DLLAMA_BUILD_TESTS=ON \
-            -DLLAMA_BUILD_TOOLS=ON \
-            -DLLAMA_BUILD_EXAMPLES=ON \
-            -DLLAMA_BUILD_SERVER=OFF \
-            > "$CHECK_DIR.log" 2>&1; then
+        -DLLAMA_DOWNLOAD=OFF \
+        -DLLAMA_BUILD_TESTS=ON \
+        -DLLAMA_BUILD_TOOLS=ON \
+        -DLLAMA_BUILD_EXAMPLES=ON \
+        -DLLAMA_BUILD_SERVER=OFF \
+        >"$CHECK_DIR.log" 2>&1; then
         echo "ERROR: CMake configure failed on the pruned tree; branch NOT updated" >&2
         echo "log: $CHECK_DIR.log (worktree preserved: $WT)" >&2
         trap - EXIT

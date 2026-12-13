@@ -32,6 +32,14 @@ else
     fi
 fi
 
+if ! command -v git-lfs >/dev/null 2>&1; then
+    printf "git-lfs is required to hydrate tokenizer GGUF fixtures.\n" >&2
+    exit 1
+fi
+
+git -C "$folder" lfs install --local
+git -C "$folder" lfs pull
+
 shopt -s globstar
 for gguf in $folder/**/*.gguf; do
     if [ -f $gguf.inp ] && [ -f $gguf.out ]; then

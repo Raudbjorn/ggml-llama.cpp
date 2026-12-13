@@ -768,9 +768,6 @@ const char * llama_grammar_parser::parse_sequence(
             if (max_times != UINT64_MAX && max_times < min_times) {
                 throw std::runtime_error(std::string("repetition maximum is below its minimum at ") + pos);
             }
-            if (max_times != UINT64_MAX && max_times > MAX_REPETITION_THRESHOLD) {
-                max_times = UINT64_MAX;
-            }
             handle_repetitions(min_times, max_times);
         } else {
             break;

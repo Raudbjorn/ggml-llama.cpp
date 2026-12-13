@@ -372,6 +372,7 @@ llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp)
+target_compile_definitions(test-arg-parser PRIVATE LLAMA_DOWNLOAD_ENABLED=$<BOOL:${LLAMA_DOWNLOAD}>)
 # the test serves its repos from an httplib server, so it needs cpp-httplib (vendor/CMakeLists.txt
 # only adds that target for LLAMA_BUILD_SERVER OR LLAMA_DOWNLOAD -- absent under the pruned/
 # dependency-free SDK profile).
