@@ -160,7 +160,7 @@ int main(int argc, char ** argv) {
     common_speculative_repair repair;
 #ifdef LLAMA_TEST_SPEC_CONSUMER
     test_spec_consumer fixture;
-    GGML_ASSERT(use_ckpt_tgt);
+    GGML_ASSERT(fixture.name.empty() || use_ckpt_tgt);
     fixture.event("capability", {{"full", use_ckpt_tgt}});
 #endif
 
@@ -257,7 +257,11 @@ int main(int argc, char ** argv) {
 #ifdef LLAMA_TEST_SPEC_CONSUMER
             fixture.decode(batch_tgt.get(), seq_id, repairing);
 #endif
-            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+                LOG_ERR("%s: failed to decode the target batch\n", __func__);
+                common_speculative_verify_end(spec, verify_phase);
+                return 1;
+            }
         }
 
         // Hand the target's batch to the speculative layer and let it advance the draft in
@@ -267,6 +271,7 @@ int main(int argc, char ** argv) {
         // head drafting from an empty state, which reads as fluent text that ignores the target.
         if (!common_speculative_process(spec, batch_tgt)) {
             LOG_ERR("%s: failed to advance the draft with the target's batch\n", __func__);
+            common_speculative_verify_end(spec, verify_phase);
             return 1;
         }
 
