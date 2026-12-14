@@ -1815,7 +1815,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params);
         // Discarding a sampled prefix after a later confidence failure biases its first token.
-        sample_host = sampling.temperature > 0 && !chain_enabled && (adaptive || this->params.n_min <= 1);
+        // q is drawn over the draft vocabulary; ids past the target's cannot be rendered into its batch.
+        const bool same_vocab = !ctx_tgt ||
+                llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))) ==
+                llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+        sample_host = sampling.temperature > 0 && !chain_enabled && (adaptive || this->params.n_min <= 1) && same_vocab;
+        if (sampling.temperature > 0 && !same_vocab) {
+            SPC_WRN("%s", "draft-mtp: draft and target vocabulary sizes differ, drafting greedily\n");
+        }
         if (sampling.temperature > 0) { this->params.backend_sampling = false; }
         sampler_initialized.assign(n_seq, false);
         sampler_seeds.assign(n_seq, LLAMA_DEFAULT_SEED);
