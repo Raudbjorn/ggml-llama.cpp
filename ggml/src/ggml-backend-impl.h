@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-    #define GGML_BACKEND_API_VERSION 3
+    #define GGML_BACKEND_API_VERSION 4
 
     //
     // Backend buffer type
@@ -79,12 +79,17 @@ extern "C" {
         bool         (*cpy_tensor_n) (ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
     };
 
+    struct ggml_backend_buffer_refcount;
+
     struct ggml_backend_buffer {
         struct ggml_backend_buffer_i  iface;
         ggml_backend_buffer_type_t    buft;
         void * context;
         size_t size;
         enum ggml_backend_buffer_usage usage;
+        struct ggml_backend_buffer_refcount * refcount;
+        ggml_backend_buffer_t (*view_buffer)(ggml_backend_buffer_t buffer, size_t offset, size_t size);
+        ggml_backend_buffer_t parent;
     };
 
     GGML_API ggml_backend_buffer_t ggml_backend_buffer_init(

@@ -308,6 +308,10 @@ bool server_addr_is_public(const std::string & addr);
 // resolve host to an address to connect to; throws if not resolvable or not public (unless allow_private)
 std::string server_resolve_public_addr(const std::string & host, bool allow_private);
 
+// Repair unsent bytes; return false while a trailing UTF-8 sequence needs more input.
+bool repair_generated_utf8(std::string & text, size_t first_unsent, bool final = false);
+bool repair_generated_utf8(common_chat_input & input, size_t first_unsent, bool final = false);
+
 // load a media file from an URL (http, file, data) or from raw base64 data
 // http(s) URLs must resolve to public addresses unless allow_private_urls
 void handle_media(
