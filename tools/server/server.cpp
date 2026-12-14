@@ -6,6 +6,7 @@
 #include "server-cors-proxy.h"
 #include "server-stream.h"
 #include "server-tools.h"
+#include "server-memory.h"
 
 #include "arg.h"
 #include "build-info.h"
@@ -761,7 +762,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
 // instance
 //
 
-static int server_run_instance(common_params & params, server_role & role, common_models_handler & models_handler, const server_run_opts & opts) {
+static int server_run_instance(
+        common_params & params,
+        server_role & role,
+        common_models_handler & models_handler,
+        const server_run_opts & opts,
+        server_memory_sampler & memory_sampler) {
     // a router child reports its state to the router, a single-model server to its own /models/sse clients
     const bool managed = role.is_managed_by_router();
     const std::string model_name = server_get_model_name(params);
@@ -808,7 +814,8 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     // setup clean up function, to be called before exit
-    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping]() {
+    auto clean_up = [&ctx_http, &ctx_server, &mcp_mgr, &sse_stopping, &memory_sampler]() {
+        memory_sampler.finish(false);
         SRV_INF("%s: cleaning up before exit...\n", __func__);
         // stop the session GC first, it finalizes live sessions and wakes pending readers
         server_stream_session_manager_stop();
@@ -945,6 +952,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     // this call blocks the main thread until queue_tasks.terminate() is called
     ctx_server.start_loop();
+    const bool memory_log_ok = memory_sampler.finish(true);
 
     clean_up();
     ctx_http.join();
@@ -957,7 +965,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         common_memory_breakdown_print(ll_ctx);
     }
 
-    return 0;
+    return memory_log_ok ? 0 : 1;
 }
 
 //
@@ -989,6 +997,12 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
         llama_backend_init();
         llama_numa_init(params.numa);
     }
+
+    server_memory_sampler memory_sampler;
+    if (role_type == SERVER_ROLE_INSTANCE && !memory_sampler.start(params.devices)) {
+        return 1;
+    }
+
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
 
     if (!server_prepare_params(params, role_type)) {
@@ -999,7 +1013,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
         case SERVER_ROLE_DOWNLOAD: return server_run_download(params, role);
         case SERVER_ROLE_MEASURE:  return server_run_measure(params, role, models_handler);
         case SERVER_ROLE_ROUTER:   return server_run_router(params, argc, argv, opts);
-        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts);
+        case SERVER_ROLE_INSTANCE: return server_run_instance(params, role, models_handler, opts, memory_sampler);
     }
 
     GGML_ABORT("invalid server role");
