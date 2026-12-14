@@ -117,8 +117,18 @@ public:
             return true;
         };
         if (configured.empty()) {
+            // Mirror the default model placement: integrated GPUs are used only when no discrete GPU exists.
+            bool has_gpu = false;
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                if (!consider(ggml_backend_dev_get(i))) {
+                has_gpu = has_gpu || ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            }
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                auto candidate = ggml_backend_dev_get(i);
+                const auto type = ggml_backend_dev_type(candidate);
+                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && (has_gpu || type != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                    continue;
+                }
+                if (!consider(candidate)) {
                     LOG_ERR("LLAMA_BENCH_MEM_LOG requires one configured SYCL device\n");
                     return false;
                 }
