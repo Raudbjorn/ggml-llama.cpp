@@ -1,5 +1,6 @@
 #include "file-lock.h"
 
+#include "common.h"
 #include "log.h"
 
 #include <chrono>
@@ -127,7 +128,7 @@ bool common_file_lock::acquire(const std::function<bool()> & keep_waiting) {
         std::error_code ec;
         auto lock_dir = std::filesystem::path(lock_path).parent_path();
         if (!lock_dir.empty()) {
-            std::filesystem::create_directories(lock_dir, ec);
+            common_create_directories(lock_dir, ec);
             if (ec) {
                 LOG_ERR("%s: unable to create lock directory '%s': %s\n", __func__, lock_dir.string().c_str(), ec.message().c_str());
                 return false;

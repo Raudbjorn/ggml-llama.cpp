@@ -6,6 +6,7 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "file-lock.h"
 #include "http.h"
 #include "log.h"
 
@@ -2943,6 +2944,19 @@ int main(void) {
                 ("test-model-resolution-cache-" + std::to_string(port));
     std::filesystem::remove_all(cache_dir);
     common_set_env("LLAMA_CACHE", cache_dir.string());
+
+#if defined(__linux__)
+    const auto locks = cache_dir / "locks";
+    std::filesystem::create_directories(locks);
+    std::filesystem::create_directory_symlink(locks, cache_dir / ".locks");
+    common_file_lock owner((cache_dir / ".locks" / "model.lock").string());
+    common_file_lock waiter((locks / "model.lock").string());
+    REQUIRE(owner.acquire());
+    REQUIRE(!waiter.acquire([] { return false; }));
+    owner.close();
+    REQUIRE(waiter.acquire([] { return false; }));
+    waiter.close();
+#endif
 
     std::thread server_thread([&server] { server.listen_after_bind(); });
     server.wait_until_ready();
