@@ -821,7 +821,7 @@ static void probe_attn_noflash(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * qq = turbo ? ggml_turbo_wht(ctx, q, 0, 0, innerq_scale) : q;
         // mirrors build_attn_mha's non-FA branch: kq = mul_mat(k, q); softmax; kqv = mul_mat(v_transposed, kq)
         ggml_tensor * kq = ggml_mul_mat(ctx, k, qq);
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(kq, GGML_PREC_F32));
         kq = ggml_soft_max_ext(ctx, kq, nullptr, scale, 0.0f);
         // Mirror build_attn_mha's FIXED !v_trans branch: block-quantized V
         // cannot be transposed post-hoc, so quantized V is dequantized to F32

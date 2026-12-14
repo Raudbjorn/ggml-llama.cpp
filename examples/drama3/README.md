@@ -55,7 +55,7 @@ python examples/drama3/prepare_backbone.py /models/drama-3 /models/drama-3-backb
 python convert_hf_to_gguf.py /models/drama-3-backbone --outtype bf16 --outfile /models/drama-3-backbone-bf16.gguf
 ```
 
-The staging command creates metadata and symlinks, without copying weights. Put the staging directory on a filesystem that supports symlinks; a CIFS NAS may reject them. Local staging links can point at NAS weights, while output and scratch files stay on the NAS. Mount the source at the same absolute path named in its verification receipt. The full `FishOmniModel` architecture stays unsupported by the ordinary converter. The staged architecture is explicitly `FishOmniBackboneForCausalLM`: it selects the Qwen3.5 MoE tensor/graph layout with noninterleaved partial RoPE and no MTP. Audio tensors stay in the original source for the external runtime.
+The staging command creates metadata and symlinks without copying weights. Put the staging directory on a filesystem that supports symlinks; a CIFS NAS may reject them. Mount the source at the same absolute path named in its verification receipt. The ordinary converter handles the full `FishOmniModel` separately. Staging selects `FishOmniBackboneForCausalLM` for the Qwen3.5 MoE backbone with noninterleaved partial RoPE and no MTP. Audio tensors stay in the original source for the external runtime.
 
 The published expert FP8 tensors are expanded using their 128x128 F32 block multipliers. BF16 expansion needs more memory than source FP8 and must count toward the complete runtime budget. Do not silently use `--fp8-as-q8` for protected boundary layers and then describe them as unchanged.
 
@@ -90,7 +90,7 @@ python examples/drama3/external_audio.py \
 
 The reference bridge keeps tower KV across the entire sequence for four shared and nine residual layers. `max_seq_len=11` is not a sliding context limit. It uses the official prompt and sampling code, including a 16-frame repeat-aware semantic sampling history. Optional `--references` takes a JSON list with `text` and pre-encoded `vq_codes`, generated using the same local codec. It refuses to report complete speech when generation reaches the frame limit without EOS.
 
-`encode_reference.py` creates that JSON from a local clip (up to 60 seconds) and its transcript. It records the codec/audio hashes and encoding dtype. Reuse the exact same reference JSON for baseline and candidate comparisons. Its default is CPU; CUDA reference encoding is opt-in.
+`encode_reference.py` creates that JSON from a local clip (up to 60 seconds) and its transcript. It records the codec/audio hashes and encoding dtype. Each reference must include a `codec_sha256` matching the verified synthesis codec. Re-encode older references without this field. Reuse the same reference JSON for baseline and candidate comparisons. Encoding defaults to CPU.
 
 The bridge reads selected embedding rows from the actual GGUF model through the llama backend and its format decoder. It keeps no duplicate source embedding table. An embedding-quantized candidate therefore uses its own quantized rows instead of accidentally hiding their error with the source BF16 table. Rows enter the external audio embedding mix in BF16, matching the reference tower's activation dtype.
 

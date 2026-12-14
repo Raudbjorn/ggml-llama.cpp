@@ -111,9 +111,16 @@ static double log_softmax(int n_vocab, const float * logits, uint16_t * log_prob
 // the last N tokens instead, so a long context can be evaluated at its deep end without buffering
 // logits (and base log-probs) for half the window. Both KLD passes must use the same value.
 static int ppl_first_scored(int n_ctx) {
-    const char * env = getenv("LLAMA_PPL_SCORE_TAIL");
-    const int tail = env ? atoi(env) : 0;
-    return tail > 0 && tail < n_ctx - 1 ? n_ctx - 1 - tail : n_ctx/2;
+    const char * env = std::getenv("LLAMA_PPL_SCORE_TAIL");
+    if (env) {
+        char * end = nullptr;
+        const long tail = std::strtol(env, &end, 10);
+        if (*end == '\0' && tail > 0 && tail < n_ctx) {
+            return n_ctx - 1 - int(tail);
+        }
+        LOG_WRN("LLAMA_PPL_SCORE_TAIL must be in [1, %d]; using midpoint scoring\n", n_ctx - 1);
+    }
+    return n_ctx/2;
 }
 
 static void process_logits(
@@ -1729,6 +1736,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     if (in.read((char *)tokens.data(), tokens.size()*sizeof(tokens[0])).fail()) {
         LOG_ERR("%s: failed reading evaluation tokens from %s\n", __func__, params.logits_file.c_str());
         return;
+    }
+
+    if (params.n_chunks >= 0) {
+        n_chunk = std::min(n_chunk, params.n_chunks);
     }
 
     const int n_batch = params.n_batch;

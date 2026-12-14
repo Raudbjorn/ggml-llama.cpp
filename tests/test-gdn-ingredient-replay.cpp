@@ -58,7 +58,7 @@ static float rnd(float lo, float hi) {
     return lo + u * (hi - lo);
 }
 
-// Runs one ggml_gated_delta_net call on `backend` with the given host-side inputs
+// Runs one ggml_gated_delta_net_snapshots call on `backend` with the given host-side inputs
 // (each sized for n_tokens tokens, H heads, S_v head width, n_seqs==1, no GQA) and
 // returns the full output buffer (attn scores followed by K snapshot/ingredient rows).
 static std::vector<float> run_gdn(
@@ -77,7 +77,7 @@ static std::vector<float> run_gdn(
     ggml_tensor * tstate = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H, 1);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
-    ggml_tensor * out = ggml_gated_delta_net_ext(ctx, tq, tk, tv, tg, tbeta, tstate, K, emit_mode);
+    ggml_tensor * out = ggml_gated_delta_net_snapshots(ctx, tq, tk, tv, tg, tbeta, tstate, K, emit_mode);
     ggml_build_forward_expand(gf, out);
 
     // allocate AFTER the graph (including its output tensor) is fully built, so `out` gets

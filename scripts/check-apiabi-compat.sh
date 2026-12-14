@@ -308,8 +308,10 @@ elif [ "$DO_CHECK" -eq 1 ]; then
     # From here on, collect tool failures without mistaking them for compatibility.
     set +e
 
+    ACC_STRICT=
+    [ "$STRICT" -eq 0 ] || ACC_STRICT="-strict"
     abi-compliance-checker \
-        -strict \
+        $ACC_STRICT \
         -source \
         -library "$PROJECT_NAME" \
         -old "$BUILD_DIR/apiabi/api.dump" \

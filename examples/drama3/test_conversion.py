@@ -13,6 +13,7 @@ import numpy as np
 
 from conversion import get_model_class
 from conversion.base import ModelBase, gguf
+from conversion.drama3 import Drama3MmprojModel, Drama3TextModel
 from conversion.fish_omni import FishOmniBackboneModel
 from conversion.qwen import Qwen3_5MoeTextModel
 from external_audio import DenseAttention, move_decode_modules, validate_single_speaker
@@ -53,8 +54,8 @@ class ConversionTests(unittest.TestCase):
 
     def test_explicit_architecture_only(self):
         self.assertIs(get_model_class("FishOmniBackboneForCausalLM"), FishOmniBackboneModel)
-        with self.assertRaises(NotImplementedError):
-            get_model_class("FishOmniModel")
+        self.assertIs(get_model_class("FishOmniModel"), Drama3TextModel)
+        self.assertIs(get_model_class("FishOmniModel", mmproj=True), Drama3MmprojModel)
 
     def test_rope_and_linear_metadata(self):
         model = self.model()

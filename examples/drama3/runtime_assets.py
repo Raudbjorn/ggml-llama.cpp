@@ -1,10 +1,8 @@
-"""Validate an audio-only community bundle independently of source receipts."""
+"""Validate local Drama-3 artifacts before conversion or inference."""
 import hashlib
 import json
 import re
 from pathlib import Path
-
-from safetensors import safe_open
 
 AUDIO_PREFIXES = ("audio_decoder.", "audio_decoder_mtp_shared.", "audio_decoder_mtp.")
 
@@ -22,19 +20,40 @@ def digest_file(path):
 
 
 def basename(value):
-    if not isinstance(value, str) or not value or Path(value).name != value or value in (".", ".."):
-        raise ValueError("Runtime manifest filenames must be basenames")
+    if (not isinstance(value, str) or not value or Path(value).name != value
+            or value in (".", "..") or "\\" in value or "\0" in value):
+        raise ValueError("Artifact filenames must be basenames")
     return value
 
 
 def check_file(path, entry):
-    if not isinstance(entry.get("bytes"), int) or entry["bytes"] <= 0 or not re.fullmatch("[0-9a-f]{64}", entry.get("sha256", "")):
+    size, digest = entry.get("bytes"), entry.get("sha256")
+    if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         raise ValueError(f"Invalid artifact identity: {path.name}")
-    if path.stat().st_size != entry["bytes"] or digest_file(path) != entry["sha256"]:
-        raise ValueError(f"Runtime artifact size or hash mismatch: {path.name}")
+    if path.stat().st_size != size or digest_file(path) != digest:
+        raise ValueError(f"Artifact size or hash mismatch: {path.name}")
+
+
+def verified_packed_shards(candidate, shards, entries):
+    if not isinstance(shards, list):
+        raise ValueError("Expected packed manifest shards array")
+    records = {}
+    for record in shards:
+        name = basename(record.get("file"))
+        if name in records:
+            raise ValueError(f"Duplicate packed shard record: {name}")
+        records[name] = record
+    used = {basename(entry.get("shard")) for entry in entries}
+    if missing := used - records.keys():
+        raise ValueError(f"Missing packed shard receipts: {sorted(missing)}")
+    for name, record in records.items():
+        check_file(candidate / name, record)
+    return used
 
 
 def verified_runtime_assets(source: Path, manifest_path: Path, gguf: Path | None = None):
+    from safetensors import safe_open
+
     manifest = json.loads(manifest_path.read_text())
     if manifest.get("schema_version") != 1 or manifest.get("artifact_kind") != "drama3-runtime-assets":
         raise ValueError("Unsupported runtime manifest schema")

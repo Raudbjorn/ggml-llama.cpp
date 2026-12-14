@@ -1,4 +1,4 @@
-#include "llama.h"
+#include "llama-cpp.h"
 #include "llama-model.h"
 #include "nlohmann/json.hpp"
 
@@ -18,8 +18,9 @@ int main(int argc, char ** argv) {
     }
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
+    int result = 0;
     try {
-        ggml_backend_load_all();
+        llama_backend_init();
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = argc > 2 ? std::stoi(argv[2]) : 0;
         model = llama_model_load_from_file(argv[1], mp);
@@ -30,6 +31,7 @@ int main(int argc, char ** argv) {
         cp.n_ctx = argc > 3 ? std::stoul(argv[3]) : 16384;
         cp.n_batch = 64;
         cp.n_ubatch = 8;
+        cp.n_outputs_max_per_seq = 0;
         cp.n_threads = 2;
         cp.n_threads_batch = 2;
         cp.embeddings = true;
@@ -40,11 +42,15 @@ int main(int argc, char ** argv) {
         }
         const int n_embd = llama_model_n_embd(model);
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        if (llama_model_n_embd_inp(model) != n_embd || llama_model_n_embd_out(model) != n_embd) {
+            throw std::runtime_error("Backbone requires matching input and output embedding widths");
+        }
         const auto * embedding_tensor = model->tok_embd;
         if (!embedding_tensor || embedding_tensor->ne[0] != n_embd || embedding_tensor->ne[1] != n_vocab) {
             throw std::runtime_error("Invalid native token embedding table");
         }
-        int position = 0;
+        llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+        llama_pos position = 0;
         std::cout << json({{"ready", true}, {"n_embd", n_embd}, {"n_vocab", n_vocab}, {"embedding_type", ggml_type_name(embedding_tensor->type)}, {"scope", "backbone_only"}}).dump() << std::endl;
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -93,30 +99,29 @@ int main(int argc, char ** argv) {
                     throw std::runtime_error("Candidate ID outside vocabulary");
                 }
             }
-            auto batch = llama_batch_init(rows.size(), n_embd, 1);
-            batch.n_tokens = rows.size();
+            llama_batch_ext_clear(batch.get());
             for (size_t row = 0; row < rows.size(); ++row) {
                 if (rows[row].size() != size_t(n_embd)) {
-                    llama_batch_free(batch);
                     throw std::runtime_error("Embedding width does not match backbone");
                 }
-                for (int col = 0; col < n_embd; ++col) {
-                    if (!std::isfinite(rows[row][col])) {
-                        llama_batch_free(batch);
+                for (float value : rows[row]) {
+                    if (!std::isfinite(value)) {
                         throw std::runtime_error("Nonfinite input embedding");
                     }
-                    batch.embd[row * n_embd + col] = rows[row][col];
                 }
-                batch.pos[row] = position + row;
-                batch.n_seq_id[row] = 1;
-                batch.seq_id[row][0] = 0;
-                batch.logits[row] = 1;
+                const int32_t idx = llama_batch_ext_add_embd(batch.get(), 0, { rows[row].data(), 1, rows[row].size() });
+                const llama_pos p = position + static_cast<llama_pos>(row);
+                // Embedding rows need explicit text coordinates on M-RoPE models.
+                const llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, 0 };
+                if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, pos) ||
+                        !llama_batch_ext_set_output_logits(batch.get(), idx, true)) {
+                    throw std::runtime_error("Cannot add backbone embedding to batch");
+                }
             }
             const auto decode_started = std::chrono::steady_clock::now();
-            const int status = llama_decode(ctx, batch);
+            const int status = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             llama_synchronize(ctx);
             const double decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_started).count();
-            llama_batch_free(batch);
             if (status != 0) {
                 throw std::runtime_error("Backbone decode failed: " + std::to_string(status));
             }
@@ -140,11 +145,10 @@ int main(int argc, char ** argv) {
         }
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
-        llama_free(ctx);
-        llama_model_free(model);
-        return 1;
+        result = 1;
     }
     llama_free(ctx);
     llama_model_free(model);
-    return 0;
+    llama_backend_free();
+    return result;
 }

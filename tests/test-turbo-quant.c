@@ -20,7 +20,7 @@ extern void turbo_cpu_fwht_inverse(float * x, int group_size);
 _Static_assert(GGML_TYPE_TURBO2_0 == 43 && GGML_TYPE_TURBO3_0 == 44 && GGML_TYPE_TURBO4_0 == 45 &&
                GGML_TYPE_TQ3_1S == 46 && GGML_TYPE_TQ4_1S == 47 && GGML_TYPE_Q8_CR == 48 &&
                GGML_TYPE_Q5_CR == 49 && GGML_TYPE_Q6_CR == 50 && GGML_TYPE_TURBO5_0 == 51 &&
-               GGML_TYPE_TURBO6_0 == 52 && GGML_TYPE_TQ3_4S == 53, "stable serialized type IDs");
+               GGML_TYPE_TURBO6_0 == 52 && GGML_TYPE_TQ3_4S == 53 && GGML_TYPE_F8_E4M3 == 54, "stable runtime type IDs");
 
 /* Must match GGML_TQ_DOT_CHUNK in ggml/src/ggml-cpu/ggml-cpu.c. */
 #define TQ_DOT_CHUNK 256
@@ -274,6 +274,21 @@ int main(void) {
         printf("\n");
         if (failures) {
             printf("=== FAILED: %d small-scale round trips ===\n", failures);
+            return 1;
+        }
+    }
+
+    // TQ3_4S has one fp16 scale at the start of each 56-byte super-block.
+    uint16_t blocks[2][28] = { { 0 }, { 0x7bff } };
+    if (!ggml_validate_row_data(GGML_TYPE_TQ3_4S, blocks, sizeof(blocks))) {
+        fprintf(stderr, "TQ3_4S rejected a finite scale\n");
+        return 1;
+    }
+    const uint16_t nonfinite[] = { 0x7c00, 0xfc00, 0x7e00 };
+    for (size_t i = 0; i < sizeof(nonfinite)/sizeof(nonfinite[0]); ++i) {
+        blocks[1][0] = nonfinite[i];
+        if (ggml_validate_row_data(GGML_TYPE_TQ3_4S, blocks, sizeof(blocks))) {
+            fprintf(stderr, "TQ3_4S accepted a non-finite scale in the second block\n");
             return 1;
         }
     }

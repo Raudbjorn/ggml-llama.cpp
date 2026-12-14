@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gguf-py"))
 from conversion.base import gguf
 from conversion.fish_omni import FishOmniBackboneModel
-from prepare_backbone import stage, verified_source
+from prepare_backbone import stage
+from runtime_assets import verified_packed_shards
 
 PACKED = {"tq4_1s": gguf.GGMLQuantizationType.TQ4_1S, "q4_k": gguf.GGMLQuantizationType.Q4_K}
 EXPERT = re.compile(r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight")
@@ -42,34 +43,22 @@ def main():
     os.environ["TMPDIR"] = str(args.temp_dir.resolve())
     import tempfile
     tempfile.tempdir = str(args.temp_dir.resolve())
-    stage(args.source, args.staged_metadata, args.verified_source_receipt)
     manifest = json.loads((args.candidate / "packed-manifest.json").read_text())
     if manifest.get("schema_version") != 1 or manifest.get("candidate") != "C0" or manifest.get("model_type") != "fish_omni":
         raise ValueError("Only the version-1 C0 Fish packed manifest is supported")
-    verified_source(args.source, args.verified_source_receipt, manifest["source_revision"])
+    if not isinstance(manifest.get("source_revision"), str):
+        raise ValueError("Expected a packed source revision")
     entries = manifest["entries"]
     if not isinstance(entries, list):
         raise ValueError("Expected packed manifest entries array")
     entry_map = {entry["name"]: entry for entry in entries}
     if len(entry_map) != len(entries):
         raise ValueError("Duplicate packed entry names")
-    source_index = json.loads((args.source / "model.safetensors.index.json").read_text())["weight_map"]
+    source_index = stage(args.source, args.staged_metadata, args.verified_source_receipt, expected_revision=manifest["source_revision"])
     removed_scales = {entry["source_scale_tensor"] for entry in entries if entry["format"] in PACKED}
     if set(entry_map) != set(source_index) - removed_scales:
         raise ValueError("Packed candidate and source tensor sets differ")
-    for shard in manifest["shards"]:
-        filename = shard["file"]
-        if Path(filename).name != filename:
-            raise ValueError("Invalid candidate shard filename")
-        path = args.candidate / filename
-        if path.stat().st_size != shard["bytes"]:
-            raise ValueError("Candidate shard size differs from its receipt")
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            while block := stream.read(8 * 1024 * 1024):
-                digest.update(block)
-        if digest.hexdigest() != shard["sha256"]:
-            raise ValueError("Candidate shard hash differs from its receipt")
+    shards = verified_packed_shards(args.candidate, manifest.get("shards"), entries)
     model = FishOmniBackboneModel(args.staged_metadata, gguf.LlamaFileType.MOSTLY_BF16, args.output, use_temp_file=True, model_name="Drama-3-backbone-C0")
     writer = model.gguf_writer
     groups = {}
@@ -87,7 +76,7 @@ def main():
         raise ValueError("Missing packed interior expert group")
     receipts = []
     pool = ExitStack()
-    readers = {shard: pool.enter_context(safe_open(args.candidate / shard, framework="pt", device="cpu")) for shard in {entry["shard"] for entry in entries}}
+    readers = {shard: pool.enter_context(safe_open(args.candidate / shard, framework="pt", device="cpu")) for shard in shards}
 
     def tensor(entry):
         value = readers[entry["shard"]].get_tensor(entry["name"])

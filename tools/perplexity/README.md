@@ -14,8 +14,9 @@ By default only the mean perplexity value and the corresponding uncertainty is c
 The uncertainty is determined empirically by assuming a Gaussian distribution of the "correct" logits per and then applying error propagation.
 
 Set `LLAMA_PPL_SCORE_TAIL=N` to score only the last `N` predictions per context
-instead of the default second half. Use the same value when writing and reading
-a KLD file: the file does not record the tail length.
+instead of the default second half. Valid values are 1 through `n_ctx - 1`
+inclusive (for example, 511 at `-c 512`). Use the same value when writing
+and reading a KLD file: the file does not record the tail length.
 
 More statistics can be obtained by recording the logits from the FP16 version of a model.
 To do this, supply `perplexity` with `--kl-divergence-base path/to/logit/binary/file.kld`.

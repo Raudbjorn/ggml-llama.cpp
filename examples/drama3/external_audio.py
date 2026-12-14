@@ -1,27 +1,89 @@
 #!/usr/bin/env python3
 """One-stream experimental llama backbone + pinned SGLang-Omni audio runtime."""
 import argparse
-import hashlib
 import json
 import math
 import os
 import re
-import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 PROCESS_STARTED = time.monotonic()
 import torch
 from safetensors import safe_open
+from native_bridge import NativeBridge
 from prepare_backbone import verified_source
-from runtime_assets import verified_runtime_assets
+from runtime_assets import digest_file, verified_runtime_assets
 
 
 def validate_single_speaker(texts):
     for text in texts:
         if "<|audio_separator|>" in text or any(match.group(1) != "0" for match in re.finditer(r"<\|speaker:([0-9]+)\|>", text)):
             raise ValueError("Experimental bridge supports speaker 0 only; speaker/separator generation is not implemented")
+
+
+def verified_audio_inputs(source, gguf, references, *, receipt=None, runtime_manifest=None):
+    if runtime_manifest:
+        runtime = verified_runtime_assets(source, runtime_manifest, gguf)
+        revision = runtime["source_revision"]
+        files = runtime["files"]
+        codec_hash = files["codec.pth"]["sha256"]
+        index_name = runtime["audio_index"]
+        model_hash = runtime["gguf"]["sha256"]
+    else:
+        index_name = "model.safetensors.index.json"
+        verification = verified_source(source, receipt, required=("config.json", "tokenizer.json", index_name, "codec.pth"))
+        revision = verification["revision"]
+        files = verification["sha256"]
+        codec_hash = files["codec.pth"]
+        model_hash = None
+    index = json.loads((source / index_name).read_text())["weight_map"]
+    if missing := set(index.values()) - files.keys():
+        raise ValueError(f"Missing verified audio source shard hashes: {sorted(missing)}")
+    for number, descriptor in enumerate(references, 1):
+        if descriptor.get("codec_sha256") != codec_hash:
+            raise ValueError(f"Reference {number} has missing or mismatched codec_sha256; regenerate with encode_reference.py using this codec")
+    return revision, index, model_hash
+
+
+def success_outputs(out):
+    paths = (out, out.with_suffix(".frames.json"), out.with_suffix(".run.json"), out.with_suffix(".complete.json"))
+    for path in paths:
+        if os.path.lexists(path):
+            raise FileExistsError(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return paths
+
+
+def _remove_published(staged, path):
+    with suppress(FileNotFoundError):
+        if os.path.samestat(staged.stat(), path.lstat()):
+            path.unlink()
+
+
+@contextmanager
+def staged_outputs(paths):
+    with tempfile.TemporaryDirectory(dir=paths[0].parent) as directory:
+        staged = [Path(directory) / path.name for path in paths]
+        yield staged
+        # A competing writer can claim a name after preflight. Never replace it.
+        with ExitStack() as rollback:
+            for temporary, path in zip(staged, paths):
+                os.link(temporary, path)
+                rollback.callback(_remove_published, temporary, path)
+            rollback.pop_all()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def codec_indices(code_rows, device):
+    # DAC clamps residual IDs in place, even when no device transfer is needed.
+    return code_rows[:, 1:].T.unsqueeze(0).to(device, copy=True)
 
 
 class DenseAttention:
@@ -48,27 +110,23 @@ class DenseAttention:
         return torch.stack(result)
 
 
-class Backbone:
+class Backbone(NativeBridge):
     def __init__(self, binary, gguf, gpu_layers, context, config):
-        self.process = subprocess.Popen([str(binary), str(gguf), str(gpu_layers), str(context)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        ready = json.loads(self.process.stdout.readline())
-        if ready.get("n_embd") != config.text_config.hidden_size or ready.get("n_vocab") != config.text_config.vocab_size:
-            self.close()
-            raise ValueError("Backbone dimensions do not match Fish source")
+        dimensions = config.text_config.hidden_size, config.text_config.vocab_size
         self.candidates = sorted({config.eos_token_id, *range(config.semantic_start_token_id, config.semantic_end_token_id + 1)})
+        super().__init__([str(binary), str(gguf), str(gpu_layers), str(context)])
+        if (self.ready.get("n_embd"), self.ready.get("n_vocab")) != dimensions:
+            self.close(abort=True)
+            raise ValueError("Backbone dimensions do not match Fish source")
 
     def token_embeddings(self, token_ids, device, dtype):
-        self.process.stdin.write(json.dumps({"token_ids": token_ids.cpu().tolist()}) + "\n")
-        self.process.stdin.flush()
-        result = json.loads(self.process.stdout.readline())
+        result = self.request({"token_ids": token_ids.cpu().tolist()})
         self.last_lookup_timing = result.get("timings", {})
         return torch.tensor(result["token_embeddings"], device=device, dtype=dtype)
 
     def forward(self, embeddings, device, dtype):
         request = {"embeddings": embeddings.float().cpu().tolist(), "candidate_ids": self.candidates}
-        self.process.stdin.write(json.dumps(request) + "\n")
-        self.process.stdin.flush()
-        result = json.loads(self.process.stdout.readline())
+        result = self.request(request)
         self.last_forward_timing = result.get("timings", {})
         if result.get("candidate_ids") != self.candidates:
             raise ValueError("Backbone candidate order mismatch")
@@ -78,11 +136,6 @@ class Backbone:
         logits = torch.full((hidden.shape[0], self.candidates[-1] + 1), -torch.inf, device=device)
         logits[:, self.candidates] = values
         return hidden, logits
-
-    def close(self):
-        if self.process.stdin:
-            self.process.stdin.close()
-        self.process.wait(timeout=30)
 
 
 def checkpoint_tensors(source, index, predicate):
@@ -136,19 +189,34 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--gguf-sha256", help="Previously computed SHA256 of this immutable GGUF; otherwise hash it once here")
     args = parser.parse_args()
+    outputs = success_outputs(args.out)
+    device = torch.device(args.device)
     reference_descriptors = json.loads(args.references.read_text()) if args.references else []
     validate_single_speaker([args.text, *(item["text"] for item in reference_descriptors)])
     timings = {}
     def progress(phase, **details):
         print(json.dumps({"phase": phase, "process_seconds": round(time.monotonic() - PROCESS_STARTED, 3), **details}), file=sys.stderr, flush=True)
     def stamp():
-        if torch.cuda.is_available() and args.device.startswith("cuda"):
-            torch.cuda.synchronize()
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(device)
         return time.monotonic()
-    def atomic_json(path, value):
-        temporary = path.with_name(path.name + ".partial")
-        temporary.write_text(json.dumps(value, indent=2) + "\n")
-        temporary.replace(path)
+
+    source = args.source.resolve(strict=True)
+    if args.runtime_manifest:
+        progress("runtime_asset_verification_started")
+    source_revision, index, model_hash = verified_audio_inputs(source, args.gguf, reference_descriptors,
+                                                              receipt=args.verified_source_receipt, runtime_manifest=args.runtime_manifest)
+    if args.runtime_manifest:
+        progress("runtime_asset_verification_finished")
+        if args.gguf_sha256 is not None and args.gguf_sha256 != model_hash:
+            raise ValueError("Explicit GGUF digest differs from the verified runtime manifest")
+    else:
+        model_hash = args.gguf_sha256
+    if model_hash is None:
+        model_hash = digest_file(args.gguf)
+    if len(model_hash) != 64 or any(c not in "0123456789abcdef" for c in model_hash):
+        raise ValueError("Expected a lowercase SHA256 digest")
+
     torch.manual_seed(args.seed)
     for variable in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ[variable] = "1"
@@ -159,36 +227,10 @@ def main():
     from sglang_omni.models.fishaudio_drama3.weights import load_audio_decoder_weights
     from tokenizers import Tokenizer
     import soundfile
-
-    source = args.source.resolve(strict=True)
-    runtime = None
-    if args.runtime_manifest:
-        progress("runtime_asset_verification_started")
-        runtime = verified_runtime_assets(source, args.runtime_manifest, args.gguf)
-        progress("runtime_asset_verification_finished")
-    else:
-        verified_source(source, args.verified_source_receipt)
-    if args.out.exists():
-        raise FileExistsError(args.out)
-    model_hash = runtime["gguf"]["sha256"] if runtime else args.gguf_sha256
-    if runtime and args.gguf_sha256 is not None and args.gguf_sha256 != model_hash:
-        raise ValueError("Explicit GGUF digest differs from the verified runtime manifest")
-    if model_hash is None:
-        digest = hashlib.sha256()
-        with args.gguf.open("rb") as stream:
-            while block := stream.read(8 * 1024 * 1024):
-                digest.update(block)
-        model_hash = digest.hexdigest()
-    if len(model_hash) != 64 or any(c not in "0123456789abcdef" for c in model_hash):
-        raise ValueError("Expected a lowercase SHA256 digest")
     load_started = stamp()
     progress("audio_tower_load_started")
     config = FishOmniConfig(**json.loads((source / "config.json").read_text()))
-    index = json.loads((source / (runtime["audio_index"] if runtime else "model.safetensors.index.json")).read_text())["weight_map"]
-    for shard in set(index.values()):
-        if not (source / shard).is_file():
-            raise FileNotFoundError(source / shard)
-    device, dtype = torch.device(args.device), torch.bfloat16
+    dtype = torch.bfloat16
     old_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(dtype)
@@ -208,9 +250,9 @@ def main():
     attention = DenseAttention(config.audio_decoder_config.n_head, config.audio_decoder_config.n_local_heads, config.audio_decoder_config.head_dim)
     progress("backbone_load_started")
     backbone = Backbone(args.binary, args.gguf, args.gpu_layers, args.context, config)
-    progress("backbone_load_finished")
-    timings["model_and_audio_tower_load_seconds"] = stamp() - load_started
     try:
+        progress("backbone_load_finished")
+        timings["model_and_audio_tower_load_seconds"] = stamp() - load_started
         prefill_started = stamp()
         progress("prefill_started", rows=int(frames.shape[0]))
         all_hidden = []
@@ -282,11 +324,11 @@ def main():
             token_embeddings = backbone.token_embeddings(frame[:, 0], device, dtype)
             hidden, logits = backbone.forward(decoder.embed_backbone(frame, token_embeddings), device, dtype)
         else:
-            args.out.parent.mkdir(parents=True, exist_ok=True)
-            atomic_json(args.out.with_suffix(".failed.frames.json"), [frame.tolist() for frame in generated])
-            atomic_json(args.out.with_suffix(".failure.json"), {"eos": False, "reason": "frame_limit_without_eos", "frames": len(generated),
-                        "max_frames": args.max_frames, "prompt": args.text, "seed": args.seed, "gguf_sha256": model_hash,
-                        "quality_status": "UNQUALIFIED failed diagnostic; no complete WAV published"})
+            with staged_outputs((args.out.with_suffix(".failed.frames.json"), args.out.with_suffix(".failure.json"))) as (codes, failure):
+                write_json(codes, [frame.tolist() for frame in generated])
+                write_json(failure, {"eos": False, "reason": "frame_limit_without_eos", "frames": len(generated),
+                           "max_frames": args.max_frames, "prompt": args.text, "seed": args.seed, "gguf_sha256": model_hash,
+                           "quality_status": "UNQUALIFIED failed diagnostic; no complete WAV published"})
             raise RuntimeError("Frame limit reached without EOS; refusing to report complete speech")
         if not generated:
             raise RuntimeError("No audio frames generated")
@@ -298,35 +340,33 @@ def main():
         timings["codec_load_seconds"] = stamp() - codec_started
         progress("codec_load_finished")
         vocode_started = stamp()
-        audio = codec.from_indices(code_rows[:, 1:].T.unsqueeze(0).to(device))
+        audio = codec.from_indices(codec_indices(code_rows, device))
         samples = audio.squeeze().float().cpu().numpy()
         timings["vocode_seconds"] = stamp() - vocode_started
         if samples.ndim != 1 or samples.size == 0 or not torch.isfinite(audio).all() or codec.sample_rate <= 0:
             raise RuntimeError("Invalid synthesized waveform")
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        partial = args.out.with_name(args.out.stem + ".partial.wav")
-        write_started = stamp()
-        soundfile.write(partial, samples, codec.sample_rate, format="WAV")
-        info = soundfile.info(partial)
-        if info.frames != samples.size or info.samplerate != codec.sample_rate:
-            raise RuntimeError("Written waveform failed sanity checks")
-        partial.replace(args.out)
-        timings["wav_write_seconds"] = stamp() - write_started
-        timings["first_complete_wav_since_process_seconds"] = stamp() - PROCESS_STARTED
-        duration = samples.size / codec.sample_rate
-        timings["process_to_wav_seconds"] = stamp() - PROCESS_STARTED
-        timings["generation_rtf"] = timings["generation_loop_seconds"] / duration
-        timings["total_rtf"] = timings["process_to_wav_seconds"] / duration
-        atomic_json(args.out.with_suffix(".frames.json"), code_rows.tolist())
-        report = {"source_revision": runtime["source_revision"] if runtime else source.name, "gguf_sha256": model_hash, "prompt": args.text,
-                  "prompt_rows": int(frames.shape[0]), "eos": eos, "frames": len(generated), "audio_seconds": duration, "sample_rate": codec.sample_rate,
-                  "timings": timings, "timing_scope": "monotonic Python process entry through complete WAV; code-frame latency is not audible TTFA",
-                  "cold_warm": "new backbone process and audio tower/codec per invocation; filesystem cache state uncontrolled",
-                  "settings": {"seed": args.seed, "context": args.context, "max_frames": args.max_frames, "temperature": 1.0, "top_k": 30, "top_p": 0.9, "native_microbatch": 8},
-                  "hardware": {"device": str(device), "name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU", "torch": torch.__version__},
-                  "backend": {"backbone": "TheTom/llama-cpp-turboquant", "gpu_layers": args.gpu_layers, "audio": "SGLang-Omni PyTorch DenseAttention bridge", "codec": "local source DAC F32 decode-only modules"}}
-        atomic_json(args.out.with_suffix(".run.json"), report)
-        atomic_json(args.out.with_suffix(".complete.json"), {"wav": args.out.name, "sha256": hashlib.sha256(args.out.read_bytes()).hexdigest(), "eos": True, "audio_seconds": duration})
+        with staged_outputs(outputs) as (wav, frame_log, run_log, receipt):
+            write_started = stamp()
+            soundfile.write(wav, samples, codec.sample_rate, format="WAV")
+            info = soundfile.info(wav)
+            if info.frames != samples.size or info.samplerate != codec.sample_rate:
+                raise RuntimeError("Written waveform failed sanity checks")
+            timings["wav_write_seconds"] = stamp() - write_started
+            timings["first_complete_wav_since_process_seconds"] = stamp() - PROCESS_STARTED
+            duration = samples.size / codec.sample_rate
+            timings["process_to_wav_seconds"] = stamp() - PROCESS_STARTED
+            timings["generation_rtf"] = timings["generation_loop_seconds"] / duration
+            timings["total_rtf"] = timings["process_to_wav_seconds"] / duration
+            write_json(frame_log, code_rows.tolist())
+            report = {"source_revision": source_revision, "gguf_sha256": model_hash, "prompt": args.text,
+                      "prompt_rows": int(frames.shape[0]), "eos": eos, "frames": len(generated), "audio_seconds": duration, "sample_rate": codec.sample_rate,
+                      "timings": timings, "timing_scope": "monotonic Python process entry through complete WAV; code-frame latency is not audible TTFA",
+                      "cold_warm": "new backbone process and audio tower/codec per invocation; filesystem cache state uncontrolled",
+                      "settings": {"seed": args.seed, "context": args.context, "max_frames": args.max_frames, "temperature": 1.0, "top_k": 30, "top_p": 0.9, "native_microbatch": 8},
+                      "hardware": {"device": str(device), "name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU", "torch": torch.__version__},
+                      "backend": {"backbone": "TheTom/llama-cpp-turboquant", "gpu_layers": args.gpu_layers, "audio": "SGLang-Omni PyTorch DenseAttention bridge", "codec": "local source DAC F32 decode-only modules"}}
+            write_json(run_log, report)
+            write_json(receipt, {"wav": args.out.name, "sha256": digest_file(wav), "eos": True, "audio_seconds": duration})
         progress("complete_wav", path=str(args.out), audio_seconds=duration)
     finally:
         backbone.close()

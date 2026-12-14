@@ -3,6 +3,12 @@
 
 #include "common.hpp"
 
+#if defined(GGML_SYCL_SUPPORT_XMX) && (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 8)
+#define GGML_SYCL_FA_XMX_BUILD 1
+#else
+#define GGML_SYCL_FA_XMX_BUILD 0
+#endif
+
 // XMX (Intel Xe Matrix Extensions / DPAS) flash-attention path.
 //
 // Status: first ggml-sycl integration cut, correct but not yet performance

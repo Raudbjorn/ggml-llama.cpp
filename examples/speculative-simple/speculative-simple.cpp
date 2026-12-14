@@ -119,7 +119,12 @@ int main(int argc, char ** argv) {
     // init the speculator
     const auto & params_spec = params.speculative;
 
-    struct common_speculative * spec = common_speculative_init(params.speculative, 1);
+    struct common_speculative * spec = nullptr;
+    try {
+        spec = common_speculative_init(params.speculative, 1);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+    }
 
     if (spec == nullptr) {
         LOG_ERR("%s", "failed to initialize speculative decoding\n");
@@ -253,11 +258,11 @@ int main(int argc, char ** argv) {
                 batch_tgt.add(draft[i], n_past + i, seq_id, true);
             }
 
-
+            auto * batch = batch_tgt.get();
 #ifdef LLAMA_TEST_SPEC_CONSUMER
-            fixture.decode(batch_tgt.get(), seq_id, repairing);
+            fixture.decode(batch, seq_id, repairing);
 #endif
-            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
                 LOG_ERR("%s: failed to decode the target batch\n", __func__);
                 common_speculative_verify_end(spec, verify_phase);
                 return 1;
