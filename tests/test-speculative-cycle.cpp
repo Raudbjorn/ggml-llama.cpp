@@ -1,5 +1,6 @@
 #include "speculative-cycle.h"
 #include "log.h"
+#include "ggml.h"
 
 #undef NDEBUG
 #include <cassert>
@@ -176,6 +177,8 @@ static int run(int argc, char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    // The recorder timestamps rows with ggml_time_us(), which needs the timer initialized first.
+    ggml_time_init();
     const int result = run(argc, argv);
     // Recorder rows are synchronous, but their identity/profile logs use a worker thread.
     common_log_flush(common_log_main());

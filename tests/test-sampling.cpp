@@ -338,8 +338,8 @@ static void test_perf() {
 void test_speculative_sampling();
 
 int main(void) {
-    test_speculative_sampling();
     ggml_time_init();
+    test_speculative_sampling();
 
     test_dist_singleton_rng();
 
