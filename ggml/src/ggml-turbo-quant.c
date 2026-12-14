@@ -2,13 +2,14 @@
  * TurboQuant: KV cache compression via PolarQuant + QJL
  * Based on: arXiv 2504.19874 (ICLR 2026)
  *
- * Implements GGML_TYPE_TURBO2_0 (2-bit), GGML_TYPE_TURBO3_0 (3-bit) and
- * GGML_TYPE_TURBO4_0 (4-bit) for use as --cache-type-k turboN in llama-server.
+ * Implements 2- through 6-bit TurboQuant KV caches and TQ3_1S, TQ4_1S and
+ * TQ3_4S weight quantization.
  */
 
 #include "ggml-quants.h"
 #include "ggml-common.h"
 #include "ggml-impl.h"
+#include "ggml-turbo-wht-signs.h"
 
 #define _USE_MATH_DEFINES
 #include <math.h>
@@ -77,7 +78,7 @@ static void turbo_init_rotation(void) {
     const int d = TURBO_D;
 
     /* Generate random Gaussian matrix directly into turbo_rotation.
-     * Previous code used a 64KB stack-local G[] then memcpy'd — this
+     * Previous code used a 64KB stack-local G[] then memcpy'd - this
      * caused stack overflow on llama.cpp worker threads with reduced
      * stack sizes. */
     turbo_prng_seed(TURBO_SEED_ROTATION);
@@ -207,7 +208,7 @@ static int nearest_centroid_4bit(float val) {
 /* ---------- TURBO6: 64 Lloyd-Max centroids for N(0, 1/128) ----------
  *
  * Same generator as the shipped 3-bit and 4-bit tables. Per-coordinate rmse 0.0254 sigma,
- * vs 0.0975 sigma for the 16-level 4-bit table. Mirrored in the CUDA header.
+ * vs 0.0975 sigma for the 16-level 4-bit table.
  */
 static const float TURBO6_CENTROIDS[64] = {
     -0.330935f, -0.286417f, -0.257865f, -0.236198f,
@@ -267,7 +268,7 @@ static int nearest_centroid_6bit(float val) {
 /* ---------- TURBO5: 32 Lloyd-Max centroids for N(0, 1/128) ----------
  *
  * Same generator as the turbo6 table. Per-coordinate rmse 0.0501 sigma (turbo6: 0.0254, turbo4:
- * 0.0975). Antisymmetric (c[31-i] == -c[i]). Mirrored in the CUDA header.
+ * 0.0975). Antisymmetric (c[31-i] == -c[i]).
  */
 static const float TURBO5_CENTROIDS[32] = {
     -0.288236f, -0.237892f, -0.204892f, -0.179348f,
@@ -308,27 +309,11 @@ static int nearest_centroid_5bit(float val) {
     return lo;
 }
 
-/* ---------- WHT sign arrays (must match CUDA/Metal, seed=42) ---------- */
-
-static const float turbo_cpu_s1[128] = {
-    -1,1,1,-1,-1,1,-1,1,-1,-1,1,1,1,1,1,1,1,-1,1,-1,1,-1,-1,1,1,1,-1,1,1,-1,-1,-1,
-    -1,1,1,-1,1,1,-1,1,-1,1,1,-1,-1,1,-1,1,1,1,1,-1,-1,-1,-1,-1,1,-1,1,1,1,1,-1,1,
-    -1,-1,1,-1,-1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,1,-1,-1,1,1,1,-1,-1,1,1,-1,1,1,-1,1,-1,
-    -1,1,1,-1,1,-1,1,-1,1,1,1,1,-1,1,-1,1,1,-1,1,1,-1,-1,-1,-1,-1,1,1,-1,1,1,-1,1
-};
-
-static const float turbo_cpu_s2[128] = {
-    1,1,1,1,-1,1,1,-1,1,-1,-1,-1,1,-1,-1,-1,1,1,-1,-1,1,-1,1,-1,1,-1,-1,1,-1,1,1,1,
-    1,1,-1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,1,-1,1,-1,1,1,1,-1,-1,1,-1,-1,-1,-1,-1,-1,1,1,
-    1,-1,1,-1,-1,-1,-1,1,-1,1,-1,1,-1,-1,1,1,-1,1,-1,1,1,-1,1,-1,-1,-1,-1,1,-1,-1,1,-1,
-    1,-1,1,1,1,-1,-1,1,-1,1,-1,1,1,-1,-1,1,-1,1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,-1
-};
-
 /* ---------- CPU forward WHT (in-place, group_size elements) ---------- */
 
 static void turbo_cpu_fwht(float * x, int group_size) {
-    const float * s1 = turbo_cpu_s1;
-    const float * s2 = turbo_cpu_s2;
+    const float * s1 = TURBO_WHT_SIGNS1;
+    const float * s2 = TURBO_WHT_SIGNS2;
     const float inv_sqrt = (group_size == 128) ? 0.08838834764831845f : 0.125f;
 
     // signs1
@@ -358,8 +343,8 @@ static void turbo_cpu_fwht(float * x, int group_size) {
  *     x = D(s1) * N * H * D(s2) * y
  */
 GGML_API void turbo_cpu_fwht_inverse(float * x, int group_size) {
-    const float * s1 = turbo_cpu_s1;
-    const float * s2 = turbo_cpu_s2;
+    const float * s1 = TURBO_WHT_SIGNS1;
+    const float * s2 = TURBO_WHT_SIGNS2;
     const float inv_sqrt = (group_size == 128) ? 0.08838834764831845f : 0.125f;
 
     // signs2 (undoes the s2 that was applied last in the forward pass)
@@ -654,6 +639,7 @@ void quantize_row_turbo4_0_ref(const float * GGML_RESTRICT x, block_turbo4_0 * G
         for (int i = 0; i < d; i++) {
             y[block].qs[i / 2] |= (uint8_t)((indices[i] & 0xF) << ((i % 2) * 4));
         }
+        y[block].rnorm = GGML_FP32_TO_FP16(0.0f);
 #else
         /* Legacy 3-bit + QJL: pack 3-bit indices + QJL signs */
         memset(y[block].qs, 0, d * 3 / 8);
@@ -685,8 +671,7 @@ void dequantize_row_turbo4_0(const block_turbo4_0 * GGML_RESTRICT x, float * GGM
     const int d  = QK_TURBO4;
 
 #if TURBO4_USE_4BIT
-    /* 4-bit PolarQuant: nibble unpack → centroid → inverse rotate → scale */
-    /* TODO: add proper 4-bit centroid table to C code (currently only in Metal) */
+    /* 4-bit PolarQuant: nibble unpack -> centroid -> inverse rotate -> scale */
     static const float CENTROIDS_4BIT[16] = {
         -0.241529f, -0.182877f, -0.143016f, -0.111036f,
         -0.083292f, -0.058050f, -0.034299f, -0.011349f,
@@ -773,8 +758,6 @@ size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
  * Same five-step pipeline as quantize_row_turbo4_0_ref, only the codebook and packing differ.
  */
 void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
-
     assert(k % QK_TURBO6 == 0);
     const int nb = k / QK_TURBO6;
     const int d  = QK_TURBO6;
@@ -788,17 +771,15 @@ void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * G
         float norm = sqrtf(norm_sq);
 
         /* Normalize */
-        float normalized[TURBO_D];
+        float rotated[TURBO_D];
         if (norm > 1e-10f) {
             const float inv = 1.0f / norm;
-            for (int i = 0; i < d; i++) normalized[i] = src[i] * inv;
+            for (int i = 0; i < d; i++) rotated[i] = src[i] * inv;
         } else {
-            memset(normalized, 0, d * sizeof(float));
+            memset(rotated, 0, d * sizeof(float));
         }
 
-        /* Step 2: Forward WHT rotation (matches CUDA set_rows) */
-        float rotated[TURBO_D];
-        memcpy(rotated, normalized, d * sizeof(float));
+        /* Step 2: Forward WHT rotation */
         turbo_cpu_fwht(rotated, d);
 
         /* Step 3: 6-bit quantization (64 centroids) */
@@ -828,8 +809,6 @@ void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * G
 }
 
 void dequantize_row_turbo6_0(const block_turbo6_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
-
     assert(k % QK_TURBO6 == 0);
     const int nb = k / QK_TURBO6;
     const int d  = QK_TURBO6;
@@ -871,8 +850,6 @@ size_t quantize_turbo6_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
  * Same pipeline as quantize_row_turbo6_0_ref with 32 centroids and a 1-bit high plane.
  */
 void quantize_row_turbo5_0_ref(const float * GGML_RESTRICT x, block_turbo5_0 * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
-
     assert(k % QK_TURBO5 == 0);
     const int nb = k / QK_TURBO5;
     const int d  = QK_TURBO5;
@@ -886,17 +863,15 @@ void quantize_row_turbo5_0_ref(const float * GGML_RESTRICT x, block_turbo5_0 * G
         float norm = sqrtf(norm_sq);
 
         /* Normalize */
-        float normalized[TURBO_D];
+        float rotated[TURBO_D];
         if (norm > 1e-10f) {
             const float inv = 1.0f / norm;
-            for (int i = 0; i < d; i++) normalized[i] = src[i] * inv;
+            for (int i = 0; i < d; i++) rotated[i] = src[i] * inv;
         } else {
-            memset(normalized, 0, d * sizeof(float));
+            memset(rotated, 0, d * sizeof(float));
         }
 
-        /* Step 2: Forward WHT rotation (matches CUDA set_rows) */
-        float rotated[TURBO_D];
-        memcpy(rotated, normalized, d * sizeof(float));
+        /* Step 2: Forward WHT rotation */
         turbo_cpu_fwht(rotated, d);
 
         /* Step 3: 5-bit quantization (32 centroids) */
@@ -929,8 +904,6 @@ void quantize_row_turbo5_0_ref(const float * GGML_RESTRICT x, block_turbo5_0 * G
 }
 
 void dequantize_row_turbo5_0(const block_turbo5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    turbo_init_rotation();
-
     assert(k % QK_TURBO5 == 0);
     const int nb = k / QK_TURBO5;
     const int d  = QK_TURBO5;

@@ -16,8 +16,9 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
                 data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
 }
 vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
-    return vec4(data_a[a_offset + ib    ], data_a[a_offset + ib + 1],
-                data_a[a_offset + ib + 2], data_a[a_offset + ib + 3]);
+    const vec2 a = data_a_packed64[(a_offset + ib)/2];
+    const vec2 b = data_a_packed64[(a_offset + ib)/2 + 1];
+    return vec4(a, b);
 }
 
 #endif
@@ -608,6 +609,35 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
+#if defined(DATA_A_TQ1_0)
+float tq1_0_val(uint ib, uint e, uint a_offset) {
+    const uint bidx = tq1_0_byte_of(e);
+    const uint qbyte = uint(bidx < 48u ? data_a[a_offset + ib].qs[bidx]
+                                       : data_a[a_offset + ib].qh[bidx - 48u]);
+    return float(tq1_0_trit(qbyte, tq1_0_digit_of(e))) - 1.0;
+}
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return vec2(tq1_0_val(ib, iqs, a_offset), tq1_0_val(ib, iqs + 1u, a_offset));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
+#if defined(DATA_A_TQ2_0)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    // elem e -> byte qs[(e/128)*32 + e%32], bits 2*((e%128)/32); w = q - 1 (d applied via get_dm)
+    const uint qsi   = (iqs / 128) * 32 + (iqs % 32);  // iqs even -> qsi, qsi+1 in same group/level
+    const uint shift = 2 * ((iqs % 128) / 32);
+
+    const uvec2 qs = uvec2(data_a[a_offset + ib].qs[qsi], data_a[a_offset + ib].qs[qsi + 1]);
+    return vec2((qs >> shift) & 3) - 1.0;
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
 #if defined(DATA_A_Q3_K)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     iqs /= 2;
@@ -779,6 +809,9 @@ vec2 get_dm(uint ib, uint a_offset) {
 #endif
 
 #if defined(DATA_A_TURBO2_0)
+// Return two unscaled centroids at iqs and iqs+1 in data_a[a_offset+ib].
+// Block offsets are in blocks; iqs must be <= 126. The caller applies get_dm()
+// scaling; values remain in the rotated domain.
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     // 2-bit centroids, must match CENTROIDS_2BIT in ggml/src/ggml-turbo-quant.c
     const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
@@ -792,6 +825,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 
     return vec2(centroids[idx0], centroids[idx1]);
 }
+// Return four unscaled centroids starting at iqs in data_a[a_offset+ib].
+// iqs must be a multiple of 4 in [0, 124]; scaling and inverse rotation are left to the caller.
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     // Optimized path for the vec4 case: iqs%4==0 (guaranteed by every caller),
     // so elements iqs..iqs+3 share a single qs byte (4 per byte). One qs load
@@ -807,12 +842,16 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 
     return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
 }
+// Return (norm, 0) for scaling centroids from block a_offset+ib.
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].norm), 0);
 }
 #endif
 
 #if defined(DATA_A_TURBO4_0)
+// Return two unscaled centroids at iqs and iqs+1 in data_a[a_offset+ib].
+// Block offsets are in blocks; iqs must be <= 126. The caller applies get_dm()
+// scaling; values remain in the rotated domain.
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     // 4-bit centroids, must match CENTROIDS_4BIT in ggml/src/ggml-turbo-quant.c
     const float centroids[16] = float[16](
@@ -832,6 +871,8 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
 
     return vec2(centroids[idx0], centroids[idx1]);
 }
+// Return four unscaled centroids starting at iqs in data_a[a_offset+ib].
+// iqs must be even and <= 124; scaling and inverse rotation are left to the caller.
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     // Optimized path for the vec4 case: iqs%4==0 (guaranteed by every caller),
     // so elements iqs..iqs+3 span exactly 2 consecutive qs bytes (2 per byte,
@@ -853,6 +894,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 
     return vec4(centroids[idx0], centroids[idx1], centroids[idx2], centroids[idx3]);
 }
+// Return (norm, 0) for scaling centroids from block a_offset+ib; rnorm is unused.
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].norm), 0);
 }
@@ -943,7 +985,7 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
     return vec4(v0.x, v0.y, v1.x, v1.y);
 }
 vec2 get_dm(uint ib, uint a_offset) {
-    // No global scale/min — scales are applied per-element in dequantize()
+    // No global scale/min - scales are applied per-element in dequantize()
     return vec2(1, 0);
 }
 #endif

@@ -129,6 +129,8 @@ struct moe_cache_vulkan_device : public moe_cache_device {
     ggml_backend_t vk_backend = nullptr;
     uint32_t vk_queue_family = 0;
     VkCommandPool vk_cmd_pool = VK_NULL_HANDLE;
+    VkFence vk_fence = VK_NULL_HANDLE;
+    bool submission_pending = false;
 
     // true when a large-enough DEVICE_LOCAL|HOST_VISIBLE heap exists (real UMA).
     // Small CPU-visible apertures on discrete GPUs must not set this.
@@ -181,6 +183,14 @@ struct moe_cache_vulkan_device : public moe_cache_device {
     size_t h_act_cap_bytes = 0;
 
     void free_resources() {
+        if (submission_pending) {
+            const VkResult result = vkWaitForFences(vk_device, 1, &vk_fence, VK_TRUE, UINT64_MAX);
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                GGML_LOG_ERROR("Vulkan MoE cache: fence wait failed (%d); retaining pending resources\n", (int) result);
+                return;
+            }
+            submission_pending = false;
+        }
         for (auto & buf : pool_buffers) {
             destroy_buf(buf);
         }
@@ -226,6 +236,10 @@ struct moe_cache_vulkan_device : public moe_cache_device {
         if (pipeline_iq4_xs) { vkDestroyPipeline(vk_device, pipeline_iq4_xs, nullptr); pipeline_iq4_xs = VK_NULL_HANDLE; }
         if (pipeline_mxfp4) { vkDestroyPipeline(vk_device, pipeline_mxfp4, nullptr); pipeline_mxfp4 = VK_NULL_HANDLE; }
         if (pipeline_nvfp4) { vkDestroyPipeline(vk_device, pipeline_nvfp4, nullptr); pipeline_nvfp4 = VK_NULL_HANDLE; }
+        if (vk_fence) {
+            vkDestroyFence(vk_device, vk_fence, nullptr);
+            vk_fence = VK_NULL_HANDLE;
+        }
         if (vk_cmd_pool) {
             vkDestroyCommandPool(vk_device, vk_cmd_pool, nullptr);
             vk_cmd_pool = VK_NULL_HANDLE;
@@ -255,13 +269,14 @@ private:
 // Buffer helpers
 // ---------------------------------------------------------------------------
 
-static uint32_t vk_find_mem_type(VkPhysicalDevice phys, uint32_t type_filter,
+static uint32_t vk_find_mem_type(VkPhysicalDevice phys, const VkMemoryRequirements & req,
                                  VkMemoryPropertyFlags props) {
     VkPhysicalDeviceMemoryProperties mem_props;
     vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
     for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
-        if ((type_filter & (1u << i)) &&
-            (mem_props.memoryTypes[i].propertyFlags & props) == props) {
+        const auto & type = mem_props.memoryTypes[i];
+        if ((req.memoryTypeBits & (1u << i)) && (type.propertyFlags & props) == props &&
+            mem_props.memoryHeaps[type.heapIndex].size >= req.size) {
             return i;
         }
     }
@@ -285,7 +300,7 @@ static bool vk_buf_create(moe_cache_vulkan_device & dev, VkDeviceSize size,
     vkGetBufferMemoryRequirements(dev.vk_device, out.buffer, &mem_req);
 
     const uint32_t type_index =
-        vk_find_mem_type(dev.vk_physical, mem_req.memoryTypeBits, props);
+        vk_find_mem_type(dev.vk_physical, mem_req, props);
     if (type_index == UINT32_MAX) {
         vkDestroyBuffer(dev.vk_device, out.buffer, nullptr);
         out.buffer = VK_NULL_HANDLE;
@@ -314,7 +329,12 @@ static bool vk_buf_create(moe_cache_vulkan_device & dev, VkDeviceSize size,
     out.size = size;
     out.host_visible = (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     if (out.host_visible) {
-        vkMapMemory(dev.vk_device, out.memory, 0, size, 0, &out.mapped);
+        if (vkMapMemory(dev.vk_device, out.memory, 0, size, 0, &out.mapped) != VK_SUCCESS) {
+            vkDestroyBuffer(dev.vk_device, out.buffer, nullptr);
+            vkFreeMemory(dev.vk_device, out.memory, nullptr);
+            out = {};
+            return false;
+        }
     }
     return true;
 }
@@ -352,19 +372,16 @@ static bool vk_buf_reserve(moe_cache_vulkan_device & dev, vk_buf & buf,
     return true;
 }
 
+// Upload and readback share one allocation, reused by capacity alone.
+static bool vk_reserve_staging(moe_cache_vulkan_device & dev, VkDeviceSize bytes) {
+    return vk_buf_reserve(dev, dev.staging, bytes,
+                          VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+}
+
 // Submit one one-time command buffer and wait for it.
 template <typename F>
 static bool vk_submit_and_wait(moe_cache_vulkan_device & dev, F record) {
-    // The backend can hand multiple contexts the same VkQueue. Vulkan requires
-    // host access to that queue to be externally synchronized, including
-    // vkQueueWaitIdle. Use the backend's queue lock so cache submissions also
-    // serialize with normal graph submissions and with other cache sessions.
-    ggml_backend_vk_lock_queue(dev.vk_backend);
-    struct queue_unlock {
-        ggml_backend_t backend;
-        ~queue_unlock() { ggml_backend_vk_unlock_queue(backend); }
-    } unlock{dev.vk_backend};
-
     VkCommandBufferAllocateInfo ai = {};
     ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     ai.commandPool = dev.vk_cmd_pool;
@@ -392,10 +409,24 @@ static bool vk_submit_and_wait(moe_cache_vulkan_device & dev, F record) {
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
-        ok = vkQueueSubmit(dev.vk_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
+        // Use the graph submission locks, but never hold the device-wide
+        // submission lock while waiting for work on other queues.
+        ggml_backend_vk_lock_queue(dev.vk_backend);
+        ok = vkQueueSubmit(dev.vk_queue, 1, &si, dev.vk_fence) == VK_SUCCESS;
+        ggml_backend_vk_unlock_queue(dev.vk_backend);
     }
     if (ok) {
-        ok = vkQueueWaitIdle(dev.vk_queue) == VK_SUCCESS;
+        const VkResult result = vkWaitForFences(dev.vk_device, 1, &dev.vk_fence, VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+            // The pool owns cmd until teardown; do not free it while it may still be executing.
+            dev.submission_pending = true;
+            dev.dead.store(true);
+            return false;
+        }
+        ok = result == VK_SUCCESS && vkResetFences(dev.vk_device, 1, &dev.vk_fence) == VK_SUCCESS;
+        if (!ok) {
+            dev.dead.store(true);
+        }
     }
     vkFreeCommandBuffers(dev.vk_device, dev.vk_cmd_pool, 1, &cmd);
     return ok;
@@ -412,10 +443,7 @@ static bool vk_buf_upload(moe_cache_vulkan_device & dev, vk_buf & buf,
         memcpy((char *)buf.mapped + offset, src, bytes);
         return true;
     }
-    if (!vk_buf_reserve(dev, dev.staging, bytes,
-                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+    if (!vk_reserve_staging(dev, bytes)) {
         return false;
     }
     memcpy(dev.staging.mapped, src, bytes);
@@ -440,10 +468,7 @@ static bool vk_buf_download(moe_cache_vulkan_device & dev, vk_buf & buf,
         memcpy(dst, (const char *)buf.mapped + offset, bytes);
         return true;
     }
-    if (!vk_buf_reserve(dev, dev.staging, bytes,
-                        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+    if (!vk_reserve_staging(dev, bytes)) {
         return false;
     }
     if (!vk_submit_and_wait(dev, [&](VkCommandBuffer cmd) {
@@ -598,6 +623,13 @@ static bool vk_device_ensure_ready(moe_cache_vulkan_device & dev, size_t budget_
         cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         cpci.queueFamilyIndex = dev.vk_queue_family;
         if (vkCreateCommandPool(dev.vk_device, &cpci, nullptr, &dev.vk_cmd_pool) != VK_SUCCESS) {
+            dev.dead.store(true);
+            return;
+        }
+        VkFenceCreateInfo fci = {};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(dev.vk_device, &fci, nullptr, &dev.vk_fence) != VK_SUCCESS) {
+            dev.free_resources();
             dev.dead.store(true);
             return;
         }
@@ -1255,10 +1287,7 @@ static int vk_moe_plan(void * opaque, const int32_t * ids, int n_ids,
     if (fill_budget > 0 && !dev.host_mapped) {
         // reserve staging for all payloads
         const size_t fill_bytes = (size_t)fill_budget * node->expert_size;
-        if (!vk_buf_reserve(dev, dev.staging, fill_bytes,
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+        if (!vk_reserve_staging(dev, fill_bytes)) {
             return hits; // no fills, keep hits
         }
     }
@@ -1523,10 +1552,7 @@ static int vk_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_out
         memcpy(dev.act_buf.mapped, act_q8, act_bytes);
     } else {
         const VkDeviceSize stage_need = ids_bytes + act_bytes + out_bytes;
-        if (!vk_buf_reserve(dev, dev.staging, stage_need,
-                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            host_props)) {
+        if (!vk_reserve_staging(dev, stage_need)) {
             return 0;
         }
         memcpy(dev.staging.mapped, slot_indices, ids_bytes);
@@ -1720,7 +1746,7 @@ static void vk_moe_end(void * opaque) {
 }
 
 // ---------------------------------------------------------------------------
-// Fused SwiGLU — not implemented for v1; stock CPU path handles the node.
+// Fused SwiGLU - not implemented for v1; stock CPU path handles the node.
 // ---------------------------------------------------------------------------
 
 static void * vk_moe_fused_begin(const ggml_moe_cache_tensor_desc * up,

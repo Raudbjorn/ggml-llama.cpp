@@ -1,9 +1,10 @@
 # Drama-3 experimental speech bridge
 
 > [!IMPORTANT]
-> **COMPATIBILITY NOTE: DEVELOPED AND TESTED WITH [THETOM'S TURBOQUANT LLAMA.CPP FORK](https://github.com/TheTom/llama-cpp-turboquant).**
->
-> Anyone is welcome to run or adapt this work under the applicable licenses. The tested speech route requires this fork's custom `llama-drama3-backbone` bridge plus the pinned external audio tower and codec. Other engines have not been validated and may not work; a `.gguf` file does not imply plug-and-play compatibility. See [PR #399](https://github.com/TheTom/llama-cpp-turboquant/pull/399) and the [setup instructions](https://github.com/TheTom/llama-cpp-turboquant/blob/feature/turboquant-kv-cache/examples/drama3/README.md). RTX 5090 fit and speed are still being verified.
+> TheTom tested the speech pipeline with a CUDA backbone. This fork does not
+> build that backend. Build `llama-drama3-backbone` here with CPU support;
+> the separate SGLang-Omni audio runtime has its own device requirements.
+> The measurements below describe TheTom's original setup, not this fork.
 
 This lane runs the Fish Drama-3 backbone in this fork and the unmodified audio tower/codec in SGLang-Omni. It is a one-stream experimental bridge, not native FishOmni TTS support. Keep the original checkpoint's license with any derived model distribution.
 
@@ -23,26 +24,25 @@ The RTX 5090 with 32 GiB is a target, not a verified platform. On Spark, llama r
 Linux, Python 3.12, a C++ compiler, CUDA 13 toolkit/NVCC, Git, libsndfile and ffmpeg are required. For Ubuntu 24.04, install the host packages with `sudo apt-get install python3.12-venv build-essential git libsndfile1 ffmpeg`. Install CUDA 13 using [NVIDIA's Linux installation guide](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/) for your platform before the native build. Keep the downloaded model's LICENSE and NOTICE.
 
 ```sh
-git clone --branch feature/turboquant-kv-cache https://github.com/TheTom/llama-cpp-turboquant.git
-cd llama-cpp-turboquant
+# From this repository's root:
 git clone https://github.com/sgl-project/sglang-omni.git ../sglang-omni
 git -C ../sglang-omni checkout 2cfb3b67becb437b70751defe37e63d3af4eedb0
 bash examples/drama3/setup_runtime.sh "$PWD/../drama3-venv" "$PWD/../sglang-omni"
 ../drama3-venv/bin/python -m pip install cmake==4.1.0
-../drama3-venv/bin/cmake -S . -B build-drama3 -DGGML_CUDA=ON -DLLAMA_BUILD_EXAMPLES=ON -DCMAKE_CUDA_ARCHITECTURES=121a
+../drama3-venv/bin/cmake -S . -B build-drama3 -DLLAMA_BUILD_EXAMPLES=ON
 ../drama3-venv/bin/cmake --build build-drama3 --target llama-drama3-backbone -j2
 ../drama3-venv/bin/hf download thetom-ai/Drama-3-ConfigI-GGUF --local-dir models/Drama-3-ConfigI
-GGML_TQ_NATIVE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 PYTHONPATH="$PWD/../sglang-omni" ../drama3-venv/bin/python examples/drama3/external_audio.py \
   --source models/Drama-3-ConfigI/runtime \
   --runtime-manifest models/Drama-3-ConfigI/runtime/runtime-manifest.json \
   --gguf models/Drama-3-ConfigI/Drama-3-ConfigI-C0.gguf \
-  --binary build-drama3/bin/llama-drama3-backbone \
+  --binary build-drama3/bin/llama-drama3-backbone --gpu-layers 0 \
   --omni-source "$PWD/../sglang-omni" --seed 42 \
   --text 'Hello, how are you?' --out hello.wav
 ```
 
-`121a` is the tested Spark build target. The [NVIDIA compute capability table](https://developer.nvidia.com/cuda/gpus) lists GB10 as 12.1 and RTX 5090 as 12.0. An RTX 5090 uses `120`; the x86 install, build, total memory and speech route remain unverified. The release must be accessible to your Hugging Face account before `hf download` succeeds. Download the release once, then copy it between machines. The runtime performs no model downloads.
+The release must be accessible to your Hugging Face account before `hf download` succeeds. Download the release once, then copy it between machines. The runtime performs no model downloads.
 
 The compact runtime contains only the 192 original audio tensors, codec, tokenizer and configuration, about 4.04 GiB. The backbone is the separate 28,942,612,608-byte GGUF. `--runtime-manifest` verifies every asset and the GGUF SHA256, plus the complete audio tensor names, shapes and dtypes. It does not impersonate the original checkpoint receipt. The full original checkpoint path with `--verified-source-receipt` remains supported below.
 
@@ -59,7 +59,7 @@ The staging command creates metadata and symlinks, without copying weights. Put 
 
 The published expert FP8 tensors are expanded using their 128x128 F32 block multipliers. BF16 expansion needs more memory than source FP8 and must count toward the complete runtime budget. Do not silently use `--fp8-as-q8` for protected boundary layers and then describe them as unchanged.
 
-The policy is adapted from Tom Turney’s TurboQuant Plus paper, [Tensor-Role-Aware Weight Compression for llama.cpp: TQ4_1S and the Config I Policy](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/weight-compression-tq4.md). Drama-3 C0 uses its tensor-role and boundary-protection approach while retaining attention and boundary layers at source precision; protected block-FP8 weights expand to BF16 for the GGUF runtime.
+The policy is adapted from Tom Turney's TurboQuant Plus paper, [Tensor-Role-Aware Weight Compression for llama.cpp: TQ4_1S and the Config I Policy](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/weight-compression-tq4.md). Drama-3 C0 uses its tensor-role and boundary-protection approach while retaining attention and boundary layers at source precision; protected block-FP8 weights expand to BF16 for the GGUF runtime.
 
 The moderate Config I policy protects the first and last two layers, quantizes interior expert gate/up to TQ4_1S and expert down to Q4_K, and leaves hybrid linear attention untouched. The first candidate leaves full attention unchanged too. A later candidate applies TQ4_1S uniformly to all interior full-attention Q/K/V/O matrices. Packed candidate import is a separate gate: ordinary HF conversion does not understand custom packed U8 safetensors and must not reinterpret them as float weights.
 
@@ -80,11 +80,11 @@ The first bridge uses microbatches of eight rows to keep the native small-batch 
 Use the isolated pinned environment from the compact-release setup above. Do not install the full Omni `fishaudio` extra over it. Source codec must be the local `codec.pth`. On sm_120/sm_121, the reference's Hopper-only fused tower and Triton sampler stay disabled; the module/PyTorch paths are the oracle.
 
 ```sh
-GGML_TQ_NATIVE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 python examples/drama3/external_audio.py \
   --source /models/drama-3 --gguf /models/drama-3-backbone.gguf \
   --verified-source-receipt /models/download.complete.json \
-  --binary build/bin/llama-drama3-backbone \
+  --binary build/bin/llama-drama3-backbone --gpu-layers 0 \
   --omni-source /src/sglang-omni --text 'Hello, how are you?' --out hello.wav
 ```
 
