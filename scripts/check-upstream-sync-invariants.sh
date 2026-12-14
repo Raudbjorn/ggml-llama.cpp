@@ -50,6 +50,7 @@ removed_backends=(
     ggml-et
     ggml-hexagon
     ggml-hip
+    ggml-hrx
     ggml-metal
     ggml-musa
     ggml-opencl
@@ -62,18 +63,19 @@ removed_backends=(
 
 for backend in "${removed_backends[@]}"; do
     [[ ! -e "ggml/src/$backend" ]] || fail "removed backend directory returned: ggml/src/$backend"
+    [[ ! -e "ggml/include/$backend.h" ]] || fail "removed backend header returned: ggml/include/$backend.h"
 done
 
 # Search build and CI registration identifiers, not prose or opt-in dynamic plugin
 # calls. Raw OpenCL references in the OpenVINO workflow/actions and OpenCL target
 # strings in ggml-sycl are retained integrations, not a restored ggml-opencl backend.
-removed_ref_re='ggml-(cann|cuda|et|hexagon|hip|metal|musa|opencl|rpc|virtgpu|webgpu|zdnn|zendnn)|GGML_(USE_)?(CANN|CUDA|ET|HEXAGON|HIP|METAL|MUSA|OPENCL|RPC|VIRTGPU|WEBGPU|ZDNN|ZENDNN)'
+removed_ref_re='ggml-(cann|cuda|et|hexagon|hip|hrx|metal|musa|opencl|rpc|virtgpu|webgpu|zdnn|zendnn)|GGML_(USE_)?(CANN|CUDA|ET|HEXAGON|HIP|HRX|METAL|MUSA|OPENCL|RPC|VIRTGPU|WEBGPU|ZDNN|ZENDNN)'
 removed_matches=$(mktemp)
 trap 'rm -f "$removed_matches"' EXIT
 
 set +e
 git grep -nE "$removed_ref_re" -- \
-    .github ci scripts \
+    .github ci scripts build-xcframework.sh ggml/src/ggml-backend-reg.cpp \
     ':(glob)**/CMakeLists.txt' \
     ':(glob)**/*.cmake' \
     ':!scripts/check-upstream-sync-invariants.sh' \

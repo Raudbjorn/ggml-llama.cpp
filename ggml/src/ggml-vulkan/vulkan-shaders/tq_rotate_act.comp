@@ -65,7 +65,7 @@ shared float tq_smem[32];
 
 void main() {
     const uint groups_per_row = p.k / 32u;
-    const uint gid            = gl_WorkGroupID.x;
+    const uint gid            = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
     const uint row            = gid / groups_per_row;
 
     if (row >= p.nrows) {

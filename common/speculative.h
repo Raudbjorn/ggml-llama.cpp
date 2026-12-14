@@ -93,7 +93,7 @@ struct common_speculative_draft_params {
     // the generated draft from the last _draft() call
     llama_tokens * result;
 
-    // Optional compatibility output; P06 ownership lives in the P04 finalized snapshot.
+    // Optional candidate rows for callers. MTP verification uses the finalized proposal, not this buffer.
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
     // the target's temp and seed, read only when the drafter samples probabilistically

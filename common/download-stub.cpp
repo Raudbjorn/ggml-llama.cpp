@@ -4,6 +4,7 @@
 // touch the network or the HF cache throws or reports empty state.
 
 #include "download.h"
+#include "download-impl.h"
 
 #include "common.h"
 
@@ -18,16 +19,6 @@ static const char DOWNLOAD_DISABLED_MSG[] =
 
 std::pair<long, std::vector<char>> common_remote_get_content(const std::string & /*url*/, const common_remote_params & /*params*/) {
     throw std::runtime_error(DOWNLOAD_DISABLED_MSG);
-}
-
-std::pair<std::string, std::string> common_download_split_repo_tag(const std::string & hf_repo_with_tag) {
-    auto parts = string_split<std::string>(hf_repo_with_tag, ':');
-    std::string tag = parts.size() > 1 ? parts.back() : "";
-    std::string hf_repo = parts[0];
-    if (string_split<std::string>(hf_repo, '/').size() != 2) {
-        throw std::invalid_argument("error: invalid HF repo format, expected <user>/<model>[:quant]\n");
-    }
-    return {hf_repo, tag};
 }
 
 void common_download_run_tasks(const std::vector<common_download_task> & tasks) {
@@ -54,7 +45,9 @@ std::string common_download_resolve_path(const std::string & /*hf_repo_with_tag*
 int common_download_file_single(const std::string & /*url*/,
                                 const std::string & /*path*/,
                                 const common_download_opts & /*opts*/,
-                                bool /*skip_etag*/) {
+                                bool /*skip_etag*/,
+                                const std::string & /*lock_path*/,
+                                const std::string & /*alt_path*/) {
     throw std::runtime_error(DOWNLOAD_DISABLED_MSG);
 }
 
@@ -63,6 +56,10 @@ std::string common_docker_resolve_model(const std::string & /*docker*/) {
 }
 
 bool common_download_remove(const std::string & /*hf_repo_with_tag*/) {
+    return false;
+}
+
+bool common_download_remove_sidecars(const std::string & /*hf_repo_with_tag*/, const common_download_opts & /*opts*/) {
     return false;
 }
 
@@ -84,7 +81,11 @@ std::string get_cache_path() {
     return {};
 }
 
-std::string finalize_file(const hf_file & /*file*/) {
+std::string get_lock_path(const std::string & /*repo_id*/, const std::string & /*oid*/) {
+    return {};
+}
+
+std::string finalize_file(const hf_file & /*file*/, const std::function<bool()> & /*keep_waiting*/) {
     throw std::runtime_error(DOWNLOAD_DISABLED_MSG);
 }
 

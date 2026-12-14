@@ -1,3 +1,5 @@
+vendor/wuffs/wuffs-v0.4.c linguist-generated=true -diff
+vendor/miniaudio/miniaudio.h linguist-generated=true
 docs/benchmarks/A-pkg/usr/lib/libggml-sycl.so.0.25.3 filter=lfs diff=lfs merge=lfs -text
 docs/benchmarks/N-xe-x5-bcsds1/bench.stdout filter=lfs diff=lfs merge=lfs -text
 .claude/skills/llama.cpp-a770/references/files.md filter=lfs diff=lfs merge=lfs -text
