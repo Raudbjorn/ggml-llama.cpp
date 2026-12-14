@@ -171,6 +171,11 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
     return true;
 }
 
+bool ggml_sycl_flash_attn_ext_sparse_applicable(const ggml_tensor * dst) {
+    int64_t n_kv_g = 0;
+    return sparse_fa_enabled() && sparse_fa_applicable(dst, n_kv_g);
+}
+
 bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     int64_t n_kv_g = 0;
     if (!sparse_fa_enabled() || !sparse_fa_applicable(dst, n_kv_g)) {
@@ -246,6 +251,14 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     V_g.nb[3]     = (size_t) V->ne[2] * n_kv_g * v_row;
     V_g.view_src  = nullptr;
     V_g.view_offs = 0;
+
+    // Gathering copies the stored bytes, including any layout inherited from the parent view.
+    if (ggml_sycl_tensor_is_kv_q8_quants_first(K)) {
+        K_g.flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+    }
+    if (ggml_sycl_tensor_is_kv_q8_quants_first(V)) {
+        V_g.flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+    }
 
     ggml_tensor M_g = *mask;
     M_g.data      = d_mask;

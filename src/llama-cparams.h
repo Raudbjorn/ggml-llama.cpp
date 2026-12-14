@@ -22,6 +22,9 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
 
+    enum llama_moe_cache_mode moe_cache_mode;
+    size_t moe_cache_budget_mib;
+
     float rope_freq_base;
     float rope_freq_scale;
 
@@ -36,6 +39,7 @@ struct llama_cparams {
     bool embeddings;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    bool mtp_chain;               // DECODER_MTP: chain rows in-graph from the first row's inputs
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;
@@ -60,6 +64,7 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    int prefetch_experts_slots = 0; // --prefetch-experts-slots: MoE expert H2D staging slots (0 = off, >=2 enables full-tensor lookahead prefetch; capped at 4)
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

@@ -2,7 +2,7 @@
 
 ## History
 
-Please refer to [multimodal.md](../../docs/multimodal.md) for a broader context.
+Please refer to [multimodal.md](../../docs/features/multimodal.md) for a broader context.
 
 In short:
 - `libmtmd` started as a wrapper around `libllava` / `clip.cpp`
@@ -141,7 +141,7 @@ Rules for phoneme-based models:
 - The reason is binary size: phoneme logic compiled into C++ is shipped to every user, and most of them never run a TTS model. A template only costs the users of that model
 - Do not add a model-specific or language-specific G2P step in C++, and do not add a dependency for it (e.g. espeak-ng)
 
-G2P in jinja has limits, mostly for languages other than English (no lexicon, or rules that need a real morphological analyzer). For now the escape hatch is on the application side: the user runs the text to phonemes step in their own code and sends the phonemes with `raw_prompt` (see the `/tts` endpoint of `llama-server`), which skips the template. Document it in `docs/multimodal/tts.md` when a model relies on it.
+G2P in jinja has limits, mostly for languages other than English (no lexicon, or rules that need a real morphological analyzer). For now the escape hatch is on the application side: the user runs the text to phonemes step in their own code and sends the phonemes with `raw_prompt` (see the `/tts` endpoint of `llama-server`), which skips the template. Document it in `docs/features/multimodal/tts.md` when a model relies on it.
 
 ### Checklist for porting new audio generation models to mtmd
 
@@ -172,7 +172,7 @@ G2P in jinja has limits, mostly for languages other than English (no lexicon, or
 5. Add a case in `tests/test-mtmd-model.cpp`, see [Testing a new model](#testing-a-new-model-test-mtmd-model)
 6. Validate with several concurrent requests on `llama-server` (e.g. `-np 2`, one plain and one streaming request at the same time), not only with `llama-tts`
     - The server interleaves the slots on one `llama_context`, so a pipeline must copy what it needs (hidden state, logits) right after its own decode, not read it at the next step
-7. Update usage documentation in `docs/multimodal/tts.md`
+7. Update usage documentation in `docs/features/multimodal/tts.md`
 
 IMPORTANT: If your model needs changes that don't fit the existing infrastructure, **open an issue first for discussion**.
 

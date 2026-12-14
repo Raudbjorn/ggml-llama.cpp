@@ -2,6 +2,7 @@
 // browser project: how the quants fold into rows, what context a row reports and
 // how the tracked downloads become rows of their own.
 
+import { modelRowActions } from '#lib/components/app/models/ModelsManager/row-actions.ts';
 import {
 	downloadGroups,
 	groupModelQuants,
@@ -144,6 +145,19 @@ describe('modelsStore.isModelRunning', () => {
 		expect(modelsStore.isModelRunning('org/loading')).toBe(false);
 		expect(modelsStore.isModelRunning('org/failed')).toBe(false);
 		expect(modelsStore.isModelRunning('org/unknown')).toBe(false);
+	});
+});
+
+describe('modelRowActions', () => {
+	it('omits deletion when the server marks a model non-removable', () => {
+		const actions = modelRowActions(
+			{ ...option('org/Qwen3-8B:Q4_K_M'), canRemove: false },
+			false,
+			false,
+			() => {}
+		);
+
+		expect(actions.map((action) => action.label)).not.toContain('Delete from disk');
 	});
 });
 

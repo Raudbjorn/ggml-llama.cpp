@@ -356,7 +356,7 @@ class GGUFReader:
             if tensor_name in tensor_names:
                 raise ValueError(f'Found duplicated tensor with name {tensor_name}')
             tensor_names.add(tensor_name)
-            ggml_type = GGMLQuantizationType(raw_dtype[0])
+            ggml_type = GGMLQuantizationType(raw_dtype[0]).swap_gguf_id()
             # use Python ints: np.prod on uint64 wraps silently on overflow
             n_elems = 1
             for dim in dims.tolist():

@@ -54,6 +54,20 @@ server_http_context::~server_http_context() {
     }
 }
 
+// Equal-length key contents are compared without content-dependent early exit.
+// Length mismatches are intentionally rejected up front.
+static bool api_key_equals(const std::string & lhs, const std::string & rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+
+    volatile unsigned char mismatch = 0;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        mismatch |= static_cast<unsigned char>(lhs[i]) ^ static_cast<unsigned char>(rhs[i]);
+    }
+    return mismatch == 0;
+}
+
 static void log_server_request(const httplib::Request & req, const httplib::Response & res) {
     // skip logging requests that are regularly sent, to avoid log spam
     if (req.path == "/health"
@@ -368,8 +382,12 @@ bool server_http_context::init_listener(const common_params & params) {
             req_api_key = req_api_key.substr(prefix.size());
         }
 
-        // validate the API key
-        if (std::find(api_keys.begin(), api_keys.end(), req_api_key) != api_keys.end()) {
+        // validate against every configured key; do not leak the matching key's position
+        bool api_key_valid = false;
+        for (const auto & api_key : api_keys) {
+            api_key_valid |= api_key_equals(api_key, req_api_key);
+        }
+        if (api_key_valid) {
             return true; // API key is valid
         }
 
@@ -437,12 +455,10 @@ bool server_http_context::init_listener(const common_params & params) {
             );
             return httplib::Server::HandlerResponse::Handled;
         }
+        bool origin_matches = false;
         if (params.cors_origins == "*") {
-            // any origin: with credentials the header can't be "*", so the request's own origin is echoed back
-            res.set_header("Access-Control-Allow-Origin", params.cors_credentials ? req.get_header_value("Origin") : "*");
-        } else if (params.cors_origins == "localhost") {
-            // special case: same-origin only, no CORS header needed
-        } else {
+            res.set_header("Access-Control-Allow-Origin", "*");
+        } else if (params.cors_origins != "localhost") {
             // a list of origins: the header takes one origin, never the list, so the request's
             // own origin is echoed back when it is one of them, and left out otherwise
             const std::string origin = req.get_header_value("Origin");
@@ -450,13 +466,20 @@ bool server_http_context::init_listener(const common_params & params) {
                 if (!origin.empty() && string_strip(allowed) == origin) {
                     res.set_header("Access-Control-Allow-Origin", origin);
                     res.set_header("Vary", "Origin");
+                    origin_matches = true;
                     break;
                 }
             }
         }
+
+        const bool cors_credentials = params.cors_credentials && origin_matches;
+        if (cors_credentials && req.method != "OPTIONS") {
+            res.set_header("Access-Control-Allow-Credentials", "true");
+        }
+
         // If this is OPTIONS request, skip validation because browsers don't include Authorization header
         if (req.method == "OPTIONS") {
-            res.set_header("Access-Control-Allow-Credentials", params.cors_credentials ? "true" : "false");
+            res.set_header("Access-Control-Allow-Credentials", cors_credentials ? "true" : "false");
             res.set_header("Access-Control-Allow-Methods",     params.cors_methods);
             res.set_header("Access-Control-Allow-Headers",     params.cors_headers);
             res.set_content("", "text/html"); // blank response, no data

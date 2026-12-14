@@ -127,7 +127,7 @@ export function useToolsPanel(): UseToolsPanelReturn {
 			...providerHints.map((hint) => hint.sentence)
 		].join(' ');
 
-		// Tools endpoint unreachable (403) — server started without tools
+		// Tools endpoint unreachable (403) - server started without --tools
 		if (toolsStore.isToolsEndpointUnreachable) return message;
 
 		// Other errors — return null so UI shows "Failed to load tools"

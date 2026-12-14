@@ -34,6 +34,7 @@ class llama_kv_cache_dsa_iswa_context;
 class llama_kv_cache_msa_context;
 class llama_kv_cache_dsv4_raw_context;
 class llama_kv_cache_dsv4_context;
+
 class llama_kv_cache_iswa_context;
 class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
@@ -871,15 +872,11 @@ public:
     std::map<llama_seq_id, llama_sampler *> samplers;
 };
 
-//
-// llm_graph_result
-//
-
-// these objects deliver the result from the graph build process back to the llama_context
-// note that the input tensors created for the graph are referenced here - the goal is to be able to populate their
-//   specific data, by calling the set_inputs() method
-// along with the input tensors, the object also provides commonly used outputs tensors, such as logits, embeddings, etc.
-//   these are used by the llama_context to extact the relevant data, based on the compute parameters
+struct llm_graph_fused_node {
+    llm_fused_op op;
+    ggml_tensor * tensor;
+    int il;
+};
 
 // callback that allows us to apply custom logic to each tensor (e.g. ggml-alloc, offloading, etc.)
 using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il)>;
@@ -1001,6 +998,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            cparams.mtp_chain               == other.cparams.mtp_chain               &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
@@ -1012,12 +1010,6 @@ struct llm_graph_params {
             loras == other.loras &&
             cross == other.cross;
     }
-};
-
-struct llm_graph_fused_node {
-    llm_fused_op op;
-    ggml_tensor * tensor;
-    int il;
 };
 
 class llm_graph_result {
@@ -1081,6 +1073,7 @@ public:
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;
     std::vector<ggml_tensor *> t_candidates;
+    std::vector<llm_graph_fused_node> fused_nodes;
 
     std::vector<ggml_tensor *> t_sampling_all;
 
@@ -1088,7 +1081,6 @@ public:
     std::vector<ggml_tensor *> t_moe_ids;
 
     std::vector<llm_graph_input_ptr> inputs;
-    std::vector<llm_graph_fused_node> fused_nodes;
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
@@ -1372,6 +1364,26 @@ struct llm_graph_context {
     // attention
     //
 
+    // TurboQuant: zero-pad q to a turbo-typed k's 128-element block width and
+    // apply the matching forward WHT rotation. No-op when k is not turbo-typed.
+    // For attention paths that bypass build_attn_mha (e.g. the DSA lightning
+    // indexer), which must enter the same rotated domain as the cached K.
+    ggml_tensor * build_attn_pad_turbo_query(
+            ggml_tensor       * q,
+      const ggml_tensor       * k,
+            ggml_tensor       * innerq_scale) const;
+
+    // TurboQuant: strip the zero-padding a turbo-typed V introduces to reach
+    // its 128-element block width, restoring the caller's true head width.
+    // No-op when v is not turbo-typed or already matches original_v_head.
+    // For attention paths that call build_attn_mha() directly instead of
+    // through one of the build_attn() overloads above, which already do this.
+    ggml_tensor * build_attn_strip_padded_turbo_v(
+            ggml_tensor       * cur,
+      const ggml_tensor       * v,
+              int64_t            original_v_head,
+              int64_t            n_head) const;
+
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
@@ -1416,7 +1428,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+                int64_t   row0 = -1) const; // first batch row for a chained MTP step
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

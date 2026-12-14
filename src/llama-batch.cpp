@@ -179,7 +179,11 @@ bool llama_batch_allocr::init(
     }
 
     if (has_state) {
-        state_vec = batch_inp.state;
+        state_vec.resize((size_t) n_tok*n_embd_state);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            const float * src = batch_inp.state.data() + batch_inp.tokens[i].state_off;
+            std::copy(src, src + n_embd_state, state_vec.data() + (size_t) i*n_embd_state);
+        }
     }
 
     if (has_row) {
@@ -1309,11 +1313,12 @@ llama_batch_ext::llama_batch_ext(
         llama_seq_id n_seq_max,
         llama_memory_i * mem,
         llama_token n_vocab,
-        size_t n_pos_per_embd) :
+        size_t n_pos_per_embd,
+        size_t n_embd_state) :
         n_tokens_max(n_tokens_max),
         n_embd_inp(n_embd_inp),
         n_embd_inp_enc(n_embd_inp_enc),
-        n_embd_state(0),
+        n_embd_state(n_embd_state),
         n_seq_max(n_seq_max),
         mem(mem),
         n_vocab(n_vocab),
@@ -1551,6 +1556,8 @@ int32_t llama_batch_ext_add_token(llama_batch_ext * batch, llama_seq_id seq_id, 
         return idx;
     }
     if (!batch->set_token_id(idx, id)) {
+        // roll the entry back: a row without an id would fail the content-type check at decode
+        llama_batch_ext_remove_last(batch);
         return -2;
     }
     return idx;
@@ -1562,6 +1569,8 @@ int32_t llama_batch_ext_add_embd(llama_batch_ext * batch, llama_seq_id seq_id, l
         return idx;
     }
     if (!batch->set_token_embd(idx, embd)) {
+        // roll the entry back, see llama_batch_ext_add_token
+        llama_batch_ext_remove_last(batch);
         return -2;
     }
     return idx;
@@ -1573,9 +1582,46 @@ int32_t llama_batch_ext_add_embd_row(llama_batch_ext * batch, llama_seq_id seq_i
         return idx;
     }
     if (!batch->set_token_embd_row(idx, row)) {
+        llama_batch_ext_remove_last(batch);
         return -2;
     }
     return idx;
+}
+
+bool llama_batch_ext_remove_last(llama_batch_ext * batch) {
+    if (batch->tokens.empty()) {
+        return false;
+    }
+    const auto & t = batch->tokens.back();
+    if (t.has_embd) {
+        // rows are appended in set_token_embd() call order, not entry order, so the removed row can
+        // sit anywhere in embd: erase exactly that row and move the rows stored after it down
+        const size_t off = t.embd_off;
+        const size_t len = batch->n_embd;
+        batch->embd.erase(batch->embd.begin() + off, batch->embd.begin() + off + len);
+        for (size_t i = 0; i + 1 < batch->tokens.size(); ++i) {
+            auto & other = batch->tokens[i];
+            if (other.has_embd && other.embd_off > off) {
+                other.embd_off -= len;
+            }
+        }
+        if (batch->embd.empty()) {
+            batch->n_embd = 0;
+        }
+    }
+    if (t.has_state) {
+        const size_t off = t.state_off;
+        const size_t len = batch->n_embd_state;
+        batch->state.erase(batch->state.begin() + off, batch->state.begin() + off + len);
+        for (size_t i = 0; i + 1 < batch->tokens.size(); ++i) {
+            auto & other = batch->tokens[i];
+            if (other.has_state && other.state_off > off) {
+                other.state_off -= len;
+            }
+        }
+    }
+    batch->tokens.pop_back();
+    return true;
 }
 
 bool llama_batch_ext_add_seq(llama_batch_ext * batch, int32_t idx, llama_seq_id seq_id) {

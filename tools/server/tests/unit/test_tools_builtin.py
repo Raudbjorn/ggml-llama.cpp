@@ -29,6 +29,8 @@ COMMAND_RUNNING_UNTIL_STOPPED = "ping -n 30 127.0.0.1 > nul" if os.name == "nt" 
 COMMAND_ENDING_AFTER_3_SECONDS = "echo hello & ping -n 4 127.0.0.1 > nul & echo bye" if os.name == "nt" else "echo hello; sleep 3; echo bye"
 
 BACKGROUND_CONV_ID = "conv-background"
+TEST_API_KEY = "llama-tools-test-key"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_API_KEY}"}
 
 
 @pytest.fixture(autouse=True)
@@ -36,17 +38,25 @@ def create_server():
     global server
     server = ServerPreset.router()
     server.server_tools = "all"
+    server.api_key = TEST_API_KEY
+
+
+def make_tool_request(data: dict, headers: dict | None = None):
+    request_headers = AUTH_HEADERS.copy()
+    if headers:
+        request_headers.update(headers)
+    return server.make_request("POST", "/tools", data=data, headers=request_headers)
 
 
 def call_tool(name: str, params: dict, headers: dict | None = None) -> dict:
-    res = server.make_request("POST", "/tools", data={"tool": name, "params": params}, headers=headers)
+    res = make_tool_request({"tool": name, "params": params}, headers)
     assert res.status_code == 200, res.body
     assert "error" not in res.body, res.body
     return res.body
 
 
 def call_tool_expect_error(name: str, params: dict) -> str:
-    res = server.make_request("POST", "/tools", data={"tool": name, "params": params})
+    res = make_tool_request({"tool": name, "params": params})
     assert res.status_code == 200, res.body
     assert "error" in res.body, res.body
     return res.body["error"]
@@ -208,7 +218,7 @@ def test_tools_builtin_exec_shell_command_asks_for_a_description():
     global server
     server.start()
 
-    res = server.make_request("GET", "/tools")
+    res = server.make_request("GET", "/tools", headers=AUTH_HEADERS)
     assert res.status_code == 200, res.body
     tool = next(t for t in res.body if t["tool"] == "exec_shell_command")
     params = tool["definition"]["function"]["parameters"]
@@ -225,11 +235,16 @@ def test_tools_builtin_exec_shell_command_stream():
     global server
     server.start()
 
-    events = list(server.make_stream_request("POST", "/tools", data={
-        "tool": "exec_shell_command",
-        "params": {"command": "echo hello"},
-        "stream": True,
-    }))
+    events = list(server.make_stream_request(
+        "POST",
+        "/tools",
+        data={
+            "tool": "exec_shell_command",
+            "params": {"command": "echo hello"},
+            "stream": True,
+        },
+        headers=AUTH_HEADERS,
+    ))
 
     assert len(events) >= 2
     assert events[-1]["done"] is True
@@ -298,7 +313,7 @@ def test_tools_builtin_background_task_output_and_events():
     global server
     server.start()
 
-    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), headers=AUTH_HEADERS, stream=True, timeout=30)
     res = call_tool_in_conversation("exec_shell_command", {"command": COMMAND_ENDING_AFTER_3_SECONDS, "background": True})
     assert "hello" in res["plain_text_response"]
     assert "moved to the background" in res["plain_text_response"]
@@ -309,10 +324,11 @@ def test_tools_builtin_background_task_output_and_events():
     assert "task_started" in seen
 
     assert f"{task_id}: exited" in call_tool_in_conversation("background_task", {"action": "list"})["plain_text_response"]
-    other = server.make_request("POST", "/tools", data={"tool": "background_task", "params": {"action": "output", "task_id": task_id}},
-                                headers={"X-Conversation-Id": "conv-other"})
+    other = make_tool_request({"tool": "background_task", "params": {"action": "output", "task_id": task_id}},
+                              {"X-Conversation-Id": "conv-other"})
+    assert other.status_code == 200
     assert "error" in other.body
-    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0")
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0", headers=AUTH_HEADERS)
     assert "hello" in output.body["output"]
     assert "bye" in output.body["output"]
 
@@ -332,14 +348,14 @@ def test_tools_builtin_background_task_has_no_timeout():
     global server
     server.start()
 
-    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), headers=AUTH_HEADERS, stream=True, timeout=30)
     res = call_tool_in_conversation("exec_shell_command", {
         "command": COMMAND_ENDING_AFTER_3_SECONDS, "background": True, "background_after_seconds": 0, "timeout": 1,
     })
     task_id = res["task_id"]
     wait_task_exited(events)
 
-    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0")
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={task_id}&from=0", headers=AUTH_HEADERS)
     assert "bye" in output.body["output"]
     assert output.body["exit_code"] == 0
     assert "timed_out" not in output.body
@@ -353,7 +369,7 @@ def test_tools_builtin_background_task_stop():
     assert "moved to the background" in res["plain_text_response"]
 
     start = time.monotonic()
-    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={res['task_id']}")
+    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={res['task_id']}", headers=AUTH_HEADERS)
     assert time.monotonic() - start < 10
     assert stopped.body["status"] == "stopped"
 
@@ -366,14 +382,14 @@ def test_tools_builtin_exec_moved_to_the_background_while_running():
         "tool": "exec_shell_command",
         "params": {"command": COMMAND_RUNNING_UNTIL_STOPPED, "timeout": 20},
         "stream": True,
-    }, headers={"X-Conversation-Id": BACKGROUND_CONV_ID})
+    }, headers={**AUTH_HEADERS, "X-Conversation-Id": BACKGROUND_CONV_ID})
     exec_id = next(events)["exec_id"]
 
-    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id})
+    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id}, headers=AUTH_HEADERS)
     assert res.status_code == 200, res.body
     assert "moved to the background" in "".join(e.get("chunk", "") for e in events)
 
-    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={exec_id}")
+    stopped = server.make_request("DELETE", f"/tools/tasks?conv_id={BACKGROUND_CONV_ID}&id={exec_id}", headers=AUTH_HEADERS)
     assert stopped.body["status"] == "stopped"
 
 
@@ -382,28 +398,29 @@ def test_tools_builtin_exec_moved_to_the_background_loses_its_timeout():
     global server
     server.start()
 
-    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), stream=True, timeout=30)
+    events = requests.get(server.make_url(f"/tools/tasks/events?conv_ids={BACKGROUND_CONV_ID}"), headers=AUTH_HEADERS, stream=True, timeout=30)
     call = server.make_stream_request("POST", "/tools", data={
         "tool": "exec_shell_command",
         "params": {"command": COMMAND_ENDING_AFTER_3_SECONDS, "timeout": 2},
         "stream": True,
-    }, headers={"X-Conversation-Id": BACKGROUND_CONV_ID})
+    }, headers={**AUTH_HEADERS, "X-Conversation-Id": BACKGROUND_CONV_ID})
     exec_id = next(call)["exec_id"]
 
-    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id})
+    res = server.make_request("POST", "/tools/tasks", data={"conv_id": BACKGROUND_CONV_ID, "from_exec_id": exec_id}, headers=AUTH_HEADERS)
     assert res.status_code == 200, res.body
     wait_task_exited(events)
 
-    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={exec_id}&from=0")
+    output = server.make_request("GET", f"/tools/tasks/output?conv_id={BACKGROUND_CONV_ID}&id={exec_id}&from=0", headers=AUTH_HEADERS)
     assert "bye" in output.body["output"]
     assert "timed_out" not in output.body
 
 
 def test_tools_builtin_cwd_header(tmp_path):
     global server
+    server.server_tools_cwd_root = str(tmp_path)
     server.start()
 
-    headers = {"x-tool-cwd": str(tmp_path)}
+    headers = {"x-tool-cwd": "."}
 
     (tmp_path / "cwd.txt").write_text("cwd-content")
     res = call_tool("read_file", {"path": "cwd.txt"}, headers=headers)
@@ -414,6 +431,121 @@ def test_tools_builtin_cwd_header(tmp_path):
     marker_name = "llama_cpp_test_tools_builtin_cwd_marker.txt"
     call_tool("exec_shell_command", {"command": f"echo hello > {marker_name}"}, headers=headers)
     assert (tmp_path / marker_name).exists()
+
+
+def test_tools_builtin_cwd_header_requires_configured_root():
+    global server
+    server.start()
+
+    res = make_tool_request(
+        {"tool": "read_file", "params": {"path": "test_tools_builtin.py"}},
+        {"x-tool-cwd": "tools/server/tests/unit"},
+    )
+    assert res.status_code == 400, res.body
+    assert "requires a configured --tools-cwd-root" in str(res.body)
+
+
+@pytest.mark.parametrize("cwd_header", ["/tmp", "../outside"], ids=["absolute", "traversal"])
+def test_tools_builtin_cwd_header_rejects_uncontained_paths(tmp_path, cwd_header: str):
+    global server
+    server.server_tools_cwd_root = str(tmp_path)
+    server.start()
+
+    res = make_tool_request(
+        {"tool": "get_info", "params": {}},
+        {"x-tool-cwd": cwd_header},
+    )
+    assert res.status_code == 400, res.body
+
+
+def test_tools_builtin_cwd_header_rejects_symlink_escape(tmp_path):
+    global server
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    try:
+        (root / "escape").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"directory symlinks are unavailable: {exc}")
+    server.server_tools_cwd_root = str(root)
+    server.start()
+
+    res = make_tool_request(
+        {"tool": "get_info", "params": {}},
+        {"x-tool-cwd": "escape"},
+    )
+    assert res.status_code == 400, res.body
+    assert "resolves outside" in str(res.body)
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_tools_builtin_cwd_header_rejects_non_directory(tmp_path, kind: str):
+    global server
+    root = tmp_path / "root"
+    root.mkdir()
+    requested = root / kind
+    if kind == "file":
+        requested.write_text("not a directory")
+    server.server_tools_cwd_root = str(root)
+    server.start()
+
+    res = make_tool_request(
+        {"tool": "get_info", "params": {}},
+        {"x-tool-cwd": kind},
+    )
+    assert res.status_code == 400, res.body
+    assert "existing directory" in str(res.body)
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_tools_builtin_rejects_invalid_cwd_root_at_startup(tmp_path, kind: str):
+    global server
+    invalid_root = tmp_path / kind
+    if kind == "file":
+        invalid_root.write_text("not a directory")
+    log_path = tmp_path / f"{kind}.log"
+    server.server_tools_cwd_root = str(invalid_root)
+    server.log_path = str(log_path)
+
+    with pytest.raises(RuntimeError, match="Server process died"):
+        server.start(timeout_seconds=5)
+    server.stop()
+    assert "--tools-cwd-root must name an existing directory" in log_path.read_text()
+
+
+def test_tools_builtin_requires_api_key_at_startup(tmp_path):
+    global server
+    log_path = tmp_path / "server.log"
+    server.api_key = None
+    server.log_path = str(log_path)
+
+    with pytest.raises(RuntimeError, match="Server process died"):
+        server.start(timeout_seconds=5)
+    server.stop()
+    assert "built-in server tools or MCP servers require an API key" in log_path.read_text()
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        "ssh:configured.example",
+        "docker-container:configured-container",
+        "podman-container:configured-container",
+    ],
+)
+def test_tools_builtin_remote_runtime_rejects_cwd_override(tmp_path, runtime: str):
+    global server
+    server.server_tools_runtime = runtime
+    server.server_tools_cwd_root = str(tmp_path)
+    server.start()
+
+    res = make_tool_request(
+        {"tool": "get_info", "params": {}},
+        {"x-tool-runtime": runtime, "x-tool-cwd": "."},
+    )
+    assert res.status_code == 400, res.body
+    assert "not supported with SSH or container" in str(res.body)
 
 
 def _container_engine_unavailable_reason(engine: str) -> str | None:
@@ -455,11 +587,13 @@ def container_id(container_engine: str):
         subprocess.run([container_engine, "rm", "-f", cid], capture_output=True)
 
 
-def test_tools_builtin_runtime_header(container_engine: str, container_id: str):
+def test_tools_builtin_runtime_header_exact_configured_target(container_engine: str, container_id: str):
     global server
+    configured_runtime = f"{container_engine}-container:{container_id}"
+    server.server_tools_runtime = configured_runtime
     server.start()
 
-    headers = {"x-tool-runtime": f"{container_engine}-container:{container_id}", "x-tool-cwd": "/tmp"}
+    headers = {"x-tool-runtime": configured_runtime}
 
     write_res = call_tool("write_file", {"path": "test.log", "content": "hello container\n"}, headers=headers)
     assert write_res["result"] == "file written successfully"
@@ -479,50 +613,130 @@ def test_tools_builtin_runtime_header_refused_with_configured_runtime(container_
 
     res = call_tool("exec_shell_command", {"command": "echo sandboxed"})
     assert "sandboxed" in res["plain_text_response"]
+    for runtime in ["ssh:user@internal-host", f"{container_engine}-container:other"]:
+        res = make_tool_request(
+            {"tool": "exec_shell_command", "params": {"command": "echo hi"}},
+            {"x-tool-runtime": runtime},
+        )
+        assert res.status_code == 400, res.body
+        assert "must exactly match the configured --tools-runtime" in str(res.body)
 
-    for runtime in ["ssh:user@internal-host", f"{container_engine}-container:other", server.server_tools_runtime]:
-        res = server.make_request("POST", "/tools",
-                                  data={"tool": "exec_shell_command", "params": {"command": "echo hi"}},
-                                  headers={"x-tool-runtime": runtime})
-        assert res.status_code == 403, res.body
+
+@pytest.mark.parametrize("runtime_header", [None, ""], ids=["absent", "empty"])
+def test_tools_builtin_runtime_header_absent_or_empty_uses_configured_target(
+    container_engine: str, container_id: str, runtime_header: str | None,
+):
+    global server
+    server.server_tools_runtime = f"{container_engine}-container:{container_id}"
+    server.start()
+
+    marker_name = f"llama-tools-runtime-{container_id[:12]}-{runtime_header is not None}.txt"
+    host_marker = os.path.join("/tmp", marker_name)
+    headers = {}
+    if runtime_header is not None:
+        headers["x-tool-runtime"] = runtime_header
+
+    try:
+        call_tool("write_file", {"path": marker_name, "content": "configured runtime\n"}, headers=headers)
+        assert not os.path.exists(host_marker), "tool unexpectedly ran on the host"
+        read_res = call_tool("read_file", {"path": marker_name}, headers=headers)
+        assert read_res["plain_text_response"] == "configured runtime\n"
+    finally:
+        if os.path.exists(host_marker):
+            os.remove(host_marker)
 
 
-def test_tools_builtin_runtime_header_unknown_scheme():
+@pytest.mark.parametrize("runtime,error", [
+    ("fake:does-not-exist", "unknown tool runtime"),
+    ("ssh:-q", "invalid ssh target"),
+    ("docker-container:-q", "invalid container id"),
+    ("podman-container:-q", "invalid container id"),
+])
+def test_tools_builtin_rejects_invalid_runtime_at_startup(tmp_path, runtime: str, error: str):
+    global server
+    server.server_tools_runtime = runtime
+    log_path = tmp_path / "server.log"
+    server.log_path = str(log_path)
+    with pytest.raises(RuntimeError, match="Server process died"):
+        server.start(timeout_seconds=5)
+    server.stop()
+    assert error in log_path.read_text()
+
+
+def test_tools_builtin_runtime_header_requires_configured_runtime():
     global server
     server.start()
 
-    # an unknown runtime must fail, never silently fall back to running on the host
-    res = server.make_request("POST", "/tools",
-                              data={"tool": "exec_shell_command", "params": {"command": "echo hi"}},
-                              headers={"x-tool-runtime": "fake:does-not-exist"})
-    assert res.status_code == 500, res.body
-    assert "unknown tool runtime" in str(res.body)
+    res = make_tool_request(
+        {"tool": "exec_shell_command", "params": {"command": "echo hi"}},
+        {"x-tool-runtime": "ssh:unconfigured.example"},
+    )
+    assert res.status_code == 400, res.body
+    assert "requires a configured --tools-runtime" in str(res.body)
 
 
-def test_tools_builtin_runtime_header_rejects_ssh_option_injection():
+@pytest.mark.parametrize(
+    ("configured_runtime", "requested_runtime"),
+    [
+        ("ssh:configured.example", "ssh:different.example"),
+        ("docker-container:configured-container", "docker-container:different-container"),
+        ("podman-container:configured-container", "podman-container:different-container"),
+    ],
+)
+def test_tools_builtin_runtime_header_rejects_configured_runtime_mismatch(
+    configured_runtime: str,
+    requested_runtime: str,
+):
     global server
+    server.server_tools_runtime = configured_runtime
     server.start()
 
-    # ssh reads options from its argv, so a target starting with '-' must be rejected
-    res = server.make_request("POST", "/tools",
-                              data={"tool": "exec_shell_command", "params": {"command": "echo hi"}},
-                              headers={"x-tool-runtime": "ssh:-oProxyCommand=touch /tmp/pwned"})
-    assert res.status_code == 500, res.body
-    assert "invalid ssh target" in str(res.body)
+    res = make_tool_request(
+        {"tool": "exec_shell_command", "params": {"command": "echo hi"}},
+        {"x-tool-runtime": requested_runtime},
+    )
+    assert res.status_code == 400, res.body
+    assert "must exactly match the configured --tools-runtime" in str(res.body)
 
 
-@pytest.mark.parametrize("engine", ["docker", "podman"])
-def test_tools_builtin_runtime_header_rejects_container_option_injection(engine: str):
+def test_tools_builtin_authentication_precedes_runtime_execution():
     global server
+    configured_runtime = "ssh:configured.example"
+    server.server_tools_runtime = configured_runtime
     server.start()
 
-    # the container id lands on the `<engine> exec` command line, so an id that looks
-    # like an option must be rejected
-    res = server.make_request("POST", "/tools",
-                              data={"tool": "exec_shell_command", "params": {"command": "echo hi"}},
-                              headers={"x-tool-runtime": f"{engine}-container:--privileged"})
-    assert res.status_code == 500, res.body
-    assert "invalid container id" in str(res.body)
+    res = server.make_request(
+        "POST",
+        "/tools",
+        data={"tool": "exec_shell_command", "params": {"command": "echo hi"}},
+        headers={"x-tool-runtime": configured_runtime},
+    )
+    assert res.status_code == 401, res.body
+    assert res.body["error"]["type"] == "authentication_error"
+
+
+def test_tools_builtin_runtime_header_accepts_exact_configured_ssh_target(monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("fake ssh transport fixture requires a POSIX executable")
+
+    global server
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text("#!/bin/sh\nprintf 'configured ssh target\\n'\n")
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    configured_runtime = "ssh:configured.example"
+    server.server_tools_runtime = configured_runtime
+    server.start()
+
+    res = call_tool(
+        "exec_shell_command",
+        {"command": "echo ignored by fake transport"},
+        headers={"x-tool-runtime": configured_runtime},
+    )
+    assert "configured ssh target" in res["plain_text_response"]
 
 
 @pytest.mark.fresh_server
@@ -534,12 +748,14 @@ def test_tools_builtin_docker_runtime_cleans_up_spawned_container():
         pytest.skip(reason)  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
 
     global server
-    server.server_tools_runtime = f"docker:{CONTAINER_IMAGE}"
+    configured_runtime = f"docker:{CONTAINER_IMAGE}"
+    server.server_tools_runtime = configured_runtime
     server.start()
 
-    # exec_shell_command runs inside the container spawned for --tools-runtime; docker sets
-    # the container's hostname to its own short id, so this also tells us which one to check
-    res = call_tool("exec_shell_command", {"command": "hostname"})
+    # The header authorizes the original image spec, while execution must use the
+    # runtime object's effective docker-container:<generated-id> attachment spec.
+    res = call_tool("exec_shell_command", {"command": "hostname"},
+                    headers={"x-tool-runtime": configured_runtime})
     container_id = res["plain_text_response"].splitlines()[0].strip()
     assert len(container_id) >= 8, res
 
@@ -656,27 +872,32 @@ def test_tools_builtin_file_glob_search_rejects_invalid_type(tmp_path):
 
 def test_tools_builtin_cwd_header_overrides_model_param(tmp_path):
     global server
+    server.server_tools_cwd_root = str(tmp_path)
     server.start()
 
     workdir = tmp_path / "workdir"
     workdir.mkdir()
     (workdir / "marker.txt").write_text("marker")
 
-    # a model-provided "cwd" in the params is overridden by the x-tool-cwd header
-    res = call_tool("read_file", {"path": "marker.txt", "cwd": "/definitely/not/a/real/path"},
-                    headers={"x-tool-cwd": str(workdir)})
+    # A model-provided "cwd" in params is discarded; only the contained header is trusted.
+    res = call_tool(
+        "read_file",
+        {"path": "marker.txt", "cwd": "/definitely/not/a/real/path"},
+        headers={"x-tool-cwd": "workdir"},
+    )
     assert "marker" in res["plain_text_response"]
 
 
 def test_tools_builtin_cwd_relative_paths(tmp_path):
     global server
+    server.server_tools_cwd_root = str(tmp_path)
     server.start()
 
     workdir = tmp_path / "workdir"
     workdir.mkdir()
     (workdir / "rel.txt").write_text("relative-content")
 
-    headers = {"x-tool-cwd": str(workdir)}
+    headers = {"x-tool-cwd": "workdir"}
 
     # relative paths in file tools resolve against the header cwd
     res = call_tool("read_file", {"path": "rel.txt"}, headers=headers)

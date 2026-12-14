@@ -33,6 +33,7 @@
 		groups: GroupedModelOptions;
 		currentModel: string | null;
 		activeId: string | null;
+		highlightedId?: string | null;
 		sectionHeaderClass?: string;
 		onSelect: (modelId: string) => void;
 		/**
@@ -53,6 +54,7 @@
 		currentModel,
 		favorites = [],
 		groups,
+		highlightedId = null,
 		loaded = [],
 		onSelect,
 		renderOption,
@@ -261,7 +263,7 @@
 			baseOrgAvatar={dress.baseOrgAvatar}
 			hideOrgName={dress.hideOrgName}
 			isFav={modelsStore.isFavorite(item.option.model)}
-			isHighlighted={false}
+			isHighlighted={highlightedId === item.option.id}
 			isSelected={false}
 			onKeyDown={() => {}}
 			onMouseEnter={() => {}}
@@ -322,19 +324,21 @@
 	{@const expanded = opened.has(group.key)}
 
 	{#if files.length > 1}
+		{@const badgeFile = badgeFileOf(group) ?? group.base.option}
+
 		<!-- a model that comes in several files is one line naming it, with the files under it; one
 		     file needs no such pair, its own row says the name and the quant alike -->
 		<div class="relative">
 			<ModelsSelectorModelRow
-				badgeFile={badgeFileOf(group)}
+				{badgeFile}
 				baseOrgAvatar={dress.baseOrgAvatar}
 				{expanded}
 				hideOrgName={dress.hideOrgName}
 				isFav={modelsStore.isFavorite(group.base.option.model)}
+				isHighlighted={!expanded && highlightedId === badgeFile.id}
 				models={files}
 				onSelect={() => {
-					const file = badgeFileOf(group) ?? group.base.option;
-					const item = group.items.find((entry) => entry.option.id === file.id) ?? group.base;
+					const item = group.items.find((entry) => entry.option.id === badgeFile.id) ?? group.base;
 
 					if (onPick) onPick(item);
 					else onSelect(item.option.id);
@@ -446,7 +450,7 @@
 		baseOrgAvatar={dress.baseOrgAvatar}
 		hideOrgName={dress.hideOrgName}
 		{isFav}
-		isHighlighted={false}
+		isHighlighted={highlightedId === option.id}
 		{isSelected}
 		onKeyDown={() => {}}
 		onMouseEnter={() => {}}

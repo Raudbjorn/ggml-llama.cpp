@@ -25,6 +25,8 @@ import type { ReasoningEffortLevel } from '#lib/types/index.ts';
 // into the stores, and going through it here would read a half-built module
 import { TTLCache } from '#lib/utils/cache-ttl.ts';
 import { detectThinkingSupport } from '#lib/utils/chat-template-thinking-detector.ts';
+import { detectToolUseSupport } from '#lib/utils/chat-template-tool-detector.ts';
+import { untrack } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 
 /**
@@ -64,21 +66,7 @@ export class ModelPropsManager {
 	 *   triggering an async fetch if not yet cached
 	 */
 	get supportsThinking(): boolean {
-		if (!serverStore.isRouterMode) {
-			return detectThinkingSupport(serverStore.props?.chat_template ?? '');
-		}
-
-		const modelId = this.host.selectedModelName;
-
-		if (!modelId) return false;
-
-		if (!this.cache.get(modelId)) {
-			this.fetchModelProps(modelId);
-		}
-
-		const props = this.getModelProps(modelId);
-
-		return detectThinkingSupport(props?.chat_template ?? '');
+		return this.checkModelSupportsThinking(this.host.selectedModelName ?? '');
 	}
 
 	/** Map the router modalities, the only source available while a model is not loaded. */
@@ -102,19 +90,12 @@ export class ModelPropsManager {
 	 * In ROUTER mode, fetches model props if not cached.
 	 */
 	checkModelSupportsThinking(modelId: string): boolean {
-		if (!serverStore.isRouterMode) {
-			return detectThinkingSupport(serverStore.props?.chat_template ?? '');
-		}
+		return detectThinkingSupport(this.getTemplateProps(modelId)?.chat_template ?? '');
+	}
 
-		if (!modelId) return false;
-
-		if (!this.cache.get(modelId)) {
-			this.fetchModelProps(modelId);
-		}
-
-		const props = this.getModelProps(modelId);
-
-		return detectThinkingSupport(props?.chat_template ?? '');
+	/** Infer tool support from the same props used for thinking detection. */
+	checkModelSupportsToolUse(modelId: string): boolean {
+		return detectToolUseSupport(this.getTemplateProps(modelId)?.chat_template ?? '');
 	}
 
 	constructor(private host: ModelPropsHost) {}
@@ -167,7 +148,8 @@ export class ModelPropsManager {
 			return null;
 		}
 
-		const inFlight = this.fetching.get(modelId);
+		// Failed requests must not retrigger reactive callers when they leave the map.
+		const inFlight = untrack(() => this.fetching.get(modelId));
 
 		if (inFlight) return inFlight;
 
@@ -185,7 +167,7 @@ export class ModelPropsManager {
 			})
 			.finally(() => this.fetching.delete(modelId));
 
-		this.fetching.set(modelId, request);
+		untrack(() => this.fetching.set(modelId, request));
 
 		return request;
 	}
@@ -243,18 +225,7 @@ export class ModelPropsManager {
 	 * In ROUTER mode, fetches model props if not cached.
 	 */
 	getReasoningEfforts(modelId: string): ReasoningEffort[] {
-		let props: ApiLlamaCppServerProps | null = serverStore.props;
-
-		if (serverStore.isRouterMode) {
-			if (!modelId) return [];
-
-			if (!this.cache.get(modelId)) {
-				this.fetchModelProps(modelId);
-			}
-
-			props = this.getModelProps(modelId);
-		}
-
+		const props = this.getTemplateProps(modelId);
 		const levels: string[] = props?.chat_template_caps?.reasoning_effort_levels ?? [];
 
 		return levels.filter((level): level is ReasoningEffort => level in REASONING_EFFORT_LABELS);
@@ -321,5 +292,19 @@ export class ModelPropsManager {
 			video: modalities.video ?? false,
 			vision: modalities.vision ?? false
 		};
+	}
+
+	private getTemplateProps(modelId: string): ApiLlamaCppServerProps | null {
+		if (!serverStore.isRouterMode) return serverStore.props;
+
+		if (!modelId) return null;
+
+		// The TTL cache is not reactive. Recompute when props arrive, not on request failure.
+		void this.cacheVersion;
+		const props = this.getModelProps(modelId);
+
+		if (!props) void this.fetchModelProps(modelId);
+
+		return props;
 	}
 }

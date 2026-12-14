@@ -25,8 +25,8 @@ llama_memory_recurrent::llama_memory_recurrent(
                      bool   offload,
                  uint32_t   mem_size,
                  uint32_t   n_seq_max,
-                 uint32_t   n_rs_seq,
-                     bool   rs_replay,
+                 uint32_t   n_rs_seq_req,
+                     bool   rs_replay_req,
     const layer_filter_cb & filter) : hparams(model.hparams), n_seq_max(n_seq_max), ctxs_bufs(no_alloc) {
     const int32_t n_layer = hparams.n_layer();
 
@@ -34,8 +34,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     size = mem_size;
     used = 0;
 
-    this->n_rs_seq  = n_rs_seq;
-    this->rs_replay = rs_replay && n_rs_seq > 0;
+    n_rs_seq  = n_rs_seq_req;
+    rs_replay = rs_replay_req && n_rs_seq > 0;
     rs_idx.assign(n_seq_max, 0);
 
     cells.clear();
@@ -53,9 +53,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
+            // R and S, optional pending K/V/gates, and a separate PLE history.
+            const uint32_t tensors_per_layer = (rs_replay ? 5u : 2u) + (hparams.ple_conv_state() > 0 ? 1u : 0u);
             ggml_init_params params = {
-                // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 6u : 5u)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(tensors_per_layer*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -210,13 +211,18 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if ((uint32_t) seq_id >= this->n_seq_max) {
+    if (seq_id >= 0 && (uint32_t) seq_id >= this->n_seq_max) {
         LLAMA_LOG_ERROR("%s: invalid seq_id (%d) - larger than n_seq_max (%d)\n", __func__, seq_id, this->n_seq_max);
         return false;
     }
 
     const bool rm_all = p0 == 0 && p1 == std::numeric_limits<llama_pos>::max();
     if (rm_all) {
+        if (seq_id < 0) {
+            // A wildcard removal must invalidate the tails and pending replay of every sequence.
+            clear(false);
+            return true;
+        }
         set_rs_idx(seq_id, 0);
     }
 

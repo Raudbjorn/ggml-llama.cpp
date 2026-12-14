@@ -96,6 +96,11 @@ using xmx_bf16 = sycl::ext::oneapi::bfloat16;
 
 // One bit of the XMX shape mask per combination. Only combinations some device lists in
 // matrix_combinations are built (appendix of sycl_ext_oneapi_matrix and the runtime's own list).
+// A mixed-target build prelinks gather for a subset of the main image's architectures.
+// Its inline visitors and per-device caches must not coalesce with the main image's.
+#ifdef GGML_SYCL_XMX_GATHER_AOT_SG
+inline namespace ggml_sycl_gather_image {
+#endif
 template <typename F> inline void xmx_visit_combo(int idx, F && f);
 static constexpr int XMX_N_COMBOS = 8;
 
@@ -103,7 +108,9 @@ static constexpr int XMX_N_COMBOS = 8;
 // entirely: ocloc rejects even an empty kernel that asks for a sub-group size it lacks. An XMX-emulation
 // build asks for hardware sub-groups of 16 (ggml_sycl_xmx::hw_sub_group_size) and keeps them all.
 template <int SG> constexpr bool xmx_listed() {
-#if defined(GGML_SYCL_XMX_AOT_SG) && !defined(GGML_SYCL_XMX_EMULATION)
+#if defined(GGML_SYCL_XMX_GATHER_AOT_SG) && !defined(GGML_SYCL_XMX_EMULATION)
+    return SG == GGML_SYCL_XMX_GATHER_AOT_SG;
+#elif defined(GGML_SYCL_XMX_AOT_SG) && !defined(GGML_SYCL_XMX_EMULATION)
     return SG == GGML_SYCL_XMX_AOT_SG;
 #else
     return true;
@@ -335,4 +342,6 @@ inline int xmx_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type
     }
     return best;
 }
-
+#ifdef GGML_SYCL_XMX_GATHER_AOT_SG
+} // namespace ggml_sycl_gather_image
+#endif

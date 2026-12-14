@@ -8,6 +8,7 @@
 
 #include "common.hpp"
 #include "fattn-common.hpp"
+#include "fattn-mkl.hpp"
 #include "convert.hpp"
 #include "fattn.hpp"
 
@@ -110,15 +111,8 @@ static void mkl_fa_init_softmax_state(
 // The tile spans absolute rows [q0, q0 + q_rows). Score buffers
 // (KQ_f32/S_f16) are indexed RELATIVE to the tile; the persistent state
 // (VKQ_accum/KQ_max/KQ_sum) and mask are indexed by ABSOLUTE row.
-// One WORK-GROUP per query row (local size = wg_size): work-items stride
-// over the chunk so adjacent items touch adjacent elements (coalesced),
-// the row max/sum come from group reductions, and the DV-long VKQ
-// rescale is spread across the items. Item 0 is the sole writer of
-// KQ_max/KQ_sum; its writes are ordered after every other item's reads
-// by the second group reduction (a collective). Per-element math is
-// identical to the original one-item-per-row kernel: softcap before
-// mask, native::exp, -1e30 sentinel, half-precision S. Only the float
-// summation order differs (tree vs serial), i.e. last-ulp level.
+// For each row: find local max → rescale previous VKQ_accum →
+// compute exp(s - max) → write S_f16 → update running max/sum.
 static void mkl_fa_online_softmax_chunk(
     dpct::queue_ptr stream,
     float * __restrict KQ_f32,
@@ -134,28 +128,26 @@ static void mkl_fa_online_softmax_chunk(
     float logit_softcap, int64_t wg_size,
     const sycl::event & dep_event) {
 
-    // One work-group per query row: exactly q_rows groups of wg_size
-    // items. q_rows * wg_size is already a multiple of wg_size, so unlike
-    // the one-item-per-row kernels there is no round-up / tail guard.
-    const int64_t wg         = q_rows * wg_size;
-    const int     local_size = (int) wg_size;  // stride in the loops below
+    const int64_t wg = ((q_rows + wg_size - 1) / wg_size) * wg_size;
+
     stream->submit([&](sycl::handler & cgh) {
         cgh.depends_on(dep_event);
         cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
             [=](sycl::nd_item<1> item) {
-                const int local_id = (int)item.get_local_id(0);
-                const int row = (int)item.get_group(0); // tile-relative
-                const int jc_abs    = q0 + row;
+                int jc_rel = item.get_global_id(0);
+                if (jc_rel >= q_rows) return;
+                int jc_abs = q0 + jc_rel;
+
                 const int gqa_group = jc_abs / n_queries;
                 const int q_row     = jc_abs % n_queries;
+
                 // Score buffers are tile-local (relative index).
                 const float * __restrict KQ_row = KQ_f32
-                    + row * (int64_t)chunk_size;
-                sycl::half * __restrict S_row = S_f16
-                    + row * (int64_t)chunk_size;
+                    + jc_rel * (int64_t)chunk_size;
                 // Persistent accumulator is full-sized (absolute index).
                 float * __restrict vkq = VKQ_accum
                     + jc_abs * (int64_t)DV;
+
                 const sycl::half * mask_h = nullptr;
                 int64_t m_stride = 0;
                 if (mask_data) {
@@ -164,8 +156,10 @@ static void mkl_fa_online_softmax_chunk(
                     mask_h   = mask_data + (int64_t)m_head * mask_head_stride;
                     m_stride = mask_row_stride;
                 }
-                // Score at chunk offset i — original per-element math.
-                auto score = [&](int i) {
+
+                // Row-wise local maximum (softcap before mask)
+                float local_max = -1e30f;
+                for (int i = 0; i < chunk_size; i++) {
                     float s = KQ_row[i];
                     if (logit_softcap != 0.0f) {
                         s = logit_softcap * sycl::tanh(s);
@@ -174,38 +168,40 @@ static void mkl_fa_online_softmax_chunk(
                         s += (float)mask_h[q_row * m_stride
                             + (chunk_start + i)];
                     }
-                    return s;
-                };
-                // Pass 1: strided (coalesced) row-wise local maximum.
-                float local_max = -1e30f;
-                for (int i = local_id; i < chunk_size; i += local_size) {
-                    float s = score(i);
                     if (s > local_max) local_max = s;
                 }
-                const float final_local_max = sycl::reduce_over_group(
-                    item.get_group(), local_max, sycl::maximum<float>());
+
                 // Rescale previous accumulator by exp(old_max - new_max)
                 float old_max = KQ_max[jc_abs];
-                float new_max = (old_max > final_local_max) ? old_max : final_local_max;
+                float new_max = (old_max > local_max) ? old_max : local_max;
                 float rescale = (old_max < -1e29f) ? 1.0f
                     : sycl::native::exp(old_max - new_max);
-                for (int v = local_id; v < DV; v += local_size) {
+
+                for (int v = 0; v < DV; v++) {
                     vkq[v] *= rescale;
                 }
-                // Pass 2: softmax numerators, strided; S row written once.
+
+                // Softmax and write S_f16 (tile-local index)
                 float local_sum = 0.0f;
-                for (int i = local_id; i < chunk_size; i += local_size) {
-                    float s = score(i);
+                sycl::half * __restrict S_row = S_f16
+                    + jc_rel * (int64_t)chunk_size;
+
+                for (int i = 0; i < chunk_size; i++) {
+                    float s = KQ_row[i];
+                    if (logit_softcap != 0.0f) {
+                        s = logit_softcap * sycl::tanh(s);
+                    }
+                    if (mask_h) {
+                        s += (float)mask_h[q_row * m_stride
+                            + (chunk_start + i)];
+                    }
                     float val = sycl::native::exp(s - new_max);
                     S_row[i] = sycl::half(val);
                     local_sum += val;
                 }
-                const float total_sum = sycl::reduce_over_group(
-                    item.get_group(), local_sum, sycl::plus<float>());
-                if (local_id == 0) {
-                    KQ_sum[jc_abs] = KQ_sum[jc_abs] * rescale + total_sum;
-                    KQ_max[jc_abs] = new_max;
-                }
+
+                KQ_sum[jc_abs] = KQ_sum[jc_abs] * rescale + local_sum;
+                KQ_max[jc_abs] = new_max;
             });
     });
 }
@@ -265,10 +261,15 @@ enum mkl_fa_kv_desc_mode {
 
 struct mkl_fa_kv_desc {
     const char *         data = nullptr;
+    // Source tensor. The q8_0 converters select the row layout from its flags
+    // (canonical vs quants-first KV rows), so the dequant must pass K/V itself,
+    // never the dst tensor.
+    const ggml_tensor *  tensor = nullptr;
     ggml_type            type = GGML_TYPE_F16;
     int64_t              D    = 0;      // ne[0]
     int64_t              nb1  = 0;      // byte stride, seq dim
     int64_t              nb2  = 0;      // byte stride, head dim
+    int64_t              ne3  = 1;      // batch extent
     int64_t              nb3  = 0;      // byte stride, batch dim
     mkl_fa_kv_desc_mode  mode = MKL_FA_KV_MODE_F16_DENSE;
     int64_t              ts   = 0;      // type size (mode 3 base offset)
@@ -278,11 +279,13 @@ struct mkl_fa_kv_desc {
 
 static mkl_fa_kv_desc mkl_fa_make_desc(const ggml_tensor * T, bool interleaved) {
     mkl_fa_kv_desc d;
-    d.data = (const char *)T->data;
-    d.type = T->type;
+    d.data   = (const char *)T->data;
+    d.tensor = T;
+    d.type   = T->type;
     d.D    = T->ne[0];
     d.nb1  = (int64_t)T->nb[1];
     d.nb2  = (int64_t)T->nb[2];
+    d.ne3  = T->ne[3];
     d.nb3  = (int64_t)T->nb[3];
     d.ts   = (int64_t)ggml_type_size(T->type);
 
@@ -303,21 +306,21 @@ static mkl_fa_kv_desc mkl_fa_make_desc(const ggml_tensor * T, bool interleaved) 
 
 // Dequant one KV-head chunk into a dense [this_chunk x D] fp16 buffer.
 static void mkl_fa_dequant_chunk(
-    dpct::queue_ptr stream, const mkl_fa_kv_desc & d, ggml_tensor * dst_ctx,
-    sycl::half * out, int ikvh, int ib, int chunk_start, int this_chunk) {
+    dpct::queue_ptr stream, const mkl_fa_kv_desc & d,
+    sycl::half * out, int ib, int ikvh, int chunk_start, int this_chunk) {
 
     const int64_t D = d.D;
+    const int64_t batch_offset = ggml_sycl_fattn_mkl_batch_offset(d.ne3, d.nb3, ib);
     switch (d.mode) {
         case MKL_FA_KV_MODE_F16_DENSE: {
-            // ib * nb3 selects this batch's KV (nb[3] != ne[1]*nb[1] for batched KV views)
-            const char * base = d.data + (int64_t)ikvh * d.nb2
-                + (int64_t)chunk_start * d.nb1 + (int64_t)ib * d.nb3;
+            const char * base = d.data + batch_offset + (int64_t)ikvh * d.nb2
+                + (int64_t)chunk_start * d.nb1;
             stream->memcpy(out, base, (size_t)this_chunk * D * sizeof(sycl::half));
             break;
         }
         case MKL_FA_KV_MODE_F16_INTERLEAVED: {
-            const char * base = d.data + (int64_t)ikvh * d.nb2
-                + (int64_t)chunk_start * d.nb1 + (int64_t)ib * d.nb3;
+            const char * base = d.data + batch_offset + (int64_t)ikvh * d.nb2
+                + (int64_t)chunk_start * d.nb1;
             const int64_t row_halfs = d.nb1 / (int64_t)sizeof(sycl::half);
             const sycl::half * src = (const sycl::half *)base;
             stream->parallel_for(
@@ -330,17 +333,17 @@ static void mkl_fa_dequant_chunk(
             break;
         }
         case MKL_FA_KV_MODE_QUANT_CONTIG: {
-            const char * base = d.data + (int64_t)ikvh * d.nb2
-                + (int64_t)chunk_start * d.nb1 + (int64_t)ib * d.nb3;
-            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(d.type, dst_ctx);
+            const char * base = d.data + batch_offset + (int64_t)ikvh * d.nb2
+                + (int64_t)chunk_start * d.nb1;
+            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(d.type, d.tensor);
             to_fp16(base, out, (int64_t)this_chunk * D, stream);
             break;
         }
         default: {  // MKL_FA_KV_MODE_QUANT_NC
-            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(d.type);
+            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(d.type, d.tensor);
             const int64_t base_blocks = (int64_t)ikvh * d.s02
-                + (int64_t)chunk_start * d.s01 + (int64_t)ib * d.nb3 / d.ts;
-            const char * base = d.data + base_blocks * d.ts;
+                + (int64_t)chunk_start * d.s01;
+            const char * base = d.data + batch_offset + base_blocks * d.ts;
             // ne02 = ne03 = 1 → s02/s03 inert; head+chunk offset carried by base.
             to_fp16(base, out, D, this_chunk, 1, 1, d.s01, d.s02, d.s02, stream);
             break;
@@ -388,6 +391,7 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     GGML_ASSERT(n_q_heads % n_kv_heads == 0);
     GGML_ASSERT(max_bias == 0.0f);  // ALiBi not supported
     GGML_ASSERT(Q->ne[3] == K->ne[3] || K->ne[3] == 1);
+    GGML_ASSERT(Q->ne[3] == V->ne[3] || V->ne[3] == 1);
 
     const int chunk_size = std::min(MKL_FA_CHUNK_SIZE_KV, n_kv);
 
@@ -408,11 +412,7 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int64_t q_row_stride  = Q->nb[1] / sizeof(float);
     const int64_t q_head_stride = Q->nb[2] / sizeof(float);
 
-    // Alias the dequantized buffers only when K and V expose the same values.
-    // MLA V is a narrower view of K and needs its own strided dequantization.
-    const bool V_is_K_view = V->ne[0] == K->ne[0] && V->view_src
-        && (V->view_src == K || (V->view_src == K->view_src
-            && V->view_offs == K->view_offs));
+    const bool V_is_K_view = ggml_sycl_fattn_mkl_can_reuse_k_for_v(K, V);
 
     // Early interleaved detection for debug output.
     // True interleaved detection happens after dequant (nb12_fp16 == nb11_fp16),
@@ -564,11 +564,11 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                 // 3a. Dequant this KV chunk to dense fp16 (once per chunk)
                 {
                     MKL_TAKE_TIME(t0);
-                    mkl_fa_dequant_chunk(stream, K_desc, KQV,
-                        K_chunk_f16_ptr, ikvh, ib, chunk_start, this_chunk);
+                    mkl_fa_dequant_chunk(stream, K_desc,
+                        K_chunk_f16_ptr, ib, ikvh, chunk_start, this_chunk);
                     if (!V_is_K_view) {
-                        mkl_fa_dequant_chunk(stream, V_desc, KQV,
-                            V_chunk_f16_ptr, ikvh, ib, chunk_start, this_chunk);
+                        mkl_fa_dequant_chunk(stream, V_desc,
+                            V_chunk_f16_ptr, ib, ikvh, chunk_start, this_chunk);
                     }
                     MKL_ACCUM(dequant_time_us, t0);
                 }

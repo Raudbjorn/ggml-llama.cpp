@@ -1,7 +1,7 @@
 #include "fused-gemm.hpp"
 #include "fused-gemm-esimd.hpp"
 
-#include "xmx.hpp"
+#ifndef GGML_SYCL_NO_XMX_GATHER
 
 namespace mx = ggml_sycl_xmx::matrix;
 
@@ -40,8 +40,41 @@ template <typename F> static void fg_visit_combo(int idx, F && f) {
     xmx_visit_combo(idx, [&](auto s) { f(fg_combo<decltype(s)>{}); });
 }
 
+// A mixed-target build can have XMX hardware but no gather device image for it.
+// Probe a canonical IQ kernel from each compiled combination before selecting one.
+template <typename S, int Type, bool Reordered> class fused_dequant_gemm_kernel;
+
+static int fg_device_combos(dpct::queue_ptr stream) {
+    static std::mutex mtx;
+    static std::unordered_map<sycl::device, int> known;
+    const auto & dev = stream->get_device();
+    std::lock_guard<std::mutex> lock(mtx);
+    const auto it = known.find(dev);
+    if (it != known.end()) {
+        return it->second;
+    }
+    int available = xmx_device_combos(dev);
+    try {
+        for (int idx = 0; idx < XMX_N_COMBOS; ++idx) {
+            if (available & (1 << idx)) {
+                fg_visit_combo(idx, [&](auto s) {
+                    using kernel = fused_dequant_gemm_kernel<decltype(s), int(GGML_TYPE_IQ4_NL), false>;
+                    if (!sycl::has_kernel_bundle<sycl::bundle_state::executable>(
+                            stream->get_context(), {dev}, {sycl::get_kernel_id<kernel>()})) {
+                        available &= ~(1 << idx);
+                    }
+                });
+            }
+        }
+    } catch (const sycl::exception &) {
+        available = 0;
+    }
+    known.emplace(dev, available);
+    return available;
+}
+
 static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src0_type, ggml_type src1_type, int32_t src1_prec) {
-    return xmx_pick_combo(stream, src0_type, src1_type, src1_prec, g_ggml_sycl_xmx_gather_shapes);
+    return xmx_pick_combo(stream, src0_type, src1_type, src1_prec, fg_device_combos(stream) & g_ggml_sycl_xmx_gather_shapes);
 }
 
 // Upper bound on the tile count when total_rows rows are routed to n_as experts: the worst case gives
@@ -61,9 +94,9 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
     constexpr int V   = 4 / sizeof(typename E::store);
     const int     kqs = K / V;
     stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const int idx = id[0];
+        const size_t idx = id[0];
         const int n   = idx / kqs;
-        const int kq  = idx - n * kqs;
+        const int kq  = idx - (size_t) n * kqs;
         typename E::store vals[V] = {};
         if (n < N) {
             const T_src * src = y + (size_t) n * K + V * kq;
@@ -85,15 +118,15 @@ static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N
 // reading the block's fields through fg_at in either layout (ggml_sycl_layout in fused-gemm.hpp).
 // values per stored block, so a row of K values is K/qk blocks
 template <typename block_q_t> struct fg_block_traits;
-template <> struct fg_block_traits<block_iq4_nl> { static constexpr int qk = QK4_NL; };
-template <> struct fg_block_traits<block_iq3_s>  { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq3_xxs> { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq4_xs>  { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq2_xxs> { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq2_xs>  { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq2_s>   { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq1_s>   { static constexpr int qk = QK_K; };
-template <> struct fg_block_traits<block_iq1_m>   { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_iq4_nl> { static constexpr int qk = QK4_NL; static constexpr ggml_type type = GGML_TYPE_IQ4_NL; };
+template <> struct fg_block_traits<block_iq3_s> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ3_S; };
+template <> struct fg_block_traits<block_iq3_xxs> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ3_XXS; };
+template <> struct fg_block_traits<block_iq4_xs> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ4_XS; };
+template <> struct fg_block_traits<block_iq2_xxs> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ2_XXS; };
+template <> struct fg_block_traits<block_iq2_xs> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ2_XS; };
+template <> struct fg_block_traits<block_iq2_s> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ2_S; };
+template <> struct fg_block_traits<block_iq1_s> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ1_S; };
+template <> struct fg_block_traits<block_iq1_m> { static constexpr int qk = QK_K; static constexpr ggml_type type = GGML_TYPE_IQ1_M; };
 template <> struct fg_block_traits<block_q8_0>    { static constexpr int qk = QK8_0; };
 template <> struct fg_block_traits<block_q2_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q3_K>    { static constexpr int qk = QK_K; };
@@ -854,7 +887,7 @@ static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb *
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
-        cgh.parallel_for(
+        cgh.parallel_for<fused_dequant_gemm_kernel<S, int(fg_block_traits<block_q_t>::type), reordered>>(
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(ggml_sycl_xmx::hw_sub_group_size(S::SG))]] {
                 const int n0 = item.get_group(0) * S::BN;
@@ -1020,7 +1053,7 @@ static int fg_esimd_remap(dpct::queue_ptr stream, int combo, ggml_type src0_type
             }
         }
     });
-    if (target < 0 || target == combo || !(xmx_device_combos(stream->get_device()) & (1 << target))) {
+    if (target < 0 || target == combo || !(fg_device_combos(stream) & (1 << target))) {
         return combo;
     }
     return target;
@@ -1375,3 +1408,34 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
     });
     return launched;
 }
+#else
+
+bool ggml_sycl_fused_dequant_gemm(ggml_type, bool, const void *, const void *, ggml_type,
+                                  int32_t, float *, int64_t, int64_t, int64_t, int64_t,
+                                  ggml_sycl_pool &, dpct::queue_ptr) {
+    return false;
+}
+
+bool ggml_sycl_grouped_dequant_gemm(ggml_type, bool, const void *, size_t, const float *, int32_t, float *,
+                                    const int64_t *, int64_t, int64_t, int64_t, int64_t,
+                                    std::vector<ggml_sycl_grouped_gemm_tile> &, ggml_sycl_pool &, dpct::queue_ptr) {
+    return false;
+}
+
+bool ggml_sycl_build_mmid_schedule(const int32_t *, size_t, int64_t, int64_t, int64_t, int64_t, mmid_row_mapping *,
+                                   ggml_sycl_grouped_gemm_tile *, uint32_t *, dpct::queue_ptr) {
+    return false;
+}
+
+bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type, bool, int32_t, int64_t, int64_t, int64_t,
+                                                     int64_t, int64_t, dpct::queue_ptr) {
+    return false;
+}
+
+bool ggml_sycl_grouped_dequant_gemm_device(ggml_type, bool, const void *, size_t, const ggml_sycl_grouped_gemm_rows &,
+                                           int32_t, const ggml_sycl_grouped_gemm_rows &, const int32_t *, size_t, int64_t,
+                                           int64_t, int64_t, int64_t, int64_t, ggml_sycl_pool &, dpct::queue_ptr) {
+    return false;
+}
+
+#endif // GGML_SYCL_NO_XMX_GATHER

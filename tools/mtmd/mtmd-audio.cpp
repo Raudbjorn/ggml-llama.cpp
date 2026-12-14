@@ -1870,16 +1870,18 @@ bool mtmd_audio_preprocessor_parakeet::process(const float * samples,
         {
             const double eps = 1e-5;
             int valid_frames = n_cur / hparams.audio_hop_len;
+            if (valid_frames < 2) {
+                valid_frames = out_full.n_len;
+            }
 
             for (int j = 0; j < out_full.n_mel; j++) {
                 double sum = 0.0;
                 double sq_diff_sum = 0.0;
 
-                // Calculate Mean ONLY on valid audio frames
                 for (int i = 0; i < valid_frames; i++) {
                     sum += (double)out_full.data[j * out_full.n_len + i];
                 }
-                double mean = sum / valid_frames;
+                const double mean = valid_frames > 0 ? sum / valid_frames : 0.0;
 
                 // Calculate Variance ONLY on valid audio frames
                 for (int i = 0; i < valid_frames; i++) {
@@ -1887,8 +1889,8 @@ bool mtmd_audio_preprocessor_parakeet::process(const float * samples,
                     sq_diff_sum += diff * diff;
                 }
 
-                double std_dev = std::sqrt(sq_diff_sum / (valid_frames - 1.0));
-                double denominator = std_dev + eps;
+                const double std_dev = valid_frames > 1 ? std::sqrt(sq_diff_sum / (valid_frames - 1.0)) : 0.0;
+                const double denominator = std_dev + eps;
 
                 // Apply to ALL frames (including the padded ones)
                 for (int i = 0; i < out_full.n_len; i++) {

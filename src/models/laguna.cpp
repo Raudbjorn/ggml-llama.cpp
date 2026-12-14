@@ -36,7 +36,7 @@ void llama_model_laguna::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_swa > 0) {
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
 
-        load_swa_pattern(ml, 4, /*dense_first=*/true);  // XS.2: FULL at il%4==0
+        load_swa_pattern(ml, 4, /*dense_first=*/true);
 
         // Per-layer-type RoPE: full layers use YaRN θ=500000 over 64 dims;
         // SWA layers use default RoPE θ=10000 over 128 dims. Base load_hparams
@@ -184,7 +184,10 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
+    const bool extract_last = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL;
+
         const int64_t n_head_il   = hparams.n_head(il);
         const int64_t n_head_kv_il = hparams.n_head_kv(il);
 
@@ -251,7 +254,7 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
             }
             cb(cur, "attn_gated", il);
 
-            if (il == n_layer - 1 && inp_out_ids) {
+            if (il == n_layer - 1 && !extract_last && crop_before_nextn(inp_out_ids)) {
                 cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
                 inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
             }
@@ -315,7 +318,22 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
     }
 
     cur = inpL;
+
+    // pre-final-norm residual stream: the DFlash drafter's last capture point
+    // ("input of layer n_layer" in the training convention)
+    res->t_layer_inp[n_layer] = cur;
+    if (extract_last && crop_before_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
+
+    if (crop_after_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 

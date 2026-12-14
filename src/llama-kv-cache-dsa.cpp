@@ -55,6 +55,10 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     // KV sharing applies to the MLA cache only, each indexer owns its keys
     std::iota(hparams_lid.kv_source_impl.begin(), hparams_lid.kv_source_impl.end(), 0);
 
+    hparams_lid.n_embd_head_v_full = model.hparams.indexer_head_size;
+    hparams_lid.n_embd_head_k_swa  = hparams_lid.n_embd_head_k_full;
+    hparams_lid.n_embd_head_v_swa  = hparams_lid.n_embd_head_v_full;
+
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
     kv_lid = std::make_unique<llama_kv_cache>(
@@ -66,6 +70,11 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
 void llama_kv_cache_dsa::clear(bool data) {
     kv_mla->clear(data);
     kv_lid->clear(data);
+}
+
+void llama_kv_cache_dsa::clear_data_only() {
+    kv_mla->clear_data_only();
+    kv_lid->clear_data_only();
 }
 
 bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {

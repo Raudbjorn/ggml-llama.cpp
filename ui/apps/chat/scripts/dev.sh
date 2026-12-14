@@ -9,32 +9,28 @@
 #   bash scripts/dev.sh
 #   npm run dev
 
-cd ../../../
+cd "$(dirname "$0")/.." || exit 1
 
 # Ensure node_modules are installed
-if [ ! -d "ui/apps/chat/node_modules" ]; then
-    echo "📦 Installing npm dependencies..."
-    cd ui/apps/chat && npm ci && cd ../../../
+if [ ! -d "node_modules" ]; then
+    echo "Installing npm dependencies..."
+    npm ci || exit 1
 fi
 
 # Check and install git hooks if missing
 check_and_install_hooks() {
-    local hooks_missing=false
+    local hooks_dir
+    hooks_dir=$(git rev-parse --git-path hooks) || return
 
-    # Check for required hooks
-    if [ ! -f ".git/hooks/pre-commit" ] || [ ! -f ".git/hooks/pre-push" ]; then
-        hooks_missing=true
-    fi
-
-    if [ "$hooks_missing" = true ]; then
-        echo "🔧 Git hooks missing, installing them..."
-        if bash "$(dirname "$0")/git-hooks/install.sh"; then
-            echo "✅ Git hooks installed successfully"
+    if [ ! -f "$hooks_dir/pre-commit" ] || [ ! -f "$hooks_dir/pre-push" ]; then
+        echo "Git hooks missing, installing them..."
+        if bash scripts/git-hooks/install.sh; then
+            echo "Git hooks installed successfully"
         else
-            echo "⚠️  Failed to install git hooks, continuing anyway..."
+            echo "ERROR: Failed to install git hooks, continuing anyway..."
         fi
     else
-        echo "✅ Git hooks already installed"
+        echo "Git hooks already installed"
     fi
 }
 
@@ -43,16 +39,15 @@ check_and_install_hooks
 
 # Cleanup function
 cleanup() {
-    echo "🧹 Cleaning up..."
+    echo "Cleaning up..."
     exit
 }
 
 # Set up signal handlers
 trap cleanup SIGINT SIGTERM
 
-echo "🚀 Starting development servers..."
-echo "📝 Note: Make sure to start llama-server separately if needed"
-cd ui/apps/chat
+echo "Starting development servers..."
+echo "Note: Make sure to start llama-server separately if needed"
 # Use --insecure-http-parser to handle malformed HTTP responses from llama-server
 # (some responses have both Content-Length and Transfer-Encoding headers)
 storybook dev -p 6006 --ci & NODE_OPTIONS="--insecure-http-parser" vite dev --host 0.0.0.0 &

@@ -116,7 +116,8 @@ void mtmd_serialization::write<std::string>(std::string value) {
 template <>
 std::string mtmd_serialization::read<std::string>() {
     uint64_t len = read<uint64_t>();
-    if (read_pos + len > data.size()) {
+    // overflow-safe: read_pos + len can wrap a corrupted/malicious uint64_t len past data.size()
+    if (len > data.size() - read_pos) {
         throw std::runtime_error("read_string OOB");
     }
     std::string str(data.data() + read_pos, len);
@@ -4437,6 +4438,11 @@ static int32_t mtmd_gen_audio_process_impl(mtmd_context * ctx, mtmd_gen_state * 
     }
 
     *out = {};
+
+    if (inp->type != MTMD_GEN_PROCESS_TYPE_GEN_CODE && inp->type != MTMD_GEN_PROCESS_TYPE_GEN_WAV) {
+        LOG_ERR("%s: unknown gen process type %d\n", __func__, (int) inp->type);
+        return 1;
+    }
 
     if (sctx->model.proj_type == PROJECTOR_TYPE_YUE2_GEN) {
         return inp->type == MTMD_GEN_PROCESS_TYPE_GEN_CODE ? mtmd_gen_flow_yue2(ctx, state, inp, out)

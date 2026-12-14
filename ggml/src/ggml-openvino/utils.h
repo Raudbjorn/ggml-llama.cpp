@@ -233,12 +233,12 @@ struct ov_runtime_context {
     static constexpr size_t max_cached_graphs = 8;
     size_t stateful_kv_size;
     std::map<std::string, std::string> kv_state_input_name_map;
-    // compute-only copies of graphs that carry unselected ggml_build_forward_select() branches
+    // Reused under execution_mutex when a graph has unselected branches.
     struct compute_graph {
         ggml_cgraph graph;
         std::vector<ggml_tensor *> nodes;
     };
-    std::unordered_map<const ggml_cgraph *, compute_graph> compute_graphs;
+    compute_graph shared_compute_graph;
 
     ov_runtime_context() : device("CPU"), stateful(false), stateful_kv_size(0) {}
 

@@ -3,13 +3,15 @@
 // that wear the parameters and the quant, with the tags only on request.
 
 import ModelsSelectorListWrapper from './components/ModelsSelectorListWrapper.svelte';
-import { SETTINGS_KEYS } from '#lib/constants/index.ts';
+import ModelsSelectorWrapper from './components/ModelsSelectorWrapper.svelte';
+import { MODEL_ROW_WINDOW, SETTINGS_KEYS } from '#lib/constants/index.ts';
 import { ServerRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { ModelOption } from '#lib/types/index.ts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 const option = (name: string): ModelOption => ({
@@ -88,5 +90,46 @@ describe('model selector order', () => {
 		};
 
 		await expect.element(row).toHaveTextContent('chat');
+	});
+});
+
+describe('desktop model picker keyboard order', () => {
+	beforeEach(async () => {
+		await page.viewport(1280, 900);
+		settingsStore.config = { ...previousConfig, [SETTINGS_KEYS.GROUP_MODELS_BY_FAMILY]: false };
+	});
+
+	it('wraps up to the last mounted row, not the end of the catalog', async () => {
+		const models = Array.from({ length: MODEL_ROW_WINDOW + 1 }, (_, i) => option(`row-${i}`));
+		const onModelChange = vi.fn();
+
+		modelsStore.models = models;
+
+		const screen = render(ModelsSelectorWrapper, { currentModel: models[0].model, onModelChange });
+
+		await screen.getByRole('button').click();
+		await screen.getByPlaceholder('Search models...').click();
+		expect(screen.getByRole('option').elements()).toHaveLength(MODEL_ROW_WINDOW);
+		await userEvent.keyboard('{ArrowUp}{Enter}');
+
+		const last = models[MODEL_ROW_WINDOW - 1];
+
+		expect(onModelChange).toHaveBeenCalledWith(last.id, last.model);
+	});
+
+	it('selects the file on the folded row, not its hidden first quant', async () => {
+		const current = { ...CURRENT, id: 'org/Delta-8B:Q8_0', model: 'org/Delta-8B:Q8_0' };
+		const onModelChange = vi.fn();
+
+		modelsStore.models = [CURRENT, current];
+
+		const screen = render(ModelsSelectorWrapper, { currentModel: current.model, onModelChange });
+
+		await screen.getByRole('button').click();
+		await expect.element(screen.getByRole('button', { name: 'Show quants', exact: true })).toBeVisible();
+		await screen.getByPlaceholder('Search models...').click();
+		await userEvent.keyboard('{ArrowDown}{Enter}');
+
+		expect(onModelChange).toHaveBeenCalledWith(current.id, current.model);
 	});
 });

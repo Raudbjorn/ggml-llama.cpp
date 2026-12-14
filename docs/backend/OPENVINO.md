@@ -95,7 +95,7 @@ Install OpenVINO Runtime 2026.5.1 from an archive file: [Linux](https://docs.ope
 <summary>Linux</summary>
 
 ```bash
-git clone https://github.com/ggml-org/llama.cpp
+git clone https://github.com/Raudbjorn/ggml-llama.cpp llama.cpp
 cd llama.cpp
 # /opt/intel/openvino: the link that the cookbook Ubuntu build script creates. Change the path to your install directory.
 source /opt/intel/openvino/setupvars.sh
@@ -113,7 +113,7 @@ cmake --build build/ReleaseOV --parallel
 Run the commands in the x64 Native Tools Command Prompt for VS, so that the MSVC toolchain is on PATH.
 
 ```bat
-git clone https://github.com/ggml-org/llama.cpp
+git clone https://github.com/Raudbjorn/ggml-llama.cpp llama.cpp
 cd llama.cpp
 REM C:\Intel\openvino: the directory junction that the cookbook Windows build script creates. Change the path to your install directory.
 C:\Intel\openvino\setupvars.bat
@@ -154,6 +154,8 @@ GGML_OPENVINO_DEVICE=NPU ./build/ReleaseOV/bin/llama-cli -m ~/models/Llama-3.2-1
 - Windows, llama-server, llama-bench and NPU tuning: [Run on each device](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#run-on-each-device).
 
 ### Other ways to get the backend
+
+These distributions are for upstream llama.cpp, not this fork.
 
 - Prebuilt binaries: each llama.cpp [release](https://github.com/ggml-org/llama.cpp/releases) has OpenVINO builds for Ubuntu and Windows. They include the OpenVINO runtime. Install the GPU and NPU drivers separately.
 - Docker images (prebuilt and local builds, GPU and NPU access, llama-server): [Docker](../../ggml/src/ggml-openvino/dev_doc/COOKBOOK.md#docker).
@@ -197,6 +199,8 @@ The backend runs GGUF files with these weight types:
 - `IQ3_XXS`
 - `IQ3_S`
 
+This backend does not support the fork's TurboQuant types.
+
 `Q4_K_M` files mix `Q4_K` tensors with `Q6_K` tensors, and sometimes `Q5_K` or `Q8_0` tensors (for example Qwen3.5).
 
 How each device stores quantized weights:
@@ -219,11 +223,18 @@ The OpenVINO backend works with the standard llama.cpp tools below. Tool coverag
 - llama-server
 - llama-simple
 
+`llama-embedding` and `llama-simple` are examples, built when `LLAMA_BUILD_EXAMPLES` is on.
+
 ## Validated Models
 
 The table shows the test status of each model on each device. The backend is expected to work on more [devices](#supported-devices), [model precisions](#supported-model-precisions), [llama.cpp tools](#supported-llamacpp-tools) and model architectures.
 
-**Legend and test configuration:**
+> [!NOTE]
+> Extensive accuracy validation, performance optimizations, and broader architecture coverage are work in progress.
+
+These results are upstream's; no OpenVINO validation run for this fork is recorded in `docs/research/`.
+
+**Legend & Test Configuration:**
 - **Status:** ✓ = Passed | ~ = Accuracy issues | ✗ = Failed or Unsupported
 - **Test:** `llama-cli` with `Q4_K_M` files. The embedding models run with `llama-embedding` and `Q8_0` files, and pass at a cosine similarity of at least 0.99 with the ggml CPU backend. The reranking models run with `llama-embedding --pooling rank` and `llama-server --rerank`, and pass when the scores rank the documents as the ggml CPU backend does.
 - **Vision models:** each cell shows the status with text input. Image input fails on the NPU, see [Known Limitations](#known-limitations).

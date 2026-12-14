@@ -8,9 +8,9 @@ import type { OpenAIToolDefinition, ToolEntry, ToolUiEntry } from '#lib/types/in
  * chrome instead.
  */
 export function getToolUi(toolName: string | undefined): ToolUiEntry | null {
-	if (!toolName) return null;
+	if (!toolName || !Object.hasOwn(TOOL_UI, toolName)) return null;
 
-	return (TOOL_UI as Record<string, ToolUiEntry>)[toolName] ?? null;
+	return (TOOL_UI as Record<string, ToolUiEntry>)[toolName];
 }
 
 /**

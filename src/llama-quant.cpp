@@ -361,6 +361,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     quantize &= name.rfind("a.conv1d.", 0) != 0;
     quantize &= name.find("conv_dw") == std::string::npos;
     quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
+    // do not quantize Qwen4-Exp's state-space gains or its n-gram conv kernel. They are small and
+    // structural rather than arithmetic: the gains set the decay of the recurrence. A 3 to 4 bit
+    // copy of a tensor in this class leaves a model that loads, runs at full speed and answers
+    // every prompt with the same text, because its input never reaches the residual. ple_conv1d
+    // has a 4-element row, which no block-quantized type can represent, so there is no floor to
+    // set for it in any case. The hyper-connection injection matrices are the same class but do
+    // carry 8 bits, so they get a floor in llama_tensor_get_type instead of being excluded here.
+    quantize &= name.find("ssm_alpha.weight")  == std::string::npos;
+    quantize &= name.find("ssm_beta.weight")   == std::string::npos;
+    quantize &= name.find("ple_conv1d.weight") == std::string::npos;
 
     // do not quantize MiniMax's indexer projection weights, they are tiny
     quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
@@ -477,23 +487,30 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
+        case GGML_TYPE_Q8_CR:  return GGML_TYPE_Q8_0;
+        case GGML_TYPE_Q5_CR:  return GGML_TYPE_Q5_0;
+        case GGML_TYPE_Q6_CR:  return GGML_TYPE_Q6_K;
         default:
             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
             throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
     }
 }
 
+static bool tensor_type_compatible(const ggml_tensor * t, ggml_type type) {
+    if (type == GGML_TYPE_Q8_CR || type == GGML_TYPE_Q5_CR || type == GGML_TYPE_Q6_CR) {
+        return t->ne[2] == 1 && t->ne[3] == 1 && t->ne[0] % 256 == 0;
+    }
+    return t->ne[0] % ggml_blck_size(type) == 0;
+}
+
 // incompatible tensor shapes are handled here - fallback to a compatible type
 static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
-    const int64_t ncols = t->ne[0];
-    const int64_t qk_k = ggml_blck_size(target_type);
-    if (ncols % qk_k == 0) { return target_type; } // this tensor's shape is compatible with this quant
+    if (tensor_type_compatible(t, target_type)) { return target_type; }
     ++qs.n_fallback;
-    LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
-        t->name, ncols, qk_k, ggml_type_name(target_type));
+    LLAMA_LOG_WARN("warning: %-36s - shape incompatible with %s ", t->name, ggml_type_name(target_type));
 
     ggml_type fallback_type = fallback_type_for(target_type);
-    if (fallback_type == GGML_TYPE_COUNT || ncols % ggml_blck_size(fallback_type) != 0) {
+    if (fallback_type == GGML_TYPE_COUNT || !tensor_type_compatible(t, fallback_type)) {
         //
         // the fallback return type is still not compatible for this tensor!
         //
@@ -592,7 +609,8 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) {
                 new_type = GGML_TYPE_Q5_K;
             }
-            else if (new_type != GGML_TYPE_Q8_0) {
+            else if (new_type != GGML_TYPE_Q8_0 && new_type != GGML_TYPE_Q8_CR &&
+                     new_type != GGML_TYPE_Q5_CR && new_type != GGML_TYPE_Q6_CR) {
                 new_type = GGML_TYPE_Q6_K;
             }
         }
@@ -620,6 +638,16 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0) {
                 new_type = GGML_TYPE_Q4_K;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_Q8_CR) {
+                // token embeddings are read with get_rows, not mul_mat, so they cannot be rotated
+                new_type = GGML_TYPE_Q8_0;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_Q5_CR) {
+                new_type = GGML_TYPE_Q5_0;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_Q6_CR) {
+                new_type = GGML_TYPE_Q6_K;
             }
         }
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
@@ -815,7 +843,11 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         // otherwise, use the standard logic
         if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
 
-        // if incompatible tensor shape, fallback to a compatible type
+        // Qwen4-Exp needs at least 8 bits for the hyper-connection injection matrices.
+        if ((strstr(tensor->name, "hc_attn_inject.weight") || strstr(tensor->name, "hc_ffn_inject.weight")) &&
+                bits_per_weight(new_type) < 8.0) {
+            new_type = GGML_TYPE_Q8_0;
+        }
         new_type = tensor_type_fallback(qs, tensor, new_type);
     }
 
@@ -1003,10 +1035,7 @@ static std::unordered_map<std::string, ggml_type> target_bpw_type(
     };
 
     // Check if tensor is compatible with quantization type
-    auto is_compatible = [](const ggml_tensor * gt, const ggml_type gq) -> bool {
-        const int64_t blck = ggml_blck_size(gq);
-        return blck <= 1 || gt->ne[0] % blck == 0;
-    };
+    auto is_compatible = tensor_type_compatible;
 
     // Get suitable fallback for type
     auto make_compatible = [&](const ggml_tensor * gt, const ggml_type gq) -> ggml_type {
@@ -3160,6 +3189,9 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q5_0: return GGML_TYPE_Q5_0;
         case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
         case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;
+        case LLAMA_FTYPE_MOSTLY_Q8_CR: return GGML_TYPE_Q8_CR;
+        case LLAMA_FTYPE_MOSTLY_Q5_CR: return GGML_TYPE_Q5_CR;
+        case LLAMA_FTYPE_MOSTLY_Q6_CR: return GGML_TYPE_Q6_CR;
         case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
         case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
         case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
@@ -3183,6 +3215,9 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         // Ternary quants
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
+        // TurboQuant weights
+        case LLAMA_FTYPE_MOSTLY_TQ3_1S:  return GGML_TYPE_TQ3_1S;
+        case LLAMA_FTYPE_MOSTLY_TQ4_1S:  return GGML_TYPE_TQ4_1S;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;

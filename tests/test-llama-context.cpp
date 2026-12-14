@@ -107,6 +107,7 @@ struct model_result {
     std::string log_path;
     std::vector<case_run> runs;
     bool failed = false;
+    bool skipped = false;
 };
 
 // run the selected cases for one model and return one verdict per case
@@ -139,14 +140,24 @@ static model_result run_model(const std::string & model_path,
     // a model that cannot be loaded is a failure of every case, not a skip - the cases never
     //   run, so their verdicts are recorded here
     auto llama_init = common_init_from_params(model_params, true);
-    if (llama_init->model() == nullptr) {
-        TLOG_ERR("%s: failed to init model '%s'\n", __func__, model_path.c_str());
+    if (!report && llama_init->model()) {
+        // These draft fixtures need a target context and cannot run standalone in the model sweep.
+        char arch[64] = {};
+        llama_model_meta_val_str(llama_init->model(), "general.architecture", arch, sizeof(arch));
+        res.skipped = strcmp(arch, "dflash") == 0 || strcmp(arch, "eagle3") == 0;
+    }
+    if (!llama_init->model() || res.skipped) {
+        if (res.skipped) {
+            TLOG_INF("%s: skipping draft-only fixture '%s'\n", __func__, model_path.c_str());
+        } else {
+            TLOG_ERR("%s: failed to init model '%s'\n", __func__, model_path.c_str());
+        }
 
         for (const auto * tc : cases) {
             case_run run;
             run.name   = tc->name();
-            run.status = test_status::FAIL;
-            run.reason = "the model failed to load";
+            run.status = res.skipped ? test_status::SKIP : test_status::FAIL;
+            run.reason = res.skipped ? "draft-only fixture" : "the model failed to load";
             res.runs.push_back(std::move(run));
         }
     } else {
@@ -471,6 +482,7 @@ int main(int argc, char ** argv) {
     std::vector<size_t> n_fail(cases.size(), 0);
 
     size_t n_model_fail = 0;
+    size_t n_model_skip = 0;
 
     // the models are independent of each other, so they run on several threads - but the table
     //   is printed in model order, with the log of a failed model right after its row, exactly as
@@ -507,7 +519,9 @@ int main(int argc, char ** argv) {
             // a log is discarded when it was printed in full and nobody asked to keep it
             bool keep_log = !logs_dir.empty();
 
-            if (res.failed) {
+            if (res.skipped) {
+                n_model_skip++;
+            } else if (res.failed) {
                 n_model_fail++;
 
                 // dump the log of a failed model once its row is printed - interleaving it with
@@ -573,7 +587,8 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: %-13s %zu passed, %zu skipped, %zu failed (of %zu)\n",
                 __func__, cases[i]->name(), n_pass[i], n_skip[i], n_fail[i], models.size());
     }
-    LOG_INF("%s: models: %zu passed, %zu failed (of %zu)\n", __func__, models.size() - n_model_fail, n_model_fail, models.size());
+    LOG_INF("%s: models: %zu passed, %zu skipped, %zu failed (of %zu)\n", __func__,
+            models.size() - n_model_skip - n_model_fail, n_model_skip, n_model_fail, models.size());
 
     return n_model_fail == 0 ? 0 : 1;
 }

@@ -68,7 +68,9 @@ npm ci
 npm run dev     # the app on http://localhost:5173, Storybook on http://localhost:6006
 ```
 
-The dev server forwards the API (`/v1`, `/props`, `/models`, `/tools`, `/slots`, `/cors-proxy`) to llama-server on `http://localhost:9931`, or to `VITE_PUBLIC_SERVER_ORIGIN` when it is set.
+The dev server forwards the API (`/v1`, `/props`, `/models`, `/tools`, `/slots`, `/tokenize`, `/cors-proxy`) to llama-server on `http://localhost:9931`, or to `VITE_PUBLIC_SERVER_ORIGIN` when it is set.
+
+To use another backend, copy `.env.example` to `.env` in `ui/apps/chat` and set `VITE_PUBLIC_SERVER_ORIGIN` for your Vite mode. The example uses `http://localhost:8080`. These settings configure the Vite proxy, not `llama-server`.
 
 | Command               | What it does                                                    |
 | --------------------- | --------------------------------------------------------------- |
@@ -240,6 +242,6 @@ Build right before packing: the package carries whatever is in `dist`, and this 
 ## Related documentation
 
 - [llama.cpp server](../../../tools/server/README.md)
-- [Multimodal input](../../../docs/multimodal.md)
-- [Function calling](../../../docs/function-calling.md)
+- [Multimodal input](../../../docs/features/multimodal.md)
+- [Function calling](../../../docs/features/function-calling.md)
 - [`DESIGN.md`](DESIGN.md), the design rules, and [`AGENTS.md`](AGENTS.md), the conventions for agents

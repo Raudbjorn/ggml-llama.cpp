@@ -10,7 +10,7 @@ import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import type { ModelOption } from '#lib/types/models.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { page } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { render } from 'vitest-browser-svelte';
 
 const PHONE = { height: 844, width: 390 };
@@ -89,5 +89,17 @@ describe('model picker drawer on a phone', () => {
 
 		await expect.element(screen.getByRole('heading', { name: 'All models' })).toBeVisible();
 		await expect.element(sheet.getByText('Q4_K_M')).toBeVisible();
+	});
+
+	it('navigates the rows on the All models page with the search field focused', async () => {
+		const onModelChange = vi.fn();
+		const screen = render(ModelsSelector, { onModelChange });
+
+		await screen.getByRole('button').click();
+		await screen.getByRole('button', { name: 'All models' }).click();
+		await screen.getByPlaceholder('Search models').click();
+		await userEvent.keyboard('{ArrowUp}{Enter}');
+
+		expect(onModelChange).toHaveBeenCalledWith(other.id, other.model);
 	});
 });

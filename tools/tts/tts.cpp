@@ -39,7 +39,7 @@ static void print_usage(int, char ** argv) {
     LOG("\n    %s -hf user/model -p \"text to speak\" -o output.wav\n", argv[0]);
     LOG("\nnote: --tts-lang, --tts-voice and --tts-speaker-file may not be supported in all models");
     LOG("\n      use -n to limit the output length");
-    LOG("\n      see docs/multimodal/tts.md for per-model usage notes");
+    LOG("\n      see docs/features/multimodal/tts.md for per-model usage notes");
     LOG("\n\n");
 }
 
@@ -253,8 +253,13 @@ int main(int argc, char ** argv) {
         LOG_ERR("failed to open %s\n", params.out_file.c_str());
         return 1;
     }
-    fwrite(data, 1, data_len, f);
-    fclose(f);
+    const size_t n_written = fwrite(data, 1, data_len, f);
+    const int    close_rc  = fclose(f);
+    if (n_written != data_len || close_rc != 0) {
+        LOG_ERR("failed to write %s (wrote %zu/%zu bytes, close rc=%d)\n",
+                params.out_file.c_str(), n_written, data_len, close_rc);
+        return 1;
+    }
     LOG_INF("wrote %s\n", params.out_file.c_str());
 
     llama_backend_free();

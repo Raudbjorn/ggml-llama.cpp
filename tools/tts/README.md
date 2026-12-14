@@ -22,4 +22,4 @@ Common params:
 
 ## Supported models
 
-See [docs/multimodal/tts.md](../../docs/multimodal/tts.md) for the list of supported models, their params and GGUF conversion notes.
+See [docs/features/multimodal/tts.md](../../docs/features/multimodal/tts.md) for the list of supported models, their params and GGUF conversion notes.

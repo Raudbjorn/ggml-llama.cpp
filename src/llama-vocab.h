@@ -176,6 +176,7 @@ struct llama_vocab {
 
     const std::vector<llama_token> & get_suppress_tokens() const;
 
+
     int max_token_len() const;
 
     int find_bpe_rank(std::string_view token_left, std::string_view token_right) const;

@@ -28,6 +28,15 @@
 #    define gguf_fseek fseeko
 #endif
 
+// GGUF uses 43 for FP8. Keep the fork's runtime and KV state IDs unchanged.
+static ggml_type gguf_swap_type_id(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_TURBO2_0: return GGML_TYPE_F8_E4M3;
+        case GGML_TYPE_F8_E4M3:  return GGML_TYPE_TURBO2_0;
+        default:                 return type;
+    }
+}
+
 template <typename T>
 struct type_to_gguf_type;
 
@@ -689,24 +698,21 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
 
             // check that the total number of elements is representable
-            // (a zero-element tensor is trivially representable)
             if (ok) {
                 int64_t current_nelements = info.t.ne[0];
                 for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-                    if (info.t.ne[i] > 1) { // 1 or 0 won't cause an overflow
-                        if (INT64_MAX / info.t.ne[i] < current_nelements) {
-                             ok = false;
-                             break;
-                         }
-                     }
-                     current_nelements *= info.t.ne[i];
-                 }
-                 if (!ok) {
-                     GGML_LOG_ERROR("%s: incorrect shape for a tensor '%s' may cause overflow errors: "
-                         "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is >= INT64_MAX (%" PRIi64 ")\n",
-                         __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], INT64_MAX);
-                     break;
-                 }
+                    if (info.t.ne[i] != 0 && current_nelements != 0 && INT64_MAX / info.t.ne[i] <= current_nelements) {
+                        ok = false;
+                        break;
+                    }
+                    current_nelements *= info.t.ne[i];
+                }
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: incorrect shape for a tensor '%s' may cause overflow errors: "
+                        "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is >= INT64_MAX (%" PRIi64 ")\n",
+                        __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], INT64_MAX);
+                    break;
+                }
             }
         }
         if (!ok) {
@@ -728,7 +734,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 ok = false;
                 break;
             }
-            info.t.type = ggml_type(type);
+            info.t.type = gguf_swap_type_id(ggml_type(type));
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 
@@ -1489,7 +1495,7 @@ struct gguf_writer_base {
     }
 
     void write(const enum ggml_type & val) {
-        write(int32_t(val));
+        write(int32_t(gguf_swap_type_id(val)));
     }
 
     void write(const enum gguf_type & val) {

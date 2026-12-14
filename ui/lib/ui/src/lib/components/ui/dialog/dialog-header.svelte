@@ -59,6 +59,7 @@
 					: 'absolute top-0 right-0 max-md:-top-3 max-md:-right-3',
 				PANEL_CLOSE_MOBILE_CLASS
 			)}
+			data-slot="dialog-close"
 		>
 			<XIcon />
 

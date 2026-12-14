@@ -123,7 +123,7 @@ void server_models_sched::join(std::unique_lock<std::mutex> & lk, const std::str
         return;
     }
     queue.push_back({ model_id, 1, false });
-    SRV_INF("request for name=%s queued at position %zu\n",
+    SRV_INF("models_max reached, request for name=%s queued at position %zu\n",
             model_id.c_str(), queue.size());
 }
 

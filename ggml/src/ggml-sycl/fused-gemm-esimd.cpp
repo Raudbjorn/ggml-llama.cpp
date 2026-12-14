@@ -1703,6 +1703,9 @@ static bool grouped_gemm_esimd_run(const char *                        src0_dd,
                                    bool                                reordered,
                                    int64_t                             n_tiles,
                                    dpct::queue_ptr                     stream) {
+    if constexpr (!grouped_gemm_built<A>()) {
+        return false;
+    }
     // B is read with 2D block loads, which want 64-byte aligned surfaces and pitches, or with 16-byte
     // aligned block loads of whole tiles
     // a plain format's bytes are the same in both layouts: it is read as the reorder one, a 2D surface

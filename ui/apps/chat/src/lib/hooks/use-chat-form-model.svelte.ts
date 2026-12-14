@@ -18,13 +18,19 @@ export function useChatFormModel() {
 	const conversationModel = $derived(
 		getConversationModel(conversationsStore.activeMessages as DatabaseMessage[])
 	);
+	const activeConversationId = $derived(conversationsStore.activeConversation?.id ?? null);
 
 	let lastSyncedConversationModel: string | null = null;
+	let lastSyncedConversationId: string | null = null;
 
 	// the conversation's model wins while it names one: opening a history chat
 	// points the selection at the model that produced it
 	$effect(() => {
-		if (conversationModel && conversationModel !== lastSyncedConversationModel) {
+		if (
+			conversationModel &&
+			(conversationModel !== lastSyncedConversationModel ||
+				activeConversationId !== lastSyncedConversationId)
+		) {
 			if (modelsStore.models.some((m) => m.model === conversationModel)) {
 				modelsStore.selectedModelName = conversationModel;
 				modelsStore.selectModelByName(conversationModel);
@@ -34,6 +40,7 @@ export function useChatFormModel() {
 			}
 
 			lastSyncedConversationModel = conversationModel;
+			lastSyncedConversationId = activeConversationId;
 		} else if (
 			isRouter &&
 			!modelsStore.selectedModelId &&
@@ -41,6 +48,7 @@ export function useChatFormModel() {
 			!conversationModel
 		) {
 			lastSyncedConversationModel = null;
+			lastSyncedConversationId = activeConversationId;
 			// a model that is loading wins over one that is already up; a model the
 			// selector doesn't list is never picked
 			const visible = modelsStore.getVisibleModels();

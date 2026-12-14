@@ -26,6 +26,7 @@
 		/** The files of this model the section lists; their states make this line's dot. */
 		models: ModelOption[];
 		isFav: boolean;
+		isHighlighted?: boolean;
 		/** The files are listed below; folded, this line takes the one file's badges. */
 		expanded: boolean;
 		/** The file a folded line wears: the conversation's, else the one that is up. */
@@ -45,6 +46,7 @@
 		expanded,
 		hideOrgName = false,
 		isFav,
+		isHighlighted = false,
 		models,
 		onSelect,
 		onToggle,
@@ -83,7 +85,9 @@
 
 <!-- the line picks the model, in the file it wears folded; its chevron lets the other files out -->
 <div
+	class:bg-accent={isHighlighted}
 	class="group relative flex w-full cursor-pointer items-center gap-2 rounded-md p-2 text-left text-body-sm transition hover:bg-accent/40 focus:outline-none max-md:gap-2.5 max-md:px-2.5"
+	data-model-id={expanded ? undefined : (badgeFile?.id ?? option.id)}
 	onclick={onSelect}
 	onkeydown={handleKeydown}
 	role="button"

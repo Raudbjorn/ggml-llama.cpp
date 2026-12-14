@@ -203,6 +203,7 @@
 			// a file the server is not loading waits in dim, the loaded one keeps the row's light
 			!standalone && !isLoaded && 'opacity-60'
 		]}
+		data-model-id={option.id}
 		onclick={() => onSelect(option.id)}
 		onkeydown={onKeyDown}
 		onmouseenter={onMouseEnter}

@@ -159,9 +159,6 @@
 
 	/**
 	 * Transforms a single MDAST node to HTML string with caching.
-
-	/**
-	 * Transforms a single MDAST node to HTML string with caching.
 	 * Runs the full remark/rehype plugin pipeline (GFM, math, syntax highlighting, etc.)
 	 * on an isolated single-node tree, then stringifies the resulting HAST to HTML.
 	 * Results are cached by node position hash for streaming performance.

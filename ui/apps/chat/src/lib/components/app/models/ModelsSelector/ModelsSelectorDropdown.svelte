@@ -309,6 +309,7 @@ manager's other entry points -->
 			{currentModel}
 			favorites={ms.favoriteItems}
 			groups={ms.groupedFilteredOptions}
+			{highlightedId}
 			loaded={ms.loadedItems}
 			onSelect={ms.handleSelect}
 			renderOption={modelOption}

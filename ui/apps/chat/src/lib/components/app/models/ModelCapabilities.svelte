@@ -3,6 +3,7 @@
 	import { MODEL_ID } from '#lib/constants/index.ts';
 	import { ModelCapability } from '#lib/enums/index.ts';
 	import { HuggingFaceService } from '#lib/services/index.ts';
+	import { modelsStore } from '#lib/stores/index.ts';
 	import type { ModelOption } from '#lib/types/models.js';
 	import {
 		detectThinkingSupport,
@@ -51,10 +52,14 @@
 	});
 
 	let supportsThinking = $derived(
-		declared.includes(ModelCapability.REASONING) || detectThinkingSupport(template)
+		declared.includes(ModelCapability.REASONING) ||
+			modelsStore.props.checkModelSupportsThinking(option.model) ||
+			detectThinkingSupport(template)
 	);
 	let supportsToolUse = $derived(
-		declared.includes(ModelCapability.TOOL_USE) || detectToolUseSupport(template)
+		declared.includes(ModelCapability.TOOL_USE) ||
+			modelsStore.props.checkModelSupportsToolUse(option.model) ||
+			detectToolUseSupport(template)
 	);
 </script>
 

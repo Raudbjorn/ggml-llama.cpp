@@ -239,10 +239,12 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
                 cb(indexer_k, "indexer_k", il);
 
                 // perform Hadamard transform on indexer q and k
-                indexer_q = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_q);
-                cb(indexer_q, "indexer_q", il);
-                indexer_k = ggml_mul_mat(ctx0, inp_attn_dsa->self_k_rot_lid[il], indexer_k);
-                cb(indexer_k, "indexer_k", il);
+                if (ggml_tensor * rot = inp_attn_dsa->self_k_rot_lid[il]) {
+                    indexer_q = ggml_mul_mat(ctx0, rot, indexer_q);
+                    cb(indexer_q, "indexer_q", il);
+                    indexer_k = ggml_mul_mat(ctx0, rot, indexer_k);
+                    cb(indexer_k, "indexer_k", il);
+                }
 
                 // store indexer keys to KV cache
                 const auto * mctx_lid = inp_attn_dsa->mctx->get_lid();
@@ -255,6 +257,11 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
 
                 // get cached indexer keys
                 indexer_k = mctx_lid->get_k(ctx0, il);
+
+                // TurboQuant: turbo K is padded to a 128-element block and
+                // WHT-rotated at quantize time; match indexer_q so the dot
+                // product with ggml_lightning_indexer stays width-aligned.
+                indexer_q = build_attn_pad_turbo_query(indexer_q, indexer_k, mctx_lid->get_turbo_innerq_scale_inv());
 
                 // split the batch into streams if needed
                 const auto n_stream = indexer_k->ne[3];
@@ -660,4 +667,3 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->t_logits = cur;
 }
-

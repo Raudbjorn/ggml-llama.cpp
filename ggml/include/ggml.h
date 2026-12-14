@@ -259,8 +259,17 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // Preserve serialized fork type IDs across source integrations.
+        GGML_TYPE_TURBO2_0 = 43, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant
+        GGML_TYPE_TURBO3_0 = 44, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant
+        GGML_TYPE_TURBO4_0 = 45, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant
+        GGML_TYPE_TQ3_1S  = 46, // TurboQuant 3-bit weight: WHT-rotated 8-level Lloyd-Max, block_size=32
+        GGML_TYPE_TQ4_1S  = 47, // TurboQuant 4-bit weight: WHT-rotated 16-level Lloyd-Max, block_size=32
+        GGML_TYPE_Q8_CR   = 48, // Q8_0 blocks of a ConvRot-rotated tensor
+        GGML_TYPE_Q5_CR   = 49, // Q5_0 blocks of a ConvRot-rotated tensor
+        GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
+        GGML_TYPE_F8_E4M3 = 51,
+        GGML_TYPE_COUNT   = 52,
     };
 
     // [TAG_GGML_PREC]
@@ -316,7 +325,10 @@ extern "C" {
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
-        GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q8_CR   = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
+        GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_F8_E4M3 = 32, // except 1d tensors
     };
 
     // available tensor operations:
@@ -415,6 +427,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_TURBO_WHT,
 
         GGML_OP_UNARY,
 
@@ -494,11 +507,12 @@ extern "C" {
 
     // this tensor...
     enum ggml_tensor_flag {
-        GGML_TENSOR_FLAG_INPUT   =  1, // ...is an input for the GGML compute graph
-        GGML_TENSOR_FLAG_OUTPUT  =  2, // ...is an output for the GGML compute graph
-        GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
-        GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
-        GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_INPUT          =  1, // ...is an input for the GGML compute graph
+        GGML_TENSOR_FLAG_OUTPUT         =  2, // ...is an output for the GGML compute graph
+        GGML_TENSOR_FLAG_PARAM          =  4, // ...contains trainable parameters
+        GGML_TENSOR_FLAG_LOSS           =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+        GGML_TENSOR_FLAG_COMPUTE        = 16, // ...must be computed
+        GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST = 32, // fork-local: stores q8_0 KV as 4*QK8_0 quants + 4 scales (QK8_0=32)
     };
 
     enum ggml_tri_type {
@@ -545,10 +559,33 @@ extern "C" {
 
         char name[GGML_MAX_NAME];
 
-        void * extra; // extra things e.g. for ggml-cuda.cu
+        void * extra; // backend-specific data
 
         char padding[8];
     };
+
+    static inline bool ggml_tensor_is_kv_q8_quants_first(const struct ggml_tensor * tensor) {
+        while (tensor != NULL) {
+            if ((tensor->flags & GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST) != 0) {
+                return true;
+            }
+            tensor = tensor->view_src;
+        }
+        return false;
+    }
+
+    static inline bool ggml_tensor_op_uses_kv_q8_quants_first(const struct ggml_tensor * op) {
+        if (op->type == GGML_TYPE_Q8_0 && ggml_tensor_is_kv_q8_quants_first(op)) {
+            return true;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            const struct ggml_tensor * src = op->src[i];
+            if (src != NULL && src->type == GGML_TYPE_Q8_0 && ggml_tensor_is_kv_q8_quants_first(src)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
 
@@ -608,6 +645,7 @@ extern "C" {
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+    GGML_API bool    ggml_type_is_turbo(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);
@@ -2497,6 +2535,23 @@ extern "C" {
             struct ggml_tensor  * n_rep,
             bool                  keep);
 
+    // Snapshot output without pending-token replay. Op params 0 and 3 hold K and emit_mode.
+    // Mode 0 stores K full states, most recent first (slot 0 is the final state).
+    // Mode 1 stores the last K (k, v, g, beta) tuples in chronological order, each
+    // as four [S_v, H_v, n_seqs] rows with heads and scalar gates/betas broadcast.
+    // A full final state follows the tuples, then, when n_tokens > K, the full
+    // state immediately before the retained window, for replay of an accepted prefix.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_snapshots(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int64_t               K,
+            int32_t               emit_mode);
+
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only
     // slot 0 is guaranteed; backends may leave slots 1..K-1 unwritten.
@@ -2510,6 +2565,16 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
+
+    // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
+    // Applies WHT rotation to 128-element groups along ne[0]: sign1 -> butterfly -> sign2 -> normalize
+    // direction: 0 = forward (signs1 -> WHT -> signs2), 1 = inverse (signs2 -> WHT -> signs1)
+    GGML_API struct ggml_tensor * ggml_turbo_wht(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   direction,
+            int                   group_size,    // 0 = auto (64 or 128 from ne[0])
+            struct ggml_tensor  * scale);        // NULL = no InnerQ scaling
 
     // DSA lightning indexer
     //
@@ -2530,8 +2595,6 @@ extern "C" {
             struct ggml_tensor  * mask);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
-    // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
-    // using a richer representation through streams.
     //
     // hc_comb: mixes [(2 + hc)*hc, n_tokens], scale [3], base [(2 + hc)*hc]
     //          -> [dst_hc, src_hc, n_tokens]

@@ -477,6 +477,10 @@ public:
             pcm_sent = audio_pcm.size();
             return 0;
         }
+        if (out_type != MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV) {
+            LOG_ERR("mtmd_helper_gen_audio: unknown out_type %d\n", (int) out_type);
+            return 1;
+        }
 
         out_buf.clear();
         if (!wav_header_sent) {
@@ -842,6 +846,10 @@ public:
             *out_data_len = n_new * sizeof(float);
             pcm_sent = audio_pcm.size();
             return 0;
+        }
+        if (out_type != MTMD_HELPER_GEN_AUDIO_OUTTYPE_WAV) {
+            LOG_ERR("mtmd_helper_gen_audio: unknown out_type %d\n", (int) out_type);
+            return 1;
         }
 
         out_buf.clear();

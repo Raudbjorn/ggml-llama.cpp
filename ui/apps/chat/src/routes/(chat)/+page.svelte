@@ -2,7 +2,7 @@
 	import { DialogModelNotAvailable } from '#lib/components/app/index.ts';
 	import { APP_NAME } from '#lib/constants/index.ts';
 	import { useDeepLinkParams } from '#lib/hooks/use-deep-link-params.svelte.ts';
-	import { conversationsStore, modelsStore } from '#lib/stores/index.ts';
+	import { chatStore, conversationsStore, modelsStore } from '#lib/stores/index.ts';
 	import { onMount } from 'svelte';
 
 	const deepLink = useDeepLinkParams(async () => {
@@ -16,6 +16,7 @@
 		}
 
 		conversationsStore.clearActiveConversation();
+		chatStore.clearUIState();
 
 		await modelsStore.fetch();
 

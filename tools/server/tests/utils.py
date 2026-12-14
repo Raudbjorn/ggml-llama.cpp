@@ -114,6 +114,7 @@ class ServerProcess:
     server_slots: bool | None = False
     pooling: str | None = None
     api_key: str | None = None
+    api_key_file: str | None = None
     models_dir: str | None = None
     models_max: int | None = None
     models_memory_margin: int | None = None
@@ -149,10 +150,12 @@ class ServerProcess:
     ui_mcp_proxy_allow_private_urls: bool = False
     media_allow_private_urls: bool = False
     allow_unauthenticated_tools: bool = False
+    ui_mcp_proxy_allow: List[str] | None = None
     backend_sampling: bool = False
     gcp_compat: bool = False
     server_tools: str | None = None
     server_tools_runtime: str | None = None
+    server_tools_cwd_root: str | None = None
     mcp_servers_config: str | None = None
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
@@ -302,6 +305,8 @@ class ServerProcess:
             server_args.extend(["--spec-type", self.spec_type])
         if self.api_key:
             server_args.extend(["--api-key", self.api_key])
+        if self.api_key_file:
+            server_args.extend(["--api-key-file", self.api_key_file])
         if self.spec_draft_n_max:
             server_args.extend(["--spec-draft-n-max", self.spec_draft_n_max])
         if self.spec_draft_n_min:
@@ -357,10 +362,14 @@ class ServerProcess:
             server_args.append("--media-allow-private-urls")
         if self.allow_unauthenticated_tools:
             server_args.append("--allow-unauthenticated-tools")
+        if self.ui_mcp_proxy_allow:
+            server_args.extend(["--ui-mcp-proxy-allow", ",".join(self.ui_mcp_proxy_allow)])
         if self.server_tools:
             server_args.extend(["--tools", self.server_tools])
         if self.server_tools_runtime:
             server_args.extend(["--tools-runtime", self.server_tools_runtime])
+        if self.server_tools_cwd_root:
+            server_args.extend(["--tools-cwd-root", self.server_tools_cwd_root])
         if self.mcp_servers_config:
             server_args.extend(["--mcp-servers-config", self.mcp_servers_config])
         if self.mcp_servers_json:

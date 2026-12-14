@@ -177,40 +177,6 @@
 		highlightedId = null;
 	});
 
-	// Keyboard navigation follows the on-screen row order, not the flat option list order.
-	let visualOrder = $derived.by(() => {
-		const order: string[] = [];
-
-		for (const item of ms.favoriteItems) order.push(item.option.id);
-		for (const group of ms.groupedFilteredOptions.available) {
-			for (const item of group.items) order.push(item.option.id);
-		}
-
-		return order;
-	});
-
-	let highlightedIndex = $derived(highlightedId ? visualOrder.indexOf(highlightedId) : -1);
-
-	function moveHighlight(direction: 1 | -1) {
-		const len = visualOrder.length;
-
-		if (len === 0) {
-			highlightedId = null;
-
-			return;
-		}
-
-		let index = highlightedIndex;
-
-		if (index === -1) {
-			index = direction === 1 ? 0 : len - 1;
-		} else {
-			index = (index + direction + len) % len;
-		}
-
-		highlightedId = visualOrder[index];
-	}
-
 	// Alt+Enter only unloads and keeps the picker open.
 	async function handleModelKeyAction(modelId: string, unload: boolean) {
 		if (!unload) {
@@ -227,23 +193,48 @@
 	}
 
 	function handleSearchKeyDown(event: KeyboardEvent) {
-		if (event.isComposing) return;
+		if (event.isComposing || !(event.target instanceof Element)) return;
 
-		if (event.key === KeyboardKey.ARROW_DOWN) {
-			event.preventDefault();
-			moveHighlight(1);
-		} else if (event.key === KeyboardKey.ARROW_UP) {
-			event.preventDefault();
-			moveHighlight(-1);
-		} else if (event.key === KeyboardKey.ENTER) {
-			event.preventDefault();
+		const up = event.key === KeyboardKey.ARROW_UP;
+		const enter = event.key === KeyboardKey.ENTER;
 
-			if (highlightedId) {
-				void handleModelKeyAction(highlightedId, event.altKey);
-			} else if (visualOrder.length > 0) {
-				highlightedId = visualOrder[0];
-			}
+		if (!up && !enter && event.key !== KeyboardKey.ARROW_DOWN) return;
+
+		event.preventDefault();
+
+		// Use the mounted rows: the desktop list windows and folds files, while
+		// the phone sheet groups its search results in a different order.
+		const picker = event.target.closest(
+			'[data-slot="dropdown-menu-content"], [data-slot="drawer-content"]'
+		);
+		const rows = picker?.querySelectorAll<HTMLElement>(
+			'[data-model-id]:not([hidden] *, [data-expanded="false"] *)'
+		);
+
+		if (!rows?.length) {
+			highlightedId = null;
+
+			return;
 		}
+
+		let index = 0;
+
+		while (index < rows.length && rows[index].dataset.modelId !== highlightedId) index++;
+
+		if (enter && index < rows.length) {
+			// Let the row handle the pick, including confirmation for a dictation model.
+			if (event.altKey && highlightedId) void handleModelKeyAction(highlightedId, true);
+			else rows[index].click();
+
+			return;
+		}
+
+		if (index === rows.length) index = up ? rows.length - 1 : 0;
+		else index = (index + (up ? -1 : 1) + rows.length) % rows.length;
+
+		highlightedId = rows[index].dataset.modelId ?? null;
+
+		if (!isMobile) rows[index].scrollIntoView({ block: 'nearest' });
 	}
 
 	// the details drawer's chat actions finish the pick, so an open picker closes too

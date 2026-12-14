@@ -64,15 +64,19 @@ export function modelRowActions(
 			label: favorite ? 'Remove from favorites' : 'Add to favorites',
 			onclick: () => modelsStore.toggleFavorite(option.model)
 		},
-		{
-			disabled: removeBlockedReason !== null,
-			icon: Trash2,
-			label: 'Delete from disk',
-			onclick: () => onDelete(option),
-			separator: true,
-			tooltip: removeBlockedReason ?? undefined,
-			variant: 'destructive' as const
-		},
+		...(option.canRemove === false
+			? []
+			: [
+					{
+						disabled: removeBlockedReason !== null,
+						icon: Trash2,
+						label: 'Delete from disk',
+						onclick: () => onDelete(option),
+						separator: true,
+						tooltip: removeBlockedReason ?? undefined,
+						variant: 'destructive' as const
+					}
+				]),
 		{
 			icon: isHidden ? Eye : EyeOff,
 			label: isHidden ? 'Unhide model' : 'Hide model',

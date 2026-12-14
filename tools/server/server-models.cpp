@@ -1,5 +1,4 @@
 #include "server-common.h"
-#include "http.h"
 #include "server-models.h"
 #include "server-context.h"
 #include "server-stream.h"
@@ -13,7 +12,6 @@
 #include "subproc.h"
 
 #include <cpp-httplib/httplib.h> // TODO: remove this once we use HTTP client from download.h
-#include <optional>
 
 #include <functional>
 #include <optional>
@@ -31,11 +29,6 @@
 #include <fstream>
 #include <random>
 #include <sstream>
-#include <cstring>
-
-#ifndef _WIN32
-extern char **environ;
-#endif
 
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
 
@@ -298,6 +291,14 @@ static const char * ROUTER_RESERVED_ARGS[] = {
     "LLAMA_ARG_MODELS_AUTOLOAD",
     "LLAMA_ARG_CONNECT",
     "LLAMA_ARG_CONNECT_CODE",
+    "LLAMA_ARG_AGENT",
+    "LLAMA_ARG_TOOLS",
+    "LLAMA_ARG_TOOLS_RUNTIME",
+    "LLAMA_ARG_TOOLS_CWD_ROOT",
+    "LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS",
+    "LLAMA_ARG_UI_MCP_PROXY",
+    "LLAMA_ARG_UI_MCP_PROXY_ALLOW",
+    "LLAMA_ARG_UI_MCP_PROXY_ALLOW_PRIVATE_URLS",
     "LLAMA_ARG_MCP_SERVERS_CONFIG",
     "LLAMA_ARG_MCP_SERVERS_JSON",
     "LLAMA_ARG_SERVICE_SOCK",
@@ -316,28 +317,15 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     }
 }
 
-static std::vector<std::string> get_environment() {
-    std::vector<std::string> env;
-
-#ifdef _WIN32
-    LPWCH env_block = GetEnvironmentStringsW();
-    if (!env_block) {
-        return env;
+// mask argument values that may carry secrets (e.g. MCP server env vars embedded in
+// --mcp-servers-json) before the rendered child argv is logged or exposed via the
+// router's status API; the raw args are still used to spawn the child process itself
+static void redact_sensitive_args(std::vector<std::string> & args) {
+    for (size_t i = 0; i + 1 < args.size(); i++) {
+        if (args[i] == "--mcp-servers-json") {
+            args[i + 1] = "<redacted>";
+        }
     }
-    for (LPWCH e = env_block; *e; e += wcslen(e) + 1) {
-        env.emplace_back(wstring_to_utf8(e));
-    }
-    FreeEnvironmentStringsW(env_block);
-#else
-    if (environ == nullptr) {
-        return env;
-    }
-    for (char ** e = environ; *e != nullptr; e++) {
-        env.emplace_back(*e);
-    }
-#endif
-
-    return env;
 }
 
 void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
@@ -427,11 +415,20 @@ server_models::server_models(
         char ** argv)
             : ctx_preset(LLAMA_EXAMPLE_SERVER),
               base_params(params),
-              base_env(get_environment()),
+              base_env(common_get_process_environment()),
               base_preset(ctx_preset.load_from_args(argc, argv)),
               sched(std::make_unique<server_models_sched>(*this)),
               monitor(std::make_unique<server_monitor>(*this)) {
-    // propagate base params to child
+    // A child must not inherit router-only options through either argv or its environment.
+    base_env.erase(std::remove_if(base_env.begin(), base_env.end(), [](const std::string & entry) {
+        const size_t eq = entry.find('=');
+        for (const char * key : ROUTER_RESERVED_ARGS) {
+            if (entry.compare(0, eq, key) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }), base_env.end());
     unset_reserved_args(base_preset, true);
 
     // do not propagate these options, but allow preset to explicitly set them
@@ -1298,10 +1295,10 @@ void server_models::load(const std::string & name, const load_options & opts) {
         }
 
         SRV_INF("%s", "spawning server instance with args:\n");
-        for (const auto & arg : child_args) {
+        redact_sensitive_args(inst.meta.args);
+        for (const auto & arg : inst.meta.args) {
             SRV_INF("  %s\n", arg.c_str());
         }
-        inst.meta.args = child_args; // save for debugging
 
         // the child writes its commands to stdout and its logs to stderr
         int options = subprocess_option_no_window;

@@ -5,11 +5,11 @@
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../../.." && pwd)"
-HOOKS_DIR="$REPO_ROOT/$(cd "$REPO_ROOT" && git rev-parse --git-path hooks)"
+HOOKS_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path hooks)" || exit 1
 
 # Verify package.json exists
 if [ ! -f "$REPO_ROOT/ui/apps/chat/package.json" ]; then
-    echo "❌ package.json not found in ui/apps/chat"
+    echo "ERROR: package.json not found in ui/apps/chat"
     exit 1
 fi
 
@@ -20,9 +20,9 @@ for hook in pre-commit pre-push; do
     dst="$HOOKS_DIR/$hook"
 
     if cp "$src" "$dst" && chmod +x "$dst"; then
-        echo "  ✅ $hook"
+        echo "  Installed $hook"
     else
-        echo "  ❌ Failed to install $hook"
+        echo "  ERROR: Failed to install $hook"
         exit 1
     fi
 done

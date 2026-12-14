@@ -1154,8 +1154,7 @@ public:
     tools_io_ssh(std::string target, std::string cwd = "")
         : tools_io_isolate(std::move(cwd)), target(std::move(target)) {}
 
-    // the target can come from a client header, and ssh reads options from its argv
-    // a target starting with '-' would become one, e.g. -oProxyCommand=<anything> runs on the host
+    // ssh reads options from argv, so a target must not start with '-'.
     static bool is_valid_target(const std::string & target) {
         if (target.empty() || target[0] == '-') {
             return false;
@@ -2853,21 +2852,24 @@ struct server_mcp_tool : server_tool {
     }
 };
 
-// resolves --tools-runtime into the isolate that every tool call runs through
-// spec() returns the runtime string make_tools_io() takes, and runs once per tool call
+// Resolves --tools-runtime into its original authorization spec and effective execution target.
 struct server_tools_runtime {
+    explicit server_tools_runtime(std::string configured_spec)
+        : configured_spec_(std::move(configured_spec)) {}
     virtual ~server_tools_runtime() = default;
-    virtual std::string spec() = 0;
-};
+    virtual std::string effective_spec() = 0;
 
-// a target that already exists and needs no lifecycle
-// the spec is validated once at startup, then passed straight through
-struct server_tools_static_runtime : server_tools_runtime {
-    explicit server_tools_static_runtime(std::string spec) : runtime_spec(std::move(spec)) {}
-    std::string spec() override { return runtime_spec; }
+    const std::string & configured_spec() const { return configured_spec_; }
 
 private:
-    std::string runtime_spec;
+    std::string configured_spec_;
+};
+
+// A target that already exists has the same configured and effective specs.
+struct server_tools_static_runtime : server_tools_runtime {
+    explicit server_tools_static_runtime(std::string spec)
+        : server_tools_runtime(std::move(spec)) {}
+    std::string effective_spec() override { return configured_spec(); }
 };
 
 // owns the container the tools run in, as set by --tools-runtime "<engine>:<image>"
@@ -2875,7 +2877,8 @@ private:
 struct server_tools_container_runtime : server_tools_runtime {
     server_tools_container_runtime(const server_tools_container_runtime &) = delete;
 
-    explicit server_tools_container_runtime(const std::string & spec) {
+    explicit server_tools_container_runtime(const std::string & spec)
+        : server_tools_runtime(spec) {
         container_runtime_spec parsed;
         if (!container_runtime_spec::parse(spec, parsed)) {
             throw std::runtime_error("unknown --tools-runtime option: " + spec);
@@ -2895,8 +2898,8 @@ struct server_tools_container_runtime : server_tools_runtime {
         proc.join();
     }
 
-    // respawns a container that died on its own, so the returned spec always names a running one
-    std::string spec() override {
+    // Respawns a container that died on its own, so the effective spec always names a running one.
+    std::string effective_spec() override {
         std::lock_guard<std::mutex> lock(mutex);
         if (!proc.alive()) {
             SRV_WRN("%s tools runtime container \"%s\" died, respawning\n", bin.c_str(), container_id.c_str());
@@ -3009,9 +3012,53 @@ static std::unique_ptr<server_tools_runtime> make_tools_runtime(const std::strin
     return std::make_unique<server_tools_static_runtime>(spec);
 }
 
+std::string server_tools::resolve_tool_cwd(const std::string & header_value) const {
+    if (header_value.empty()) {
+        return {};
+    }
+    if (cwd_root.empty()) {
+        throw common_json_error("x-tool-cwd requires a configured --tools-cwd-root");
+    }
+
+    const fs::path relative(header_value);
+    if (relative.is_absolute() || relative.has_root_name() || relative.has_root_directory()) {
+        throw common_json_error("x-tool-cwd must be a relative path beneath --tools-cwd-root");
+    }
+    for (const fs::path & component : relative) {
+        if (component == "..") {
+            throw common_json_error("x-tool-cwd must not contain '..' traversal");
+        }
+    }
+
+    std::error_code ec;
+    const fs::path root(cwd_root);
+    const fs::path resolved = fs::canonical(root / relative, ec);
+    if (ec) {
+        throw common_json_error("x-tool-cwd must name an existing directory beneath --tools-cwd-root");
+    }
+    if (!fs::is_directory(resolved, ec) || ec) {
+        throw common_json_error("x-tool-cwd must name an existing directory beneath --tools-cwd-root");
+    }
+
+    const auto mismatch = std::mismatch(root.begin(), root.end(), resolved.begin(), resolved.end());
+    if (mismatch.first != root.end()) {
+        throw common_json_error("x-tool-cwd resolves outside --tools-cwd-root");
+    }
+    return resolved.generic_string();
+}
+
 void server_tools::setup(const std::vector<std::string> & enabled_tools,
                          server_mcp & mcp_mgr,
-                         const std::string & tools_runtime) {
+                         const std::string & tools_runtime,
+                         const std::string & tools_cwd_root) {
+    if (!tools_cwd_root.empty()) {
+        std::error_code ec;
+        const fs::path canonical_root = fs::canonical(tools_cwd_root, ec);
+        if (ec || !fs::is_directory(canonical_root, ec) || ec) {
+            throw std::runtime_error("--tools-cwd-root must name an existing directory");
+        }
+        cwd_root = canonical_root.generic_string();
+    }
     if (!tools_runtime.empty()) {
         runtime = make_tools_runtime(tools_runtime);
     }
@@ -3097,50 +3144,50 @@ void server_tools::setup(const std::vector<std::string> & enabled_tools,
             std::string tool_name = body.at("tool").get<std::string>();
             json params = body.value("params", json::object());
             bool stream = body.value("stream", false);
-
-            // accept x-tool-cwd header to override of the process
-            if (params.contains("cwd")) {
-                params.erase("cwd");
-            }
-            auto cwd = get_header(req.headers, "x-tool-cwd");
-            if (!cwd.empty()) {
-                params["cwd"] = cwd;
-            }
-
-            // accept x-tool-runtime header to route tool I/O through an isolate, e.g. "docker-container:<id>";
-            // --tools-runtime wins: it is the sandbox, the client must not move tools out of it
-            if (params.contains("runtime")) {
-                params.erase("runtime");
-            }
-            auto runtime_header = get_header(req.headers, "x-tool-runtime");
-            if (runtime) {
-                if (!runtime_header.empty()) {
-                    res->status = 403;
-                    res->data   = safe_json_to_str(format_error_response("x-tool-runtime is not allowed when --tools-runtime is set", ERROR_TYPE_PERMISSION));
-                    return res;
-                }
-                params["runtime"] = runtime->spec();
-            } else if (!runtime_header.empty()) {
-                params["runtime"] = runtime_header;
-            }
-
-            // the conversation background tasks belong to, set by the client, never by the model
-            params.erase("conversation_id");
-            const std::string conv_id = server_stream_conv_id_from_headers(req.headers);
-            if (!conv_id.empty()) {
-                params["conversation_id"] = tools_task_conv_id(conv_id);
-            }
-
-            // x-resp-type header is only used by read_file for now
-            if (params.contains("resp_type")) {
-                params.erase("resp_type");
-            }
-            auto resp_type = get_header(req.headers, "x-resp-type");
-            if (!resp_type.empty()) {
-                params["resp_type"] = resp_type;
-            }
-
             server_tool & tool = find_tool(tools, tool_name, stream);
+
+            // Routing headers belong only to built-in tools. MCP transport and arguments are
+            // fixed by the operator configuration and pass through unchanged here.
+            if (tool.type() == "server") {
+                // Background tasks belong to the client's conversation, never one supplied by the model.
+                params.erase("conversation_id");
+                const std::string conv_id = server_stream_conv_id_from_headers(req.headers);
+                if (!conv_id.empty()) {
+                    params["conversation_id"] = tools_task_conv_id(conv_id);
+                }
+
+                params.erase("cwd");
+                const std::string cwd_header = get_header(req.headers, "x-tool-cwd");
+                if (!cwd_header.empty()) {
+                    if (runtime) {
+                        throw common_json_error(
+                            "x-tool-cwd is not supported with SSH or container tools runtimes");
+                    }
+                    params["cwd"] = resolve_tool_cwd(cwd_header);
+                }
+
+                params.erase("runtime");
+                auto runtime_header = get_header(req.headers, "x-tool-runtime");
+                if (!runtime_header.empty()) {
+                    if (!runtime) {
+                        throw common_json_error("x-tool-runtime requires a configured --tools-runtime");
+                    }
+                    if (runtime_header != runtime->configured_spec()) {
+                        throw common_json_error(
+                            "x-tool-runtime must exactly match the configured --tools-runtime");
+                    }
+                }
+                if (runtime) {
+                    params["runtime"] = runtime->effective_spec();
+                }
+
+                // x-resp-type is only used by read_file for now.
+                params.erase("resp_type");
+                auto resp_type = get_header(req.headers, "x-resp-type");
+                if (!resp_type.empty()) {
+                    params["resp_type"] = resp_type;
+                }
+            }
 
             if (stream) {
                 int id = res_id.fetch_add(1);

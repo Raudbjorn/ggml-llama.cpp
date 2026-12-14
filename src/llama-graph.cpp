@@ -21,6 +21,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -1711,31 +1712,13 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (!this->params.allow_reuse(params)) {
-        if (debug > 1) {
-            LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
-        }
-
         return false;
-    }
-
-    if (debug > 1) {
-        LLAMA_LOG_DEBUG("%s: checking compatibility of %d inputs:\n", __func__, (int) inputs.size());
     }
 
     bool res = true;
 
     for (auto & input : inputs) {
-        const bool cur = input->can_reuse(params);
-
-        if (debug > 1) {
-            LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
-        }
-
-        res = res && cur;
-    }
-
-    if (debug > 0) {
-        LLAMA_LOG_DEBUG("%s: can reuse graph = %d\n", __func__, res);
+        res = res && input->can_reuse(params);
     }
 
     return res;
@@ -2032,6 +2015,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     return res;
 }
 
+// Build normalization followed by optional scale mw and bias mb, returning the final
+// tensor. Use the model's epsilon/group settings; il identifies the layer for callbacks.
+// Scale and bias are cast to F32 when the normalized activation is F32.
 ggml_tensor * llm_graph_context::build_norm(
          ggml_tensor * cur,
          ggml_tensor * mw,
@@ -2054,6 +2040,10 @@ ggml_tensor * llm_graph_context::build_norm(
     }
 
     if (mw) {
+        // Some checkpoints store narrow norm weights; keep broadcast operands in F32.
+        if (mw->type != cur->type && cur->type == GGML_TYPE_F32) {
+            mw = ggml_cast(ctx0, mw, GGML_TYPE_F32);
+        }
         cur = ggml_mul(ctx0, cur, mw);
         if (mb) {
             cb(cur, "norm_w", il);
@@ -2061,6 +2051,9 @@ ggml_tensor * llm_graph_context::build_norm(
     }
 
     if (mb) {
+        if (mb->type != cur->type && cur->type == GGML_TYPE_F32) {
+            mb = ggml_cast(ctx0, mb, GGML_TYPE_F32);
+        }
         cur = ggml_add(ctx0, cur, mb);
     }
 
@@ -2125,10 +2118,10 @@ llm_graph_qkv llm_graph_context::build_qkv(
                 ggml_row_size(qkv->type, n_embd_head_v), qkv->nb[1],
                 ggml_row_size(qkv->type, n_embd_q + n_embd_k));
         } else {
-            Qcur = ggml_view_2d(ctx0, qkv, n_embd_q, n_tokens, qkv->nb[1], 0);
-            Kcur = ggml_view_2d(ctx0, qkv, n_embd_k, n_tokens, qkv->nb[1],
+            Qcur = ggml_view_2d(ctx0, qkv, n_embd_q, qkv->ne[1], qkv->nb[1], 0);
+            Kcur = ggml_view_2d(ctx0, qkv, n_embd_k, qkv->ne[1], qkv->nb[1],
                 ggml_row_size(qkv->type, n_embd_q));
-            Vcur = ggml_view_2d(ctx0, qkv, n_embd_head_v * n_head_v, n_tokens, qkv->nb[1],
+            Vcur = ggml_view_2d(ctx0, qkv, n_embd_head_v * n_head_v, qkv->ne[1], qkv->nb[1],
                 ggml_row_size(qkv->type, n_embd_q + n_embd_k));
         }
         if (!reshape) {
@@ -2248,6 +2241,8 @@ ggml_tensor * llm_graph_context::build_ffn(
                 if (il >= 0) {
                     const float limit = hparams.swiglu_clamp_shexp[il];
                     constexpr float eps = 1e-6f;
+                    // default zero-filled - only archs loading clamp metadata
+                    // (Step35, DSv4) get non-zero.
                     if (limit > eps) {
                         if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0)) {
                             cur = ggml_swiglu_clamp(ctx0, cur, tmp, limit);
@@ -2803,33 +2798,38 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_build_forward_expand(gf, experts);
 
-    ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
-
     assert(n_expert_used > 0);
 
-    // order the views before the adds
+    // experts layout: [n_embd, n_expert_used, n_tokens]
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+    // Decode (n_tokens==1): permute+sum_rows beats n views + (n-1) adds.
+    // Prefill: the cont/permute of a large expert slab is slower than the
+    // classic view/add tree - keep that path for multi-token.
     const uint32_t n_expert_used_il = hparams.n_expert_used(il);
-    for (uint32_t i = 0; i < n_expert_used_il; ++i) {
-        cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
-        ggml_build_forward_expand(gf, cur_experts[i]);
-    }
-
-    // aggregate experts
-    ggml_tensor * moe_out = cur_experts[0];
-
-    for (uint32_t i = 1; i < n_expert_used_il; ++i) {
-        moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
-
-        ggml_build_forward_expand(gf, moe_out);
-    }
-
+    ggml_tensor * moe_out;
     if (n_expert_used_il == 1) {
-        // avoid returning a non-contiguous tensor
-        moe_out = ggml_cont(ctx0, moe_out);
+        moe_out = ggml_cont(ctx0, ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], 0));
+    } else if (n_tokens == 1) {
+        ggml_tensor * experts_pe = ggml_cont(ctx0, ggml_permute(ctx0, experts, 1, 0, 2, 3));
+        ggml_tensor * summed     = ggml_sum_rows(ctx0, experts_pe); // [1, n_embd, 1]
+        moe_out = ggml_reshape_2d(ctx0, summed, n_embd, n_tokens);
+    } else {
+        // order the views before the adds
+        ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
+        for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+            cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+            ggml_build_forward_expand(gf, cur_experts[i]);
+        }
+
+        // aggregate experts
+        moe_out = cur_experts[0];
+        for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+            moe_out = ggml_add(ctx0, moe_out, cur_experts[i]);
+            ggml_build_forward_expand(gf, moe_out);
+        }
     }
 
     cb(moe_out, "ffn_moe_out", il);
@@ -3206,6 +3206,78 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+static ggml_tensor * llm_graph_prepare_turbo_kv_query(
+        ggml_context * ctx,
+        ggml_tensor  * q,
+  const ggml_tensor  * k,
+        ggml_tensor  * innerq_scale) {
+    if (!ggml_type_is_turbo(k->type)) {
+        return q;
+    }
+
+    if (q->ne[0] % 128 != 0) {
+        const int64_t pad = ((q->ne[0] + 127) / 128) * 128 - q->ne[0];
+        q = ggml_pad(ctx, q, pad, 0, 0, 0);
+    }
+    if (!ggml_is_contiguous(q)) {
+        q = ggml_cont(ctx, q);
+    }
+
+    return ggml_turbo_wht(ctx, q, 0, 0, innerq_scale);
+}
+
+// MLA-style attention reuses the cached K as V via a view narrowed to
+// v_head elements. Turbo blocks pack QK_TURBO* elements' codes together, so a
+// sub-block-width view slices into the middle of a block and is invalid
+// (ggml_row_size asserts). Fall back to the full (already zero-padded) K
+// width in that case; the caller's llm_graph_strip_padded_turbo_v_heads()
+// trims the attention output back down to v_head afterward.
+static ggml_tensor * llm_graph_view_k_as_v(
+        ggml_context * ctx,
+        ggml_tensor  * k,
+        int64_t        v_head) {
+    if (ggml_type_is_turbo(k->type) && v_head % ggml_blck_size(k->type) != 0) {
+        return k;
+    }
+
+    return ggml_view_4d(ctx, k, v_head, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+}
+
+static ggml_tensor * llm_graph_strip_padded_turbo_v_heads(
+        ggml_context * ctx,
+        ggml_tensor  * cur,
+  const ggml_tensor  * v,
+              int64_t  original_v_head,
+              int64_t  n_head) {
+    if (!ggml_type_is_turbo(v->type) || v->ne[0] == original_v_head) {
+        return cur;
+    }
+
+    GGML_ASSERT(v->ne[0] > original_v_head);
+
+    const int64_t n_tokens = cur->ne[1];
+    cur = ggml_reshape_3d(ctx, cur, v->ne[0], n_head, n_tokens);
+    cur = ggml_view_3d(ctx, cur, original_v_head, n_head, n_tokens, cur->nb[1], cur->nb[2], 0);
+    cur = ggml_cont(ctx, cur);
+
+    return ggml_reshape_2d(ctx, cur, original_v_head * n_head, n_tokens);
+}
+
+ggml_tensor * llm_graph_context::build_attn_pad_turbo_query(
+        ggml_tensor       * q,
+  const ggml_tensor       * k,
+        ggml_tensor       * innerq_scale) const {
+    return llm_graph_prepare_turbo_kv_query(ctx0, q, k, innerq_scale);
+}
+
+ggml_tensor * llm_graph_context::build_attn_strip_padded_turbo_v(
+        ggml_tensor       * cur,
+  const ggml_tensor       * v,
+          int64_t            original_v_head,
+          int64_t            n_head) const {
+    return llm_graph_strip_padded_turbo_v_heads(ctx0, cur, v, original_v_head, n_head);
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3221,6 +3293,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * k_scale,
          ggml_tensor * v_scale) const {
+    q = llm_graph_prepare_turbo_kv_query(
+            ctx0, q, k, mctx ? mctx->get_turbo_innerq_scale_inv() : nullptr);
+
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3234,6 +3309,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    // Both attention paths produce V in the cache basis. Undo the rotation before
+    // projecting MLA values; a sub-block-width MLA view still carries K's padding.
+    const bool turbo_v = ggml_type_is_turbo(v->type);
+    auto restore_v = [&](ggml_tensor * x) {
+        if (!turbo_v) {
+            return x;
+        }
+        const int64_t group_dim = ggml_type_is_turbo(k->type) ? k->ne[0] : x->ne[0];
+        const int group = group_dim % 128 == 0 ? 128 : 64;
+        if (!ggml_is_contiguous(x)) {
+            x = ggml_cont(ctx0, x);
+        }
+        x = ggml_turbo_wht(ctx0, x, 1, group, mctx ? mctx->get_turbo_innerq_scale_inv() : nullptr);
+        if (v_mla && x->ne[0] > v_mla->ne[0]) {
+            x = ggml_cont(ctx0, ggml_view_4d(ctx0, x, v_mla->ne[0], x->ne[1], x->ne[2], x->ne[3],
+                                             x->nb[1], x->nb[2], x->nb[3], 0));
+        }
+        return x;
+    };
 
     ggml_tensor * cur;
 
@@ -3273,6 +3368,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        cur = restore_v(cur);
 
         if (v_mla) {
 #if 0
@@ -3353,13 +3450,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         cb(kq, "kq_soft_max", il);
 
         if (!v_trans) {
-            // note: avoid this branch
+            // Dequantize before transposing: a block is contiguous along dimension 0.
+            if (ggml_blck_size(v->type) > 1) {
+                v = ggml_cast(ctx0, v, GGML_TYPE_F32);
+                cb(v, "v_dequant", il);
+            }
             v = ggml_cont(ctx0, ggml_transpose(ctx0, v));
             cb(v, "v_cont", il);
         }
 
         ggml_tensor * kqv = ggml_mul_mat_ext(ctx0, v, kq, v_scale, nullptr);
         cb(kqv, "kqv", il);
+
+        kqv = restore_v(kqv);
 
         // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
         if (v_mla) {
@@ -3530,7 +3633,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+        int64_t       row0) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3554,6 +3658,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_build_forward_expand(gf, k_cur);
 
     ggml_tensor * q = q_cur;
+    ggml_tensor * kq_mask = inp->self_attn_mask.raw;
     ggml_tensor * k;
     ggml_tensor * v;
 
@@ -3564,8 +3669,18 @@ ggml_tensor * llm_graph_context::build_attn(
         v = v_cur;
     } else {
         {
-            const auto & k_idxs = inp->get_k_idxs();
-            const auto & v_idxs = inp->get_v_idxs();
+            ggml_tensor * k_idxs = inp->get_k_idxs();
+            ggml_tensor * v_idxs = inp->get_v_idxs();
+            if (row0 >= 0) {
+                // The chain runs one sequence. A transposed V cache addresses each element
+                // separately, while K and non-transposed V use one index per token.
+                const int64_t width = q_cur->ne[2];
+                const int64_t stride_v = v_idxs->ne[0] / n_tokens;
+                GGML_ASSERT(ubatch.n_seqs_unq == 1 && row0 + width <= n_tokens);
+                k_idxs = ggml_view_1d(ctx0, k_idxs, width, row0*k_idxs->nb[0]);
+                v_idxs = ggml_view_1d(ctx0, v_idxs, width*stride_v, row0*stride_v*v_idxs->nb[0]);
+                kq_mask = ggml_view_2d(ctx0, kq_mask, kq_mask->ne[0], width, kq_mask->nb[1], row0*kq_mask->nb[1]);
+            }
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
@@ -3575,12 +3690,14 @@ ggml_tensor * llm_graph_context::build_attn(
         v = mctx_cur->get_v(ctx0, il);
     }
 
-    const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
+
+    cur = llm_graph_strip_padded_turbo_v_heads(
+            ctx0, cur, v, hparams.n_embd_head_v(il), hparams.n_head(il));
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
@@ -3658,10 +3775,15 @@ ggml_tensor * llm_graph_context::build_attn(
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+    ggml_tensor * v = llm_graph_view_k_as_v(ctx0, k, v_cur->ne[0]);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
+
+    if (!v_mla) {
+        cur = llm_graph_strip_padded_turbo_v_heads(
+                ctx0, cur, v, v_cur->ne[0], hparams.n_head(il));
+    }
 
     if (wo) {
         cur = build_lora_mm(wo, cur);
@@ -3771,10 +3893,14 @@ ggml_tensor * llm_graph_context::build_attn(
 
     // MLA: V is a view of the first n_embd_v elements of K
     const int64_t n_embd_v = v_cur ? v_cur->ne[0] : v_mla->ne[0];
-    ggml_tensor * v = ggml_view_4d(ctx0, k, n_embd_v, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+    ggml_tensor * v = llm_graph_view_k_as_v(ctx0, k, n_embd_v);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask_top_k, nullptr, kq_b, nullptr, sinks, v_mla, top_k->ne[0], kq_scale, il);
     cb(cur, "kqv_out", il);
+    if (!v_mla) {
+        cur = llm_graph_strip_padded_turbo_v_heads(
+                ctx0, cur, v, n_embd_v, hparams.n_head(il));
+    }
 
     if (wo) {
         cur = build_lora_mm(wo, cur);
@@ -3873,6 +3999,11 @@ static ggml_tensor * build_attn_iswa_impl(
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
+    if (!v_mla) {
+        cur = llm_graph_strip_padded_turbo_v_heads(
+                ctx0, cur, v, hparams.n_embd_head_v(il), hparams.n_head(il));
+    }
+
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
     }
@@ -3959,10 +4090,14 @@ ggml_tensor * llm_graph_context::build_attn(
     // MLA-style attention: the cached K is used as V
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = ggml_view_4d(ctx0, k, v_cur->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+    ggml_tensor * v = llm_graph_view_k_as_v(ctx0, k, v_cur->ne[0]);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il);
     cb(cur, "kqv_out", il);
+    if (!v_mla) {
+        cur = llm_graph_strip_padded_turbo_v_heads(
+                ctx0, cur, v, v_cur->ne[0], hparams.n_head(il));
+    }
 
     if (k_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, k_rot);

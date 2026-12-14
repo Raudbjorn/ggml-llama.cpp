@@ -265,7 +265,8 @@ static bool server_setup_features(
         const common_params & params,
         server_mcp & mcp_mgr,
         server_tools & tools,
-        server_role_type role_type) {
+        server_role_type role_type,
+        bool managed_by_router = false) {
     // return 403 for disabled features
     server_http_context::handler_t res_403 = [](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
@@ -280,7 +281,11 @@ static bool server_setup_features(
     };
 
     if (params.cors_origins == "*" && params.api_keys.empty()) {
-        SRV_WRN("%s", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)\n");
+        SRV_WRN("%s", "-----------------\n");
+        SRV_WRN("%s", "CORS is set to allow all origins ('*') and no API key is set\n");
+        SRV_WRN("%s", "this can be a security risk (cross-origin attacks)\n");
+        SRV_WRN("%s", "more info: https://github.com/ggml-org/llama.cpp/pull/25655\n");
+        SRV_WRN("%s", "-----------------\n");
     }
 
     if (!params.chat_input_special) {
@@ -292,14 +297,18 @@ static bool server_setup_features(
         SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
     }
 
-    // tools can run shell commands: do not expose them to the network without auth
-    const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty() || params.ui_mcp_proxy;
+    // Managed children bind to loopback and the router owns their API key.
+    const bool tools_enabled = !params.server_tools.empty() || !params.mcp_servers_config.empty() || !params.mcp_servers_json.empty();
     const bool loopback_only = std::all_of(params.hostnames.begin(), params.hostnames.end(), [](const std::string & h) {
         return string_ends_with(h, ".sock") || h == "localhost" || h == "::1" || h == "[::1]" || string_starts_with(h, "127.");
     });
-    if (tools_enabled && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
-        SRV_ERR("%s", "security: server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key\n");
-        SRV_ERR("%s", "set --api-key, bind to 127.0.0.1, or pass --allow-unauthenticated-tools on a trusted network\n");
+    if (tools_enabled && params.api_keys.empty() && !params.server_tools_allow_unauth &&
+            !(managed_by_router && loopback_only)) {
+        SRV_ERR("%s", "built-in server tools or MCP servers require an API key (use --api-key)\n");
+        return false;
+    }
+    if (params.ui_mcp_proxy && !loopback_only && params.api_keys.empty() && !params.server_tools_allow_unauth) {
+        SRV_ERR("%s", "MCP proxy on a non-loopback address requires an API key (use --api-key)\n");
         return false;
     }
 
@@ -314,9 +323,10 @@ static bool server_setup_features(
 
     // CORS proxy (EXPERIMENTAL, only used by Llama Chat for MCP)
     if (params.ui_mcp_proxy) {
-        ctx_http.get ("/cors-proxy",      ex_wrapper(proxy_make_handler("GET",  params.ui_mcp_proxy_allow_private_urls)));
-        ctx_http.post("/cors-proxy",      ex_wrapper(proxy_make_handler("POST", params.ui_mcp_proxy_allow_private_urls)));
-        warn_names.push_back(params.ui_mcp_proxy_allow_private_urls
+        const bool allow_private = params.ui_mcp_proxy_allow_private_urls;
+        ctx_http.get ("/cors-proxy", ex_wrapper(allow_private ? proxy_handler_get({}, true)  : proxy_handler_get(params.ui_mcp_proxy_allow)));
+        ctx_http.post("/cors-proxy", ex_wrapper(allow_private ? proxy_handler_post({}, true) : proxy_handler_post(params.ui_mcp_proxy_allow)));
+        warn_names.push_back(allow_private
             ? "MCP proxy (experimental, local and private addresses allowed)"
             : "MCP proxy (experimental)");
     } else {
@@ -333,7 +343,11 @@ static bool server_setup_features(
 
     if (!params.server_tools.empty() || !mcp_mgr.empty()) {
         try {
-            tools.setup(params.server_tools, mcp_mgr, params.server_tools_runtime);
+            tools.setup(
+                params.server_tools,
+                mcp_mgr,
+                params.server_tools_runtime,
+                params.server_tools_cwd_root);
         } catch (const std::exception & e) {
             SRV_ERR("tools setup failed: %s\n", e.what());
             return false;
@@ -362,13 +376,14 @@ static bool server_setup_features(
         ctx_http.del ("/tools/tasks",        ex_wrapper(res_403));
     }
 
-    if (!warn_names.empty()) {
-        std::string features;
+    if (warn_names.size() > 0) {
+        SRV_WRN("%s", "-----------------\n");
+        SRV_WRN("%s", "the following feature(s) are enabled:\n");
         for (const auto & name : warn_names) {
-            if (!features.empty()) features += ", ";
-            features += name;
+            SRV_WRN("    %s\n", name.c_str());
         }
-        SRV_WRN("security: %s enabled - do not expose to untrusted environments\n", features.c_str());
+        SRV_WRN("%s", "do not expose the server to untrusted environments\n");
+        SRV_WRN("%s", "-----------------\n");
     }
 
     return true;
@@ -668,7 +683,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
             service->shutdown();
         }
         mcp_mgr.shutdown();
-        llama_backend_free();
     };
 
     if (!ctx_http.start()) {
@@ -789,7 +803,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         })));
     }
 
-    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE)) {
+    if (!server_setup_features(ctx_http, params, mcp_mgr, tools, SERVER_ROLE_INSTANCE, managed)) {
         return 1;
     }
 
@@ -969,8 +983,12 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 
     const server_role_type role_type = server_role_detect(params, role);
 
-    // only an instance loads a model; the others must not touch the GPU, so skip the
-    // device enumeration for them and the CUDA primary context stays uncreated
+    // The embedding CLI already initialized the backend. Router and download workers
+    // must not initialize accelerator devices; a measure worker needs them for fit.
+    if (opts.resolve_model && (role_type == SERVER_ROLE_INSTANCE || role_type == SERVER_ROLE_MEASURE)) {
+        llama_backend_init();
+        llama_numa_init(params.numa);
+    }
     common_params_print_info(params, role_type == SERVER_ROLE_INSTANCE);
 
     if (!server_prepare_params(params, role_type)) {
@@ -1011,9 +1029,6 @@ int llama_server(int argc, char ** argv) {
     }
 
     SRV_INF("%s", "initializing ...\n");
-
-    llama_backend_init();
-    llama_numa_init(params.numa);
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
