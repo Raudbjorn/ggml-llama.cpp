@@ -1816,6 +1816,19 @@ static void test_msgs_oaicompat_json_conversion() {
     assert_equals(true, res[0].content.empty());
     assert_equals(true, res[0].tool_calls.empty());
 
+    for (const char * input : {
+            R"([{"role":"assistant","tool_calls":[{"type":"function"}]}])",
+            R"([{"role":"assistant","tool_calls":[{"type":"function","function":null}]}])",
+    }) {
+        try {
+            common_chat_msgs_parse_oaicompat(json::parse(input));
+        } catch (const std::runtime_error & e) {
+            assert_contains(e.what(), "Missing tool call");
+            continue;
+        }
+        throw std::runtime_error("Expected invalid tool call to be rejected");
+    }
+
     try {
         common_chat_msgs_parse_oaicompat(json::parse("[{\"role\": \"assistant\"}]"));
         throw std::runtime_error("Expected exception");
@@ -8741,6 +8754,7 @@ static void test_media_marker_marks() {
     msg.role = "user";
     msg.content_parts = {
         { "text",         "fake " + FAKE + " here", "" },
+        { "media_marker", "",                       "" },
         { "media_marker", M,                        "" },
         { "media_marker", M,                        "" },
         { "text",         "end",                    "" },
@@ -8758,6 +8772,7 @@ static void test_media_marker_marks() {
         for (const auto & part : prompt.parts) {
             if (part.is_media()) {
                 assert_equals(true, part.is_input());
+                assert_equals(false, part.text.empty());
                 media += part.text;
             } else if (part.text.find("fake " + FAKE) != std::string::npos) {
                 fake_is_text = true;

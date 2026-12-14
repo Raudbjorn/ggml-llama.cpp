@@ -1204,6 +1204,9 @@ static void chat_split_media_markers(const std::string & text, uint32_t mark, co
         size_t pos = std::string::npos;
         const std::string * hit = nullptr;
         for (const auto & m : markers) {
+            if (m.empty()) {
+                continue;
+            }
             const size_t p = text.find(m, start);
             if (p < pos) {
                 pos = p;
