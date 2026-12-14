@@ -273,7 +273,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
 | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
-| `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
+| `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: only greedy (argmax) is supported; for sampled MTP drafts verified against their recorded distribution set LLAMA_SPEC_SAMPLE_TEMP (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
@@ -2452,3 +2452,32 @@ You can specify default preferences for the web UI using `--ui-config <JSON conf
 > **Note:** The old flags `--webui-config` and `--webui-config-file` are deprecated but still work as aliases.
 
 You may find available preferences in [settings-keys.ts](../ui/src/lib/constants/settings-keys.ts).
+
+### Benchmark memory telemetry
+
+`LLAMA_BENCH_MEM_LOG=<path>` enables process-lifetime SYCL memory sampling for a
+single configured SYCL device. Set `ZES_ENABLE_SYSMAN=1` before launch.
+`LLAMA_BENCH_MEM_INTERVAL_MS` is an unsigned decimal interval in `[10,1000]`,
+default 50. Invalid values fail initialization. With the log variable absent,
+no sampler thread or memory queries are added.
+
+Sampling begins after backend initialization and before model allocation. It
+continues across sleep and reload, then takes its final sample after the request
+loop and before cleanup. One terminal JSONL row records `launch_id`, `device`,
+`interval_ms`, `sample_count`, `min_free_bytes`, `final_free_bytes`, `total_bytes`,
+`providers`, `query_failure_count`, `completed`, and `valid`. Exact Level Zero or
+SYCL provenance is required. Any query failure, total-as-free fallback, or
+impossible size permanently invalidates the process record. Early startup
+failure emits an invalid record when the file can be opened; missing records
+are failures too.
+
+`scripts/perf/bench_spec.py` assigns a unique path suffix and launch ID per
+process, validates the terminal row after shutdown, and preserves memory-only
+launch results in `*.launch.json`. Memory fixtures must provide positive
+`expected_prompt_tokens` for each prompt. The harness checks each measured
+response against that count, requires positive decoded tokens and successful
+response verification, and distinguishes `telemetry_valid` from `memory_valid`
+workload evidence. Cancellation and forced termination invalidate
+headroom evidence. Instrumented throughput fields are discarded and these runs
+cannot enter paired performance comparisons. Use separate unsampled launches
+for timing. Polling cannot detect a peak shorter than its interval.
