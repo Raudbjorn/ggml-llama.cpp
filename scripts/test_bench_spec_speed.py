@@ -39,6 +39,40 @@ def records():
     return result
 
 
+def qualified_manifest(store):
+    """A complete frozen manifest whose qualification covers every model; returns (manifest, prereg sha)."""
+    artifact = store("artifact", "fixture bytes")
+    prompt = store("prompts.json", [])
+    prereg = store("protocol.json", {"analysis_seed": SPEED.ANALYSIS_SEED, "bootstrap_draws": SPEED.DRAWS,
+                    "round_family_alpha": SPEED.ROUND_ALPHA, "context": 8192, "threads": 12,
+                    "prompts": {"initial-prompts.json": prompt}})
+    configs = {}
+    for model in SPEED.MODELS:
+        fixtures = store(model + ".json", {"schema_version": 1, "model": model, "round": "initial",
+                         "prompt_source": prompt, "tokenizer_parity": True,
+                         "tokenizer_flags": {"add_special": False, "parse_special": True},
+                         "cells": [{"id": c, "tokens": [1] * int(c.rsplit("-", 1)[1])} for c in SPEED.CELLS]})
+        build = {"server": artifact, "artifacts": [artifact], "source_commit": "candidate", "placement_args": []}
+        configs[model] = {"context": 8192, "threads": 12, "model_files": [artifact], "fixtures": fixtures,
+                          "sampling_qualification": {**SAMPLING_QUALIFICATION, "report": artifact},
+                          "draft_model": artifact["path"], "effective_environment": {"A": {}, "B": {}, "C": {}},
+                          "arms": {"A": {**build, "source_commit": "2f623c6607c078d1069dac23e9d8af9cb146e771"},
+                                   "B": build, "C": build}}
+    platform = {"kernel": SPEED.os.uname().release, "driver": "xe", "runtime_files": [artifact]}
+    qualification = {"status": "qualified", "distribution_qualification": "established", "scope": "fixture",
+                     "platform": platform, "models": configs, **{field: artifact for field in
+                     ("abi_report", "correctness_report", "distribution_report", "batch_sequential_report", "route_report")}}
+    manifest = {"schema_version": 1, "round": "initial", "preregistration": prereg,
+                "qualification": store("qualification.json", qualification), "qualification_scope": "fixture",
+                "platform": platform, "models": configs}
+    return manifest, prereg["sha256"]
+
+
+LAUNCH_EVIDENCE = {"environment": {}, "shutdown": [{"clean": True}], "preflight": [{}], "postflight": [{}],
+                   "maps": {"image_hashes": {"/lib": "h"}, "project_hashes": {"/lib": "h"}},
+                   "maps_after": {"image_hashes": {"/lib": "h"}, "project_hashes": {"/lib": "h"}}}
+
+
 class StochasticTests(unittest.TestCase):
     def test_real_response_masks_and_unserialized_reasoning_require_qualification(self):
         payload = BENCH.stochastic_payload([1] * 512, 3)
@@ -191,16 +225,14 @@ class StochasticTests(unittest.TestCase):
     def test_analysis_binds_every_payload_to_hash_checked_fixture_tokens(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            fixtures, summaries = {}, []
+            summaries = []
             def store(name, value):
                 path = root / name
                 path.write_text(json.dumps(value))
                 return {"path": str(path), "sha256": SPEED.digest(path)}
-            for model in SPEED.MODELS:
-                cells = [{"id": cell, "tokens": [1] * int(cell.rsplit("-", 1)[1])} for cell in SPEED.CELLS]
-                fixtures[model] = {"fixtures": store(model + "-fixture.json", {"model": model, "round": "initial", "cells": cells}),
-                                   "sampling_qualification": {**SAMPLING_QUALIFICATION, "report": store(model + "-sampling.json", {"scope": "unit fixture"})}}
-            manifest = store("manifest.json", {"round": "initial", "models": fixtures})
+            frozen, prereg_sha256 = qualified_manifest(store)
+            fixtures = frozen["models"]
+            manifest = store("manifest.json", frozen)
             for model in SPEED.MODELS:
                 launches = []
                 for block, order in enumerate(SPEED.schedule(model)):
@@ -216,16 +248,30 @@ class StochasticTests(unittest.TestCase):
                                              "warmup": warmup, "payload": payload, "response": resp,
                                              "fixed_work_valid": True, "elapsed_s": 1.0})
                         launches.append({"model": model, "block": block, "arm": arm, "ok": True,
-                                         "faults": [], "responses": rows})
+                                         "faults": [], "responses": rows, **copy.deepcopy(LAUNCH_EVIDENCE)})
                 summaries.append({"model": model, "round": "initial", "manifest": manifest,
                                   "manifest_sha256": manifest["sha256"], "ok": True, "launches": launches})
             paths = [store(model + "-summary.json", summary)["path"] for model, summary in zip(SPEED.MODELS, summaries)]
             output = root / "analysis.json"
             argv = ["bench_spec_speed.py", "analyze", "--inputs", *paths, "--output", str(output)]
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(SPEED, "analyze", return_value={"fixture": "passed"}) as analyze:
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(SPEED, "analyze", return_value={"fixture": "passed"}) as analyze, \
+                    mock.patch.object(SPEED, "PREREGISTRATION_SHA256", prereg_sha256):
                 self.assertEqual(SPEED.main(), 0)
                 self.assertEqual(len(analyze.call_args.args[0]), 540)
                 output.unlink()
+                # Timings count only with the evidence that binds each launch to its qualified arm.
+                for key, value, message in (("environment", {"LLAMA_X": "1"}, "launch environment differs"),
+                                            ("maps", {}, "mapped-image evidence"), ("shutdown", [], "clean shutdown"),
+                                            ("postflight", [], "preflight/postflight")):
+                    launch = summaries[0]["launches"][0]
+                    saved = launch[key]
+                    launch[key] = value
+                    store("llama31-summary.json", summaries[0])
+                    with self.subTest(evidence=key), self.assertRaisesRegex(ValueError, message):
+                        SPEED.main()
+                    launch[key] = saved
+                store("llama31-summary.json", summaries[0])
+                analyze.reset_mock()
                 for index in (0, 1):
                     payload = summaries[0]["launches"][0]["responses"][index]["payload"]
                     payload["prompt"][0] = 2
@@ -238,6 +284,9 @@ class StochasticTests(unittest.TestCase):
                 store("llama31-summary.json", summaries[0])
                 Path(fixtures["llama31"]["fixtures"]["path"]).write_text("changed fixture")
                 with self.assertRaisesRegex(ValueError, "identity changed"):
+                    SPEED.main()
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(SPEED, "PREREGISTRATION_SHA256", "0" * 64):
+                with self.assertRaisesRegex(ValueError, "frozen protocol"):
                     SPEED.main()
 
     def test_mapped_project_and_runtime_images_require_exact_qualification(self):
@@ -283,30 +332,10 @@ class StochasticTests(unittest.TestCase):
                 path = root / name
                 path.write_text(json.dumps(value))
                 return {"path": str(path), "sha256": SPEED.digest(path)}
-            artifact = store("artifact", "fixture bytes")
-            prompt = store("prompts.json", [])
-            prereg = store("protocol.json", {"analysis_seed": SPEED.ANALYSIS_SEED, "bootstrap_draws": SPEED.DRAWS,
-                            "round_family_alpha": SPEED.ROUND_ALPHA, "context": 8192, "threads": 12,
-                            "prompts": {"initial-prompts.json": prompt}})
-            configs = {}
-            for model in SPEED.MODELS:
-                fixtures = store(model + ".json", {"schema_version": 1, "model": model, "round": "initial",
-                                 "prompt_source": prompt, "tokenizer_parity": True,
-                                 "tokenizer_flags": {"add_special": False, "parse_special": True},
-                                 "cells": [{"id": c, "tokens": [1] * int(c.rsplit("-", 1)[1])} for c in SPEED.CELLS]})
-                build = {"server": artifact, "artifacts": [artifact], "source_commit": "candidate", "placement_args": []}
-                configs[model] = {"context": 8192, "threads": 12, "model_files": [artifact], "fixtures": fixtures,
-                                  "sampling_qualification": {**SAMPLING_QUALIFICATION, "report": artifact},
-                                  "draft_model": artifact["path"], "arms": {"A": {**build, "source_commit": "2f623c6607c078d1069dac23e9d8af9cb146e771"},
-                                  "B": build, "C": build}}
-            platform = {"kernel": SPEED.os.uname().release, "driver": "xe", "runtime_files": [artifact]}
-            qualification = {"status": "qualified", "distribution_qualification": "established", "scope": "fixture",
-                             "platform": platform, "models": configs, **{field: artifact for field in
-                             ("abi_report", "correctness_report", "distribution_report", "batch_sequential_report", "route_report")}}
-            manifest = {"schema_version": 1, "round": "initial", "preregistration": prereg,
-                        "qualification": store("qualification.json", qualification), "qualification_scope": "fixture",
-                        "platform": platform, "models": configs}
-            with mock.patch.object(SPEED, "PREREGISTRATION_SHA256", prereg["sha256"]), \
+            manifest, prereg_sha256 = qualified_manifest(store)
+            artifact = manifest["models"]["llama31"]["model_files"][0]
+            qualification = json.loads(Path(manifest["qualification"]["path"]).read_text())
+            with mock.patch.object(SPEED, "PREREGISTRATION_SHA256", prereg_sha256), \
                     mock.patch.object(BENCH, "render_driver", return_value="xe"):
                 for model in SPEED.MODELS:
                     self.assertEqual(len(SPEED.validate_manifest(manifest, model)[1]), 6)
@@ -328,6 +357,19 @@ class StochasticTests(unittest.TestCase):
                     broken["qualification"] = store("broken-qualification.json", q)
                     with self.subTest(field=field), self.assertRaises(ValueError):
                         SPEED.validate_manifest(broken, "llama31")
+                # A split model is hash-bound only when every shard the loader opens is listed.
+                shard = store("model-00001-of-00002.gguf", "shard 1")
+                split = copy.deepcopy(manifest)
+                split["models"]["llama31"]["model_files"] = [shard]
+                q = copy.deepcopy(qualification)
+                q["models"]["llama31"] = split["models"]["llama31"]
+                split["qualification"] = store("split-qualification.json", q)
+                with self.assertRaisesRegex(ValueError, "shard is not hash-bound"):
+                    SPEED.validate_manifest(split, "llama31")
+                split["models"]["llama31"]["model_files"].append(store("model-00002-of-00002.gguf", "shard 2"))
+                q["models"]["llama31"] = split["models"]["llama31"]
+                split["qualification"] = store("split-qualification.json", q)
+                self.assertEqual(len(SPEED.validate_manifest(split, "llama31")[1]), 6)
                 Path(artifact["path"]).write_text("changed after qualification")
                 with self.assertRaisesRegex(ValueError, "identity changed"):
                     SPEED.validate_manifest(manifest, "llama31")

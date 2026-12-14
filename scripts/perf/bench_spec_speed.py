@@ -166,7 +166,8 @@ def analyze(records: list[dict], draws: int = DRAWS) -> dict:
             "structural_reuse": "C equals B by observation reuse on non-Qwen4Exp models; ratio exactly 1"}
 
 
-def validate_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
+def qualify_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
+    """Host-independent qualification: protocol, qualification evidence, fixtures. Analysis reruns this."""
     require(manifest["schema_version"] == 1 and manifest["round"] in {"initial", "heldout"}, "invalid manifest")
     require(set(manifest["models"]) == set(MODELS), "frozen suite must contain all four models")
     prereg = file_identity(manifest["preregistration"])
@@ -182,11 +183,7 @@ def validate_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
         file_identity(qualification[field])
     config = manifest["models"][model]
     require(qualification["platform"] == manifest["platform"], "platform qualification mismatch")
-    require(os.uname().release == manifest["platform"]["kernel"], "kernel changed")
-    require(bench.render_driver(bench.RENDER_NODE) == manifest["platform"]["driver"], "driver changed")
     require(manifest["platform"]["runtime_files"], "empty runtime inventory")
-    for item in manifest["platform"]["runtime_files"]:
-        file_identity(item)
     require(config["context"] == protocol["context"] and config["threads"] == protocol["threads"], "context/thread setting differs from protocol")
     require(qualification["models"][model] == config, "qualification does not cover model/build/placement/fixtures")
     file_identity(config["sampling_qualification"]["report"])
@@ -195,15 +192,8 @@ def validate_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
     require(config["model_files"], "missing model files")
     if model == "qwen4exp":
         require(config["draft_model"] in {r["path"] for r in config["model_files"]}, "head is not hash-bound")
-    # Hash each model shard/head before the first measured launch.
-    for item in config["model_files"]:
-        file_identity(item)
     for arm in ("ABC" if model == "qwen4exp" else "AB"):
-        build = config["arms"][arm]
-        file_identity(build["server"])
-        require(build["artifacts"], "empty build artifact inventory")
-        for item in build["artifacts"]:
-            file_identity(item)
+        require(config["arms"][arm]["artifacts"], "empty build artifact inventory")
     require(config["arms"]["A"]["source_commit"] == "2f623c6607c078d1069dac23e9d8af9cb146e771", "wrong pristine baseline")
     if model == "qwen4exp":
         require(config["arms"]["B"] == config["arms"]["C"], "B and C must use identical build and placement")
@@ -222,6 +212,49 @@ def validate_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
         require(len(prompt["tokens"]) == length, "fixture length mismatch")
         bench.stochastic_payload(prompt["tokens"], 1)
     return config, prompts
+
+
+def split_shards(path: str) -> list[str]:
+    """Every shard the loader opens for a split GGUF named <prefix>-00001-of-0000N.gguf."""
+    match = re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.gguf", path)
+    if not match:
+        return [path]
+    total = int(match.group(3))
+    return [f"{match.group(1)}-{index:05d}-of-{total:05d}.gguf" for index in range(1, total + 1)]
+
+
+def validate_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
+    """Qualification plus the live host: kernel, driver and hashes of every file a launch opens."""
+    config, prompts = qualify_manifest(manifest, model)
+    require(os.uname().release == manifest["platform"]["kernel"], "kernel changed")
+    require(bench.render_driver(bench.RENDER_NODE) == manifest["platform"]["driver"], "driver changed")
+    for item in manifest["platform"]["runtime_files"]:
+        file_identity(item)
+    listed = {row["path"] for row in config["model_files"]}
+    loaded = [config["model_files"][0]["path"], *([config["draft_model"]] if model == "qwen4exp" else [])]
+    for path in loaded:
+        missing = [shard for shard in split_shards(path) if shard not in listed]
+        require(not missing, f"model shard is not hash-bound: {missing}")
+    # Hash each model shard/head before the first measured launch.
+    for item in config["model_files"]:
+        file_identity(item)
+    for arm in ("ABC" if model == "qwen4exp" else "AB"):
+        build = config["arms"][arm]
+        file_identity(build["server"])
+        for item in build["artifacts"]:
+            file_identity(item)
+    return config, prompts
+
+
+def require_launch_evidence(launch: dict, config: dict) -> None:
+    """A launch's timings count only with the evidence that ties them to its qualified arm."""
+    require(launch["environment"] == config["effective_environment"][launch["arm"]],
+            "launch environment differs from route qualification")
+    for key in ("maps", "maps_after"):
+        require(bool(launch.get(key, {}).get("project_hashes")), f"launch lacks mapped-image evidence ({key})")
+    require(launch["maps"]["image_hashes"] == launch["maps_after"]["image_hashes"], "mapped images changed during launch")
+    require(bool(launch["shutdown"]) and all(s.get("clean") for s in launch["shutdown"]), "launch lacks clean shutdown evidence")
+    require(bool(launch["preflight"]) and bool(launch["postflight"]), "launch lacks preflight/postflight evidence")
 
 
 def child_environment(server: Path, enabled: bool) -> dict:
@@ -302,7 +335,8 @@ def run_launch(manifest: dict, model: str, config: dict, prompts: list[dict], bl
     cleaning = False
 
     def cancel(signum, _frame):
-        state["error"] = f"cancelled by signal {signum}"
+        state["cancelled"] = f"cancelled by signal {signum}"
+        state["error"] = state.get("error") or state["cancelled"]
         if not cleaning:
             raise SystemExit(state["error"])
 
@@ -355,6 +389,9 @@ def run_launch(manifest: dict, model: str, config: dict, prompts: list[dict], bl
         except Exception as error:
             state["error"] = state.get("error") or str(error)
         finally:
+            # A signal during finalization must not leave the launch marked successful.
+            if state.get("cancelled"):
+                state["ok"] = False
             write_json(output, state)
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
@@ -383,6 +420,7 @@ def main() -> int:
             frozen = json.loads(file_identity(summary["manifest"]).read_text())
             require(summary["manifest_sha256"] == summary["manifest"]["sha256"], "manifest hash mismatch")
             require(summary["round"] == frozen["round"], "round mismatch")
+            config, _ = qualify_manifest(frozen, summary["model"])
             fixture = json.loads(file_identity(frozen["models"][summary["model"]]["fixtures"]).read_text())
             sampling_qualification = frozen["models"][summary["model"]]["sampling_qualification"]
             file_identity(sampling_qualification["report"])
@@ -396,6 +434,7 @@ def main() -> int:
             manifests.add(summary["manifest_sha256"])
             for launch in summary["launches"]:
                 require(launch["ok"] is True and launch["faults"] == [], "invalid launch")
+                require_launch_evidence(launch, config)
                 require(launch["model"] == summary["model"] and len(launch["responses"]) == 12, "request matrix mismatch")
                 require([(r["cell"], r["warmup"]) for r in launch["responses"]] ==
                         [(cell, warmup) for cell in CELLS for warmup in (True, False)], "warmup/request order mismatch")
@@ -412,17 +451,21 @@ def main() -> int:
         require(not args.output.exists(), "refusing to overwrite analysis")
         write_json(args.output, analyze(records))
         return 0
-    manifest = json.loads(args.manifest.read_text())
+    manifest_bytes = args.manifest.read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes)
     config, prompts = validate_manifest(manifest, args.model)
     args.output.mkdir(parents=True, exist_ok=False)
     summary = {"schema_version": 1, "ok": False, "model": args.model, "round": manifest["round"],
-               "manifest_sha256": digest(args.manifest), "manifest": {"path": str(args.manifest.resolve()), "sha256": digest(args.manifest)}, "launches": []}
+               "manifest_sha256": manifest_sha256, "manifest": {"path": str(args.manifest.resolve()), "sha256": manifest_sha256},
+               "launches": []}
     try:
         for block, order in enumerate(schedule(args.model)):
             for arm in order:
                 summary["launches"].append(run_launch(manifest, args.model, config, prompts, block, arm, args.output))
                 write_json(args.output / "summary.json", summary)
         validate_manifest(manifest, args.model)
+        require(digest(args.manifest) == manifest_sha256, "manifest changed during the campaign")
         summary["ok"] = True
     finally:
         write_json(args.output / "summary.json", summary)
