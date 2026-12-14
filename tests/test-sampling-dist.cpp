@@ -439,6 +439,33 @@ static double chi_square_tail(double x, int df) {
     return 0;
 }
 
+struct gof_result { std::vector<int> pooled; double p; };
+
+// Goodness of fit against the null: bins come from the expected counts alone, so observed counts
+// cannot pool away the signal. Ascending expected mass (ID tie-break), one pooled "other" bin.
+static gof_result gof_test(const std::vector<double> & truth, const std::vector<uint64_t> & counts, double n) {
+    std::vector<int> order;
+    for (size_t i = 0; i < truth.size(); ++i) { if (truth[i] > 0) { order.push_back(int(i)); } }
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return truth[a] != truth[b] ? truth[a] < truth[b] : a < b; });
+    size_t pooled = 0;
+    double other = 0, other_obs = 0;
+    while (pooled < order.size() && truth[order[pooled]] * n < 5) {
+        other += truth[order[pooled]] * n; other_obs += counts[order[pooled]]; ++pooled;
+    }
+    while (pooled && pooled < order.size() && other < 5) {
+        other += truth[order[pooled]] * n; other_obs += counts[order[pooled]]; ++pooled;
+    }
+    double stat = 0;
+    int bins = 0;
+    if (pooled) { stat += (other_obs - other) * (other_obs - other) / other; ++bins; }
+    for (size_t i = pooled; i < order.size(); ++i) {
+        const double e = truth[order[i]] * n, a = double(counts[order[i]]);
+        assert(e >= 5);
+        stat += (a - e) * (a - e) / e; ++bins;
+    }
+    return {std::vector<int>(order.begin(), order.begin() + pooled), bins > 1 ? chi_square_tail(stat, bins - 1) : 1};
+}
+
 static void statistics_self_check() {
     for (double x : {.01, .5, 2., 10., 80.}) {
         assert(std::abs(chi_square_tail(x, 1) - std::erfc(std::sqrt(x / 2))) < 1e-11);
@@ -447,6 +474,10 @@ static void statistics_self_check() {
     }
     assert(std::abs(chi_square_tail(9.487729036781154, 4) - .05) < 1e-11);
     assert(std::abs(chi_square_tail(124.34211340400407, 100) - .05) < 1e-10);
+    // Every draw collapsing onto one in-support token must fail goodness of fit.
+    const std::vector<double> truth = {.1, .2, .3, .4};
+    assert(gof_test(truth, {25000, 0, 0, 0}, 25000).p < 1e-12);
+    assert(gof_test(truth, {2500, 5000, 7500, 10000}, 25000).p > .99);
 }
 
 struct corpus_case {
@@ -576,16 +607,17 @@ static void compare(const corpus_case & c, const std::vector<uint64_t> & on,
         const int id = order[pooled++];
         other_expected += truth[id] * n; other_on += on[id]; other_off += off[id];
     }
-    double gof_on = 0, gof_off = 0, homogeneous = 0;
+    // The on/off homogeneity test pools by observed counts; goodness of fit does not (gof_test).
+    double homogeneous = 0;
     int bins = 0;
-    auto add = [&](double e, double a, double b) {
-        assert(e >= 5 && (a + b) / 2 >= 5);
-        gof_on += (a-e)*(a-e)/e; gof_off += (b-e)*(b-e)/e;
+    auto add = [&](double a, double b) {
+        assert((a + b) / 2 >= 5);
         homogeneous += (a-b)*(a-b)/(a+b);
         ++bins;
     };
-    if (pooled) { add(other_expected, other_on, other_off); }
-    for (size_t i = pooled; i < order.size(); ++i) { int id = order[i]; add(truth[id]*n, on[id], off[id]); }
+    if (pooled) { add(other_on, other_off); }
+    for (size_t i = pooled; i < order.size(); ++i) { int id = order[i]; add(on[id], off[id]); }
+    const auto gof_on = gof_test(truth, on, n), gof_off = gof_test(truth, off, n);
     // Print every mapping, including identity bins, so the acceptance artifact is reproducible.
     std::printf("P06 corpus=%s observations=25000 outputs_per_arm=100000 pooled_other=[", c.name().c_str());
     for (size_t i = 0; i < pooled; ++i) { std::printf("%s%d", i ? "," : "", order[i]); }
@@ -595,10 +627,12 @@ static void compare(const corpus_case & c, const std::vector<uint64_t> & on,
     for (size_t i = 0; i < truth.size(); ++i) {
         const double err = std::abs(on[i]/n - truth[i]); tv += .5*err; max_error = std::max(max_error, err);
     }
+    std::printf("] gof_pooled_other=[");
+    for (size_t i = 0; i < gof_on.pooled.size(); ++i) { std::printf("%s%d", i ? "," : "", gof_on.pooled[i]); }
     std::printf("] TV=%.9g maxerror=%.9g\n", tv, max_error);
-    for (const auto & test : std::vector<std::pair<const char *, double>>{{"on_p", gof_on}, {"off_p", gof_off}, {"on_off", homogeneous}}) {
-        family.push_back({c.name() + "/" + test.first, bins > 1 ? chi_square_tail(test.second, bins - 1) : 1});
-    }
+    family.push_back({c.name() + "/on_p", gof_on.p});
+    family.push_back({c.name() + "/off_p", gof_off.p});
+    family.push_back({c.name() + "/on_off", bins > 1 ? chi_square_tail(homogeneous, bins - 1) : 1});
 }
 
 static void corpus(llama_model & model) {
