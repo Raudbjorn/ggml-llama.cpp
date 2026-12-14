@@ -7,13 +7,13 @@ changes or downloads. Existing bench_spec helpers provide HTTP and fault gates.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shlex
-import subprocess
 import time
 
 START = re.compile(r"spec_cycle_start: launch=(\d+) request=(-?\d+) proposal=(\d+) sequence=(\d+) cycle=(\d+)")
@@ -157,6 +157,10 @@ def main() -> None:
     require(args.repeats == 2, "the reconciliation contract is three prompts x two repetitions")
     require(args.min_profile_cycles >= 64, "profile floor is at least 64 per scope")
     import bench_spec as bench
+    # Loaded here: that module imports this one at load time.
+    spec = importlib.util.spec_from_file_location("cycle_distribution", Path(__file__).with_name("verify-spec-distribution.py"))
+    distribution = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(distribution)
     bench.BASE = f"http://127.0.0.1:{args.port}"
     prompts = [json.loads(line) for line in args.prompts.read_text().splitlines() if line.strip()][:3]
     require(len(prompts) == 3, "three prompts are required")
@@ -188,51 +192,52 @@ def main() -> None:
                 if args.profile:
                     env["LLAMA_SPEC_PROFILE"] = "1"
             server_log = args.log.with_suffix(".server.log" if measured else ".warmup.log")
-            with server_log.open("w") as output:
-                proc = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT, env=env)
-                try:
-                    require(bench.wait_health(300), "server did not become healthy")
-                    if measured:
-                        require(args.assert_impl in server_log.read_text(), "MTP implementation assertion failed before requests")
-                    request_ids = []
-                    rows = []
-                    responses = []
-                    for number in range(256 if measured else 1):
-                        prompt = prompts[(number // args.repeats) % len(prompts)]
-                        response = bench.post_json("/v1/chat/completions", {"messages": prompt["messages"],
-                            "max_tokens": prompt.get("n_predict", 256), "temperature": 0, "seed": 42, "cache_prompt": False})
-                        if not measured:
+            # Shared launcher: records descendant ownership so cleanup can drain the server tree.
+            server_log.unlink(missing_ok=True)
+            proc = distribution.start_server(bench, command, env, server_log)
+            try:
+                require(bench.wait_health(300), "server did not become healthy")
+                if measured:
+                    require(args.assert_impl in server_log.read_text(), "MTP implementation assertion failed before requests")
+                request_ids = []
+                rows = []
+                responses = []
+                for number in range(256 if measured else 1):
+                    prompt = prompts[(number // args.repeats) % len(prompts)]
+                    response = bench.post_json("/v1/chat/completions", {"messages": prompt["messages"],
+                        "max_tokens": prompt.get("n_predict", 256), "temperature": 0, "seed": 42, "cache_prompt": False})
+                    if not measured:
+                        break
+                    # The server finishes the shared phase just after publishing its response.
+                    deadline = time.monotonic() + 10
+                    while True:
+                        try:
+                            latest = read_rows(args.log)
+                            validate_rows(latest, server_log.read_text())
+                            request_id = reconcile(latest[len(rows):], response)
                             break
-                        # The server finishes the shared phase just after publishing its response.
-                        deadline = time.monotonic() + 10
-                        while True:
-                            try:
-                                latest = read_rows(args.log)
-                                validate_rows(latest, server_log.read_text())
-                                request_id = reconcile(latest[len(rows):], response)
-                                break
-                            except (ValueError, json.JSONDecodeError):
-                                if time.monotonic() >= deadline:
-                                    raise
-                                time.sleep(.02)
-                        require(request_id not in request_ids, "server reused a request identity")
-                        request_ids.append(request_id)
-                        rows = latest
-                        responses.append({"client_request": number + 1, "request_id": request_id, "response": response,
-                                          "reconciliation": number < 6})
-                        args.log.with_suffix(".responses.json").write_text(json.dumps(responses))
-                        counts = validate_rows(rows, server_log.read_text())
-                        if number >= 5 and (not args.profile or min(counts[k] for k in ("draft_phases", "verify_phases", "sequence_cycles")) >= args.min_profile_cycles):
-                            break
-                    else:
-                        raise ValueError("profile floor was not reached in 256 requests")
-                    if measured:
-                        require(len(request_ids) >= 6, "six reconciliation requests did not complete")
-                        if args.profile:
-                            validate_profile(rows, server_log.read_text(), args.min_profile_cycles)
-                        print(json.dumps({k: v for k, v in counts.items() if k != "phases"}, sort_keys=True))
-                finally:
-                    bench.stop_server(proc)
+                        except (ValueError, json.JSONDecodeError):
+                            if time.monotonic() >= deadline:
+                                raise
+                            time.sleep(.02)
+                    require(request_id not in request_ids, "server reused a request identity")
+                    request_ids.append(request_id)
+                    rows = latest
+                    responses.append({"client_request": number + 1, "request_id": request_id, "response": response,
+                                      "reconciliation": number < 6})
+                    args.log.with_suffix(".responses.json").write_text(json.dumps(responses))
+                    counts = validate_rows(rows, server_log.read_text())
+                    if number >= 5 and (not args.profile or min(counts[k] for k in ("draft_phases", "verify_phases", "sequence_cycles")) >= args.min_profile_cycles):
+                        break
+                else:
+                    raise ValueError("profile floor was not reached in 256 requests")
+                if measured:
+                    require(len(request_ids) >= 6, "six reconciliation requests did not complete")
+                    if args.profile:
+                        validate_profile(rows, server_log.read_text(), args.min_profile_cycles)
+                    print(json.dumps({k: v for k, v in counts.items() if k != "phases"}, sort_keys=True))
+            finally:
+                distribution.stop_server(bench, proc, {})
             if not measured:
                 require("spec_cycle_start:" not in server_log.read_text(), "disabled warmup recorded cycles")
                 current = args.log.stat() if args.log.exists() else None
