@@ -121,8 +121,8 @@ that cannot be read back (AMX or repacked CPU weights).
 
 ## Memory
 
-Pack tensors are registered with the model's buffers, also in the memory-fit
-pass, so `--fit` places layers with the pack bytes included. Allocation is all
+`--fit` counts pack weights and maps only if the device supports the same
+single-token and 512-token `MUL_MAT_ID` probes as the real load. Allocation is all
 or nothing per device; a failure logs the requested size, the device's reported
 free memory and the slot count that would fit, and leaves that device's layers
 unpacked. Some backends report free memory equal to total (SYCL without Level
