@@ -816,6 +816,13 @@ static int run_trace(common_params & params, trace_state & ts, const std::vector
                 __func__, ts.hid_n, max_mib, params.moe_trace_hidden_out.c_str());
     }
 
+    // like a server, the sampler's history (repeat, presence, frequency and DRY penalties) starts
+    // with the prompt. Accepted before the prompt is decoded: with --backend-sampling the context
+    // samples the first token during that decode, with the history it has then
+    for (llama_token t : tokens) {
+        common_sampler_accept(smpl, t, false);
+    }
+
     // one ubatch per decode call keeps the position of every captured row exact
     const int32_t n_chunk = std::max(1, (int32_t) std::min(llama_n_batch(lctx), llama_n_ubatch(lctx)));
     bool decode_ok = true;
@@ -834,11 +841,7 @@ static int run_trace(common_params & params, trace_state & ts, const std::vector
     }
 
     // the continuation is sampled with the command-line sampling flags so that
-    // the routing follows the generated tokens a server would see; like a server, the
-    // sampler's history (repeat, presence, frequency and DRY penalties) starts with the prompt
-    for (llama_token t : tokens) {
-        common_sampler_accept(smpl, t, false);
-    }
+    // the routing follows the generated tokens a server would see
     ts.prefill = false;
     ts.n_eval  = 1;
     common_batch batch(lctx);

@@ -303,6 +303,23 @@ cmp -s <(grep -v '^#' "$work_dir/bs0.csv") <(grep -v '^#' "$work_dir/bs1.csv") \
     || fail "a --backend-sampling trace replayed with its recorded seed $seed routed differently"
 printf 'ok: the recorded seed reproduces every sampler\n'
 
+# the penalty history starts with the prompt on either sampler: the backend samples the first token
+# during the prompt decode, so the prompt must be accepted before it. Greedy under a presence
+# penalty, so the two samplers must pick the same tokens ("two" repeats itself on this fixture)
+for pr in "two" "one" "The cat sat on the mat"; do
+    for mode in cpu backend; do
+        extra=""
+        [ "$mode" = backend ] && extra="--backend-sampling"
+        # shellcheck disable=SC2086
+        "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "$pr" -n 4 -c 64 --temp 0 --presence-penalty 50 -dev none \
+            $extra -o "$work_dir/hist-$mode.csv" > "$work_dir/hist.log" 2>&1 \
+            || fail "$mode penalty-history trace failed: $(tail -n 2 "$work_dir/hist.log")"
+    done
+    cmp -s <(grep -v '^#' "$work_dir/hist-cpu.csv") <(grep -v '^#' "$work_dir/hist-backend.csv") \
+        || fail "--backend-sampling routed '$pr' differently: its penalties did not see the prompt"
+done
+printf 'ok: backend sampling penalizes the prompt\n'
+
 # the header identifies the prompt: equal token counts, different tokens, different identities
 for p in a b a2; do
     case "$p" in b) text="four five six" ;; *) text="one two three" ;; esac
