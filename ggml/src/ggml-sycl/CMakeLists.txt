@@ -10,6 +10,10 @@ endif()
 # thanks ggml backends talking only through C API, we can freely build one backend with it's own compiler
 # so this branch does exactly that: we build this backend as externalproject, an existing pattern from hexagon backend
 if (GGML_SYCL_SEPARATE_BUILD)
+    if (CMAKE_GENERATOR MATCHES "^Visual Studio")
+        # Visual Studio inherits the parent toolset and ignores the nested CMAKE_CXX_COMPILER.
+        message(FATAL_ERROR "GGML_SYCL_SEPARATE_BUILD does not support Visual Studio generators, use -G Ninja")
+    endif()
     if (NOT GGML_BACKEND_DL)
         # only tested with shared libraries
         message(FATAL_ERROR "GGML_SYCL_SEPARATE_BUILD requires GGML_BACKEND_DL")
@@ -44,8 +48,20 @@ if (GGML_SYCL_SEPARATE_BUILD)
         endif()
     endforeach()
 
+    get_property(sycl_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if (sycl_multi_config)
+        string(REPLACE ";" "|" sycl_configs "${CMAKE_CONFIGURATION_TYPES}")
+        list(APPEND sycl_args "-DCMAKE_CONFIGURATION_TYPES=${sycl_configs}")
+        set(sycl_cfg_arg --config $<CONFIG>)
+        set(sycl_cfg_dir $<CONFIG>/)
+    endif()
     set(sycl_lib ${CMAKE_SHARED_MODULE_PREFIX}ggml-sycl${CMAKE_SHARED_MODULE_SUFFIX})
-    set(sycl_out ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${sycl_lib})
+    set(sycl_out ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${sycl_cfg_dir}${sycl_lib})
+    set(sycl_byproducts ${sycl_out})
+    if (sycl_multi_config AND CMAKE_VERSION VERSION_LESS 3.20)
+        # Older CMake cannot expand generator expressions in BYPRODUCTS.
+        set(sycl_byproducts "")
+    endif()
 
     # ggml is not built standalone here, so use a wrapper project
     set(sycl_src ${CMAKE_CURRENT_BINARY_DIR}/nested-src)
@@ -58,11 +74,12 @@ if (GGML_SYCL_SEPARATE_BUILD)
     ExternalProject_Add(ggml-sycl
         SOURCE_DIR ${sycl_src}
         BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/nested
+        LIST_SEPARATOR |
         CMAKE_ARGS ${sycl_args}
-        BUILD_COMMAND ${CMAKE_COMMAND} --build . --target ggml-sycl
+        BUILD_COMMAND ${CMAKE_COMMAND} --build . ${sycl_cfg_arg} --target ggml-sycl
         BUILD_ALWAYS ON
-        BUILD_BYPRODUCTS ${sycl_out}
-        INSTALL_COMMAND ${CMAKE_COMMAND} -E copy_if_different <BINARY_DIR>/bin/${sycl_lib} ${sycl_out})
+        BUILD_BYPRODUCTS ${sycl_byproducts}
+        INSTALL_COMMAND ${CMAKE_COMMAND} -E copy_if_different <BINARY_DIR>/bin/${sycl_cfg_dir}${sycl_lib} ${sycl_out})
     add_dependencies(ggml ggml-sycl)
 
     if (GGML_BACKEND_DIR)
