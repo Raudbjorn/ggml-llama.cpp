@@ -1,5 +1,9 @@
 # Plan set: adopt Kmic-68/llama.cpp findings
 
+For the separate RaymondHuang210129 source and its own readiness criteria, see
+[Adaptive KV fork: future adoption](raymond-adaptive-kv-adoption.md).
+The Kmic-68 provenance and requirements below apply only to this plan set.
+
 Source of findings: `Kmic-68/llama.cpp`, branch `p100-optimizations` at tip
 `ae35056eba07a52dc85c91b035170013d5e46220`, compared at merge base
 `f46bc30cb6a7f68a67e34a00061e20a4ad1eff43`. The twelve plans select findings
@@ -11,6 +15,8 @@ CUDA/Pascal-SASS-only work (`fattn-gemm`, `gemm-fold`,
 Each included finding belongs to exactly one plan. Thresholds and defaults from
 the P100 source are evidence, not A770 defaults; each A770 value must be derived
 and recorded by the plan that consumes it.
+
+Execution outcome: [2026-10-11 campaign ledger](../research/kmic68-campaign-outcomes-2026-10-11.md) records all twelve dispositions, final verification, retained evidence and unresolved prerequisites.
 
 ## EARS contract
 
@@ -103,3 +109,24 @@ independently executable document once its named dependencies are complete.
 - Every recorded A770 result names the kernel driver, complete command, build,
   model, repetition count, and observed output. A plan may not copy a P100
   threshold as an A770 default.
+
+## Parallel implementation contract
+
+Start from `2f623c6607c078d1069dac23e9d8af9cb146e771` on
+`codex/kmic68-integration`, with at most three agents in exclusively owned
+worktrees. The coordinator integrates logical changes serially. All dependency
+and acceptance gates remain mandatory; blocked/rejected work is recorded.
+
+- P04 owns proposal identity. P06 attaches single-use distributions. P10 trims
+  finalized tokens/distributions together, preserving attempted diagnostics.
+  P06 sampled tokens remain distinct from P10 top-1 confidence.
+- Integrate P09 before P12. Padded microbatches use materialized masks.
+- Preserve stable public batch/context and backend-vtable layouts, using
+  internal/opaque state and additive experimental entry points.
+- Complete or record P11's outcome before integrating P12 VEC changes; blocked
+  P03/P11 work is not a hard P12 dependency.
+- Calibrate P10 against final binaries and matching sampling/acceptance settings.
+- Serialize GPU runs with the shared lock. Restore initial service state;
+  initially inactive services remain inactive.
+- Exact Qwen4Exp weights remain required for real MTP campaigns. Other
+  architectures and synthetic tests do not replace that evidence.

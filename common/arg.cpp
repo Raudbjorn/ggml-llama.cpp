@@ -4664,14 +4664,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
-        string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
-                      "the target verify by rejection sampling (default: %s)",
-                      params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
+        "how the draft is sampled: only greedy (argmax) is supported; for sampled MTP drafts verified "
+        "against their recorded distribution set LLAMA_SPEC_SAMPLE_TEMP (default: greedy)",
         [](common_params & params, const std::string & value) {
             if (value == "greedy") {
                 params.speculative.draft.probabilistic = false;
             } else if (value == "probabilistic") {
-                params.speculative.draft.probabilistic = true;
+                // the verifier consumes proposal-bound distributions, not the draft's result_q rows
+                throw std::invalid_argument("probabilistic draft sampling with rejection verification is not supported; "
+                                            "set LLAMA_SPEC_SAMPLE_TEMP for sampled MTP drafts (see docs/features/speculative.md)");
             } else {
                 throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic");
             }
