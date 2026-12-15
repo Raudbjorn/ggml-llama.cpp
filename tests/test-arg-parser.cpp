@@ -17,12 +17,23 @@
 #undef NDEBUG
 #include <cassert>
 
-
 static void test_device_report_schema() {
     const auto report = common_json::parse(common_available_devices_report());
     assert(report.is_object());
     assert(report.at("schema_version").get<int>() == 1);
     assert(report.at("devices").is_array());
+    for (const auto & device : report.at("devices")) {
+        assert(device.at("capabilities").at("async").is_boolean());
+        const auto & memory = device.at("memory");
+        if (memory.at("status") == "failure") {
+            // Unavailable memory must be distinguishable from zero free bytes.
+            assert(memory.at("free_bytes").is_null());
+            assert(memory.at("total_bytes").is_null());
+        } else {
+            assert(memory.at("free_bytes").is_number_integer());
+            assert(memory.at("total_bytes").is_number_integer());
+        }
+    }
 }
 
 static void test(void) {
