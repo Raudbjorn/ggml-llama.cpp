@@ -298,6 +298,7 @@ template <typename block_q_t>
 static void fused_dequant_gemm_tile(
     const block_q_t * __restrict__ x,
     const sycl::half * __restrict__ packed_b,
+    const float * __restrict__ row_scales,
     float * __restrict__ dst,
     const int M, const int Npad, const int K, const int ldd,
     const int b0, const int n0, const int n1,
@@ -390,7 +391,7 @@ static void fused_dequant_gemm_tile(
             for (int s = 0; s < FG_KSPLIT; ++s) {
                 sum += tile_c[s * FG_SG_ROWS * FG_BN + r * FG_BN + c];
             }
-            dst[(size_t) n * ldd + m] = sum;
+            dst[(size_t) n * ldd + m] = row_scales ? sum * row_scales[n] : sum;
         }
     }
 }
@@ -406,7 +407,7 @@ static void fused_dequant_gemm(
     sycl::local_accessor<float, 1> tile_c,
     const sycl::nd_item<2> & item) {
     const int n0 = item.get_group(0) * FG_BN;
-    fused_dequant_gemm_tile<block_q_t>(x, packed_b, dst, M, Npad, K, ldd, n0, n0, N, tile_a, tile_c, item);
+    fused_dequant_gemm_tile<block_q_t>(x, packed_b, nullptr, dst, M, Npad, K, ldd, n0, n0, N, tile_a, tile_c, item);
 }
 
 // grouped: work-group (t, mt) is tile t of the schedule; its B columns sit at t * FG_BN
@@ -417,6 +418,7 @@ static void grouped_dequant_gemm(
     const size_t expert_stride,
     const ggml_sycl_gg_tile * __restrict__ tiles,
     const sycl::half * __restrict__ packed_b,
+    const float * __restrict__ row_scales,
     float * __restrict__ dst,
     const int M, const int Npad, const int K,
     sycl::local_accessor<sycl::half, 1> tile_a,
@@ -425,7 +427,8 @@ static void grouped_dequant_gemm(
     const int t = item.get_group(0);
     const ggml_sycl_gg_tile tile = tiles[t];
     const block_q_t * x = (const block_q_t *) (src0_base + (size_t) tile.expert * expert_stride);
-    fused_dequant_gemm_tile<block_q_t>(x, packed_b, dst, M, Npad, K, M, t * FG_BN, tile.n0, tile.n1, tile_a, tile_c, item);
+    fused_dequant_gemm_tile<block_q_t>(x, packed_b, row_scales, dst, M, Npad, K, M, t * FG_BN, tile.n0, tile.n1,
+                                       tile_a, tile_c, item);
 }
 
 template <typename block_q_t>
@@ -446,7 +449,8 @@ static void fused_dequant_gemm_launch(const void * src0, const sycl::half * pack
 
 template <typename block_q_t>
 static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t expert_stride,
-                                        const ggml_sycl_gg_tile * tiles_ptr, const sycl::half * packed, float * dst,
+                                        const ggml_sycl_gg_tile * tiles_ptr, const sycl::half * packed,
+                                        const float * row_scales, float * dst,
                                         const int M, const int Npad, const int K, const int64_t n_tiles,
                                         const int64_t groups_m, dpct::queue_ptr stream) {
     stream->submit([&](sycl::handler & cgh) {
@@ -455,7 +459,7 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(n_tiles, groups_m * FG_WG_SIZE), sycl::range<2>(1, FG_WG_SIZE)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                grouped_dequant_gemm<block_q_t>(src0_dd, expert_stride, tiles_ptr, packed, dst, M, Npad, K,
+                grouped_dequant_gemm<block_q_t>(src0_dd, expert_stride, tiles_ptr, packed, row_scales, dst, M, Npad, K,
                                                 tile_a, tile_c, item);
             });
     });
@@ -463,21 +467,35 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
 
 // src1 f32 rows -> VNNI packed [K/2][n_tiles*FG_BN][2], tile t holds its rows [n0, n1) at columns
 // t*FG_BN.., zero past n1. The column runs fastest so a sub-group writes one contiguous run.
-static void grouped_gemm_pack_b(const float * y, sycl::half * packed, const ggml_sycl_gg_tile * tiles, int Npad, int K,
-                                dpct::queue_ptr stream) {
+static void grouped_gemm_pack_b(const float * y, sycl::half * packed, float * row_scales,
+                                const ggml_sycl_gg_tile * tiles, int Npad, int K, size_t rows, dpct::queue_ptr stream) {
+    // Only scale rows that exceed FP16 range. Restore their magnitude after the FP32 K reduction.
+    stream->parallel_for(sycl::nd_range<1>(rows * FG_WG_SIZE, FG_WG_SIZE), [=](sycl::nd_item<1> item) {
+        const size_t row = item.get_group(0);
+        float amax = 0.0f;
+        for (size_t k = item.get_local_id(0); k < (size_t) K; k += FG_WG_SIZE) {
+            amax = sycl::fmax(amax, sycl::fabs(y[row * K + k]));
+        }
+        amax = sycl::reduce_over_group(item.get_group(), amax, sycl::maximum<float>());
+        if (item.get_local_id(0) == 0) {
+            row_scales[row] = sycl::fmax(1.0f, amax / 65504.0f);
+        }
+    });
+
     const int kpairs = K / 2;
     stream->parallel_for(sycl::range<1>((size_t) Npad * kpairs), [=](sycl::id<1> id) {
         const size_t idx = id[0];
         const int    kp  = idx / Npad;
         const int    n   = idx - (size_t) kp * Npad;
         const ggml_sycl_gg_tile tile = tiles[n / FG_BN];
-        const int    row = tile.n0 + n % FG_BN;
+        const int64_t row = (int64_t) tile.n0 + n % FG_BN;
         sycl::half v0 = (sycl::half) 0.0f;
         sycl::half v1 = (sycl::half) 0.0f;
         if (row < tile.n1) {
             const float * src = y + (size_t) row * K + 2 * kp;
-            v0 = (sycl::half) src[0];
-            v1 = (sycl::half) src[1];
+            const float scale = row_scales[row];
+            v0 = (sycl::half) (src[0] / scale);
+            v1 = (sycl::half) (src[1] / scale);
         }
         sycl::half * out = packed + ((size_t) kp * Npad + n) * 2;
         out[0] = v0;
@@ -604,47 +622,48 @@ bool ggml_sycl_grouped_dequant_gemm_f16(ggml_type src0_type, const void * src0_b
     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_gg_tile))));
 
     ggml_sycl_pool_alloc<sycl::half> packed_b(pool, capacity);
-    grouped_gemm_pack_b(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, stream);
+    ggml_sycl_pool_alloc<float> scales(pool, total_rows);
+    grouped_gemm_pack_b(src1, packed_b.get(), scales.get(), tiles_dev.get(), Npad, (int) K, total_rows, stream);
 
     const sycl::half *       packed    = packed_b.get();
     const ggml_sycl_gg_tile * tiles_ptr = tiles_dev.get();
     const char *             src0_dd   = (const char *) src0_base;
     switch (src0_type) {
         case GGML_TYPE_IQ4_NL:
-            grouped_dequant_gemm_launch<block_iq4_nl>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                      (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq4_nl>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                      (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ3_S:
-            grouped_dequant_gemm_launch<block_iq3_s>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                     (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq3_s>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                     (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ4_XS:
-            grouped_dequant_gemm_launch<block_iq4_xs>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq4_xs>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                      (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ3_XXS:
-            grouped_dequant_gemm_launch<block_iq3_xxs>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq3_xxs>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                       (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ2_XXS:
-            grouped_dequant_gemm_launch<block_iq2_xxs>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq2_xxs>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                       (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ2_XS:
-            grouped_dequant_gemm_launch<block_iq2_xs>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq2_xs>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                      (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ2_S:
-            grouped_dequant_gemm_launch<block_iq2_s>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq2_s>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                     (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ1_S:
-            grouped_dequant_gemm_launch<block_iq1_s>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq1_s>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                     (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         case GGML_TYPE_IQ1_M:
-            grouped_dequant_gemm_launch<block_iq1_m>(src0_dd, expert_stride, tiles_ptr, packed, dst, (int) M, Npad,
-                                                    (int) K, n_tiles, groups_m, stream);
+            grouped_dequant_gemm_launch<block_iq1_m>(src0_dd, expert_stride, tiles_ptr, packed, scales.get(), dst,
+                                                     (int) M, Npad, (int) K, n_tiles, groups_m, stream);
             break;
         default:
             return false;
