@@ -847,6 +847,7 @@ static void test(void) {
     assert(params.cpuparams.n_threads == 1010);
 #endif // _WIN32
 
+#if LLAMA_DOWNLOAD_ENABLED
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";
     const char * BAD_URL  = "http://ggml.ai/404";
@@ -878,6 +879,15 @@ static void test(void) {
         }
     }
 
+#else
+    printf("test-arg-parser: test disabled download functions\n\n");
+    try {
+        common_remote_get_content("http://ggml.ai/", {});
+        assert(false && "disabled download should throw an error");
+    } catch (const std::runtime_error & e) {
+        assert(std::string(e.what()).find("LLAMA_DOWNLOAD=OFF") != std::string::npos);
+    }
+#endif
     printf("test-arg-parser: all tests OK\n\n");
 }
 

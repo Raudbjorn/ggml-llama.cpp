@@ -415,6 +415,7 @@ llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MO
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+target_compile_definitions(test-arg-parser PRIVATE LLAMA_DOWNLOAD_ENABLED=$<BOOL:${LLAMA_DOWNLOAD}>)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
 if (TARGET cpp-httplib)
     llama_build_and_test(test-model-resolution.cpp LABEL behavior)
