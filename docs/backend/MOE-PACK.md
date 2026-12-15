@@ -115,8 +115,9 @@ fine-tune; quantizations of one checkpoint share it), an `# adapters=` line othe
 than `none` (a LoRA adapter or control vector routes differently, and the
 loader cannot check that the context applies it: trace without them), sessions
 whose header lines disagree, a layer the model does not have, or an expert id outside a
-layer's range. The `--fit` pass loads no weights, so it cannot check the router
-fingerprint.
+layer's range. The router fingerprint is read from the model files, so the
+`--fit` pass checks it too, and so does a model whose routers sit in a buffer
+that cannot be read back (AMX or repacked CPU weights).
 
 ## Memory
 

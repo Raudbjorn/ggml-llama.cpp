@@ -988,6 +988,19 @@ struct llama_model {
     std::vector<llama_moe_pack_layer> moe_packs;
     int32_t n_moe_pack_layers = 0;
 
+    // where each MoE layer's router (ffn_gate_inp) lies in the model files: the router
+    // fingerprint hashes those bytes, which no buffer type changes (AMX and repacked CPU
+    // weights cannot be read back)
+    struct router_source {
+        int64_t     layer;
+        ggml_type   type;
+        int64_t     ne[GGML_MAX_DIMS];
+        std::string path;
+        size_t      offs;
+        size_t      nbytes;
+    };
+    std::vector<router_source> router_sources;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models

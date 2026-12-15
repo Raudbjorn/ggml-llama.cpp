@@ -1907,6 +1907,30 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
+// where each MoE layer's router lies in the model files (the shard that holds it)
+static std::vector<llama_model::router_source> moe_router_sources(const std::vector<llama_layer> & layers,
+                                                                  const llama_model_loader & ml) {
+    std::vector<llama_model::router_source> srcs;
+    for (size_t il = 0; il < layers.size(); il++) {
+        const ggml_tensor * t = layers[il].ffn_gate_inp;
+        const auto * w = t ? ml.get_weight(ggml_get_name(t)) : nullptr;
+        if (w == nullptr) {
+            continue;
+        }
+        llama_model::router_source src;
+        src.layer  = (int64_t) il;
+        src.type   = t->type;
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            src.ne[i] = t->ne[i];
+        }
+        src.path   = ml.files.at(w->idx)->path();
+        src.offs   = w->offs;
+        src.nbytes = ggml_nbytes(t);
+        srcs.push_back(std::move(src));
+    }
+    return srcs;
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2211,6 +2235,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    router_sources = moe_router_sources(layers, ml);
     if (ml.no_alloc) {
         init_moe_packs(ml);
         return true;
@@ -2266,10 +2291,11 @@ struct moe_pack_profile {
 // FNV-1a over each MoE layer's router (ffn_gate_inp): its layer, type, shape and every byte, so
 // that any changed or permuted expert row changes it. Models whose routers differ number their
 // experts differently, so a trace of one does not describe the other; quantizing keeps the router
-// (llama-quant does not quantize ffn_gate_inp). Reads every router once: tens of MB for a 30B
-// MoE, a few hundred for the largest. 0 when the model has no router or its weights are not
-// loaded (no_alloc).
-static uint64_t moe_router_fingerprint(const std::vector<llama_layer> & layers) {
+// (llama-quant does not quantize ffn_gate_inp). The bytes come from the model files, as the
+// loader recorded them: a buffer may hold a router it cannot read back (AMX, repacked CPU
+// weights), and the files serve a no_alloc model too. Reads every router once: tens of MB for a
+// 30B MoE, a few hundred for the largest. 0 when the model has no router or a file read fails.
+static uint64_t moe_router_fingerprint(const std::vector<llama_model::router_source> & srcs) {
     uint64_t h = 0xcbf29ce484222325ull;
     const auto mix = [&h](const uint8_t * p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -2283,25 +2309,32 @@ static uint64_t moe_router_fingerprint(const std::vector<llama_layer> & layers) 
         }
         mix(le, sizeof(le));
     };
-    bool any = false;
-    std::vector<uint8_t> data;
-    for (size_t il = 0; il < layers.size(); il++) {
-        const ggml_tensor * t = layers[il].ffn_gate_inp;
-        if (t == nullptr) {
-            continue;
-        }
-        if (t->buffer == nullptr || t->data == nullptr) {
-            return 0; // no_alloc: a buffer with no memory behind it
-        }
-        for (const int64_t v : { (int64_t) il, (int64_t) t->type, t->ne[0], t->ne[1], t->ne[2], t->ne[3] }) {
-            mix_i64(v);
-        }
-        data.resize(ggml_nbytes(t));
-        ggml_backend_tensor_get(t, data.data(), 0, data.size());
-        mix(data.data(), data.size());
-        any = true;
+    if (srcs.empty()) {
+        return 0;
     }
-    return any ? h : 0;
+    try {
+        std::unique_ptr<llama_file> file;
+        std::vector<uint8_t> buf(1 << 20);
+        for (const auto & src : srcs) {
+            for (const int64_t v : { src.layer, (int64_t) src.type, src.ne[0], src.ne[1], src.ne[2], src.ne[3] }) {
+                mix_i64(v);
+            }
+            if (!file || src.path != file->path()) {
+                file = std::make_unique<llama_file>(src.path.c_str(), "rb");
+            }
+            file->seek(src.offs, SEEK_SET);
+            for (size_t done = 0; done < src.nbytes; ) {
+                const size_t n = std::min(buf.size(), src.nbytes - done);
+                file->read_raw(buf.data(), n);
+                mix(buf.data(), n);
+                done += n;
+            }
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: cannot read the routers from the model files: %s\n", __func__, e.what());
+        return 0;
+    }
+    return h;
 }
 
 // whole-field decimal integer; rejects empty fields, signs other than a leading
@@ -2550,7 +2583,7 @@ void llama_model_base::init_moe_packs(llama_model_loader & ml) {
     }
     // a fine-tune or another checkpoint of the same shapes routes to other experts
     if (prof.router != 0) {
-        const uint64_t router = moe_router_fingerprint(layers);
+        const uint64_t router = moe_router_fingerprint(router_sources);
         if (router != 0 && router != prof.router) {
             LLAMA_LOG_ERROR("%s: profile '%s' was traced on another model (router fingerprint %016llx, this model %016llx)"
                     " - packs disabled\n", __func__, path, (unsigned long long) prof.router, (unsigned long long) router);
@@ -4969,7 +5002,7 @@ int32_t llama_model_n_moe_pack_layers(const struct llama_model * model) {
 }
 
 uint64_t llama_model_router_fingerprint(const struct llama_model * model) {
-    return model ? moe_router_fingerprint(model->layers) : 0;
+    return model ? moe_router_fingerprint(model->router_sources) : 0;
 }
 
 ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i) {

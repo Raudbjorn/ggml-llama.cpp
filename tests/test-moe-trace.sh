@@ -518,6 +518,45 @@ PY
     fp_w=$(fp "$work_dir/wide/qwen3moe-moe.csv")
     [ -n "$fp_w" ] && [ "$fp_w" != "$(fp "$work_dir/wide/row1.csv")" ] \
         || fail "a changed router row kept router fingerprint $fp_w"
+    # the fingerprint reads the model files: an F16 router over a multiple of 32 experts sits
+    # in an AMX buffer on a CPU that has AMX, and such a buffer cannot be read back
+    "$python_bin" - "$(dirname "$0")/../gguf-py" "$work_dir/wide/qwen3moe-moe.gguf" "$work_dir/wide/f16.gguf" <<'PY' \
+        || fail "could not write the F16-router fixture"
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import gguf
+src = gguf.GGUFReader(sys.argv[2])
+arch = src.fields[gguf.Keys.General.ARCHITECTURE].contents()
+dst = gguf.GGUFWriter(sys.argv[3], arch=arch, endianess=src.endianess)
+for field in src.fields.values():
+    if field.name == gguf.Keys.General.ARCHITECTURE or field.name.startswith("GGUF."):
+        continue
+    vtype = field.types[0]
+    stype = field.types[-1] if vtype == gguf.GGUFValueType.ARRAY else None
+    dst.add_key_value(field.name, field.contents(), vtype, sub_type=stype)
+tensors = []
+for t in src.tensors:
+    data, ttype = t.data, t.tensor_type
+    if t.name.endswith("ffn_gate_inp.weight"):
+        data, ttype = data.astype(np.float16), gguf.GGMLQuantizationType.F16
+    dst.add_tensor_info(t.name, data.shape, data.dtype, data.nbytes, ttype)
+    tensors.append((data, ttype))
+dst.write_header_to_file()
+dst.write_kv_data_to_file()
+dst.write_ti_data_to_file()
+for data, ttype in tensors:
+    dst.write_tensor_data(data, tensor_endianess=src.endianess, raw_dtype=ttype)
+dst.close()
+PY
+    "$trace_bin" -m "$work_dir/wide/f16.gguf" -p "hello" -n 1 -c 64 -lv 4 -o "$work_dir/wide/f16.csv" \
+        > "$work_dir/wide/f16.log" 2>&1 \
+        || fail "tracing the F16-router fixture failed: $(tail -n 2 "$work_dir/wide/f16.log")"
+    fp_h=$(fp "$work_dir/wide/f16.csv")
+    { [ -n "$fp_h" ] && [ "$fp_h" != "$fp_w" ]; } || fail "the F16 routers got router fingerprint '$fp_h'"
+    if grep -q "AMX model buffer size" "$work_dir/wide/f16.log"; then
+        printf 'ok: router fingerprint of F16 routers in an AMX buffer\n'
+    fi
 else
     printf 'skip: one changed router row (no numpy)\n'
 fi

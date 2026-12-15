@@ -21,8 +21,9 @@ tools/moe-trace/simulate.py eval.csv --profile work.csv --budgets 0.125,0.25
 Lines starting with `#` carry provenance: tool version, a per-run `session`
 id, model path/description/size, architecture, `n_layer`, the router
 fingerprint (`# router_fingerprint=`, 16 hex digits: FNV-1a over each MoE layer's
-`ffn_gate_inp` type, shape and bytes; quantizations of one checkpoint share it, a
-fine-tune of the same shapes does not), the adapters applied at run time
+`ffn_gate_inp` type, shape and bytes in the model files; quantizations of one
+checkpoint share it, a fine-tune of the same shapes does not), the adapters
+applied at run time
 (`# adapters=`: `none`, or `lora:ID@SCALE` and `cvec:ID@STRENGTH` entries with the
 control vectors' `layers=START-END`, where ID is FNV-1a over the adapter file), `n_expert`,
 `n_expert_used`, prompt length and identity (`# prompt_tokens=COUNT:FNV-1a-64` of the token ids
