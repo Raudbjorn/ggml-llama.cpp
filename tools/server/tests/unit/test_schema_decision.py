@@ -127,6 +127,9 @@ def test_decision_modes():
     res = decide(CONTEXTS[:1], mode="greedy")
     assert res.status_code == 400
     assert '"score" has a median aggregate' in res.body["error"]["message"]
+    retry = decide(CONTEXTS[:1], mode="greedy", schema=no_aggregate)
+    assert retry.status_code == 200
+    assert retry.body["usage"]["cached_tokens"] == 0
     auto = decide(CONTEXTS[:1], mode="auto", tree_max=4)
     assert auto.status_code == 200
     fields = auto.body["results"][0]["fields"]

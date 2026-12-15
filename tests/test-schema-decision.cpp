@@ -807,6 +807,17 @@ static void test_model(const std::string & path) {
         CHECK(!err && again.cache_hit, "%s: second request must reuse the cached prefix", name.c_str());
         compare_with_oracle("tree, cached prefix", o, plan, again, opt, tol);
 
+        // run() can reject a request before decide_batch gets a chance to clean up.
+        const auto invalid = parse_request(common_json::parse(R"({
+            "schema": {"x": {"type": "integer", "minimum": 1, "maximum": 3, "aggregate": "median", "description": "d"}},
+            "contexts": ["test"], "mode": "greedy"
+        })"));
+        CHECK(invalid.ok(), "%s: request setup: %s", name.c_str(), invalid.error.c_str());
+        const auto rejected = run(e, nullptr, false, invalid.value);
+        CHECK(!rejected.ok() && rejected.code == error_code::invalid_request && rejected.error.find("median") != std::string::npos,
+              "%s: expected greedy aggregate rejection: %s", name.c_str(), rejected.error.c_str());
+        CHECK(!e.has_cached_prefix() && engine_seqs_empty(ctx, 0, 16), "%s: prefix kept after request rejection", name.c_str());
+
         opt.allow_cache = false;
         compare_with_oracle("tree, cache off", o, plan, e.decide_plan(plan, opt, err), opt, tol);
         opt.allow_cache = true;

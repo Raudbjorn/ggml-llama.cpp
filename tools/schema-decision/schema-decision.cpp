@@ -1634,21 +1634,25 @@ outcome<request> parse_request(const common_json & body) {
 }
 
 outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool use_jinja, const request & req) {
-    outcome<common_json> out;
+    // Validation and rendering can fail before scoring, and assembly can fail after it.
+    const auto fail = [&eng](error_code code, std::string message) -> outcome<common_json> {
+        if (eng.has_cached_prefix()) {
+            eng.reset();
+        }
+        return { {}, std::move(message), code };
+    };
     const auto t0 = std::chrono::steady_clock::now();
     try {
         // the engine refuses this too, by field index; name the field here
         for (const auto & sp : req.schema.specs) {
             if (req.opt.mode == score_mode::greedy && sp.aggregate != "mode") {
-                out.error = "field \"" + sp.name + "\" has a " + sp.aggregate + " aggregate, which greedy mode cannot score";
-                return out;
+                return fail(error_code::invalid_request,
+                            "field \"" + sp.name + "\" has a " + sp.aggregate + " aggregate, which greedy mode cannot score");
             }
         }
         auto rp = render_prompt(tmpls, use_jinja, req.schema.system_text);
         if (!rp.ok()) {
-            out.error = rp.error;
-            out.code  = rp.code;
-            return out;
+            return fail(rp.code, std::move(rp.error));
         }
         std::vector<std::string> texts;
         for (const auto & c : req.contexts) {
@@ -1659,9 +1663,7 @@ outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool
         failure err;
         const batch_result b = eng.decide_batch(shared, texts, req.schema.inputs, req.opt, err);
         if (err) {
-            out.error = err.message;
-            out.code  = err.code;
-            return out;
+            return fail(err.code, std::move(err.message));
         }
 
         common_json results = common_json::array();
@@ -1669,9 +1671,7 @@ outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool
         for (const auto & item : b.items) {
             auto a = assemble(req.schema, item);
             if (!a.ok()) {
-                out.error = a.error;
-                out.code  = error_code::internal;
-                return out;
+                return fail(error_code::internal, std::move(a.error));
             }
             common_json usage = common_json::object();
             usage["context_tokens"] = item.context_tokens;
@@ -1696,18 +1696,17 @@ outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool
         timings["decodes"]         = b.decodes;
         timings["per_decision_ms"] = total_ms / (double) b.items.size();
 
+        outcome<common_json> out;
         out.value            = common_json::object();
         out.value["object"]  = "decision";
         out.value["mode"]    = mode_name(req.opt.mode);
         out.value["results"] = results;
         out.value["usage"]   = usage;
         out.value["timings"] = timings;
+        return out;
     } catch (const std::exception & e) {
-        out = {};
-        out.error = std::string("unexpected error: ") + e.what();
-        out.code  = error_code::internal;
+        return fail(error_code::internal, std::string("unexpected error: ") + e.what());
     }
-    return out;
 }
 
 } // namespace schema_decision
