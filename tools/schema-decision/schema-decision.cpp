@@ -1450,20 +1450,26 @@ outcome<common_json> assemble(const compiled_schema & cs, const result & r) {
                 }
                 return order.back();
             };
-            double mean = 0;
+            // the mean as an offset from the smallest grid value over the actual probability mass:
+            // the float probabilities sum to 1 only to about 1e-7, which times a raw grid value
+            // near 1e9 moves the mean by whole grid steps
+            const double origin = sp.numbers[order.front()];
+            double mass = 0, offset = 0;
             for (size_t k = 0; k < sp.numbers.size(); ++k) {
-                mean += sp.numbers[k] * fr.probs[k];
+                mass   += fr.probs[k];
+                offset += (sp.numbers[k] - origin) * fr.probs[k];
             }
+            const double mean = mass > 0 ? offset / mass : 0;
             if (sp.aggregate == "median") {
                 idx = quantile(0.5);
             } else if (sp.aggregate == "mean") {
                 idx = 0; // the grid value nearest to the mean
                 for (size_t k = 1; k < sp.numbers.size(); ++k) {
-                    if (std::fabs(sp.numbers[k] - mean) < std::fabs(sp.numbers[idx] - mean)) {
+                    if (std::fabs(sp.numbers[k] - origin - mean) < std::fabs(sp.numbers[idx] - origin - mean)) {
                         idx = (int) k;
                     }
                 }
-                f["mean"] = sp.number_base + mean; // a statistic: rounds to a double
+                f["mean"] = sp.number_base + origin + mean; // a statistic: rounds to a double
             }
             common_json interval = common_json::array();
             interval.push_back(sp.values[quantile(0.1)]);

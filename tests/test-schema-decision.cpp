@@ -266,6 +266,24 @@ static void test_schema() {
         CHECK(a.ok() && a.value.at("decision").at("x").get<long long>() == 9007199254740993LL, "large integer %s: %s", agg,
               a.ok() ? a.value.at("decision").dump().c_str() : a.error.c_str());
     }
+    // the float probabilities sum to 1 only to about 1e-7 (0.1f + 0.8f + 0.1f = 1.0000000149): times
+    // a grid value near 1e9 that is 15 grid steps, so the mean must not weight the raw values
+    {
+        auto cs = compile_text(R"({"x": {"type": "number", "minimum": 1000000000, "maximum": 1000000002, "step": 1, "aggregate": "mean", "description": "d"}})");
+        CHECK(cs.ok(), "large number mean schema: %s", cs.error.c_str());
+        if (cs.ok()) {
+            result r;
+            field_result fr;
+            fr.winner = 0;
+            fr.tree   = true;
+            fr.probs  = { 0.1f, 0.8f, 0.1f };
+            r.fields  = { fr };
+            const auto a = assemble(cs.value, r);
+            CHECK(a.ok() && a.value.at("decision").at("x").get<double>() == 1000000001.0 &&
+                      std::fabs(a.value.at("fields").at("x").at("mean").get<double>() - 1000000001.0) < 1e-3,
+                  "large number mean: %s", a.ok() ? a.value.dump().c_str() : a.error.c_str());
+        }
+    }
     if (g_failures == failures_at_start) {
         printf("ok: schema compiler and request parser\n");
     }
