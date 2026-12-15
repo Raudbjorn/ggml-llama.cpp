@@ -22,13 +22,29 @@ static constexpr int FG_WG_SIZE = FG_KSPLIT * WARP_SIZE;
 static_assert(FG_SG_ROWS == WARP_SIZE, "the A stage maps one lane to one row");
 static_assert(2 * FG_BN == GGML_SYCL_FG_MAX_N, "header gate must match the tile width");
 
-static size_t grouped_gemm_packed_capacity(size_t size) {
+static constexpr size_t grouped_gemm_packed_capacity(size_t K, size_t n_tiles) {
+    // The packed B stride is 2 * Npad in an int. The pool takes a byte count.
+    if (n_tiles == 0 || n_tiles > INT32_MAX / (2 * FG_BN)) {
+        return 0;
+    }
+    const size_t npad = n_tiles * FG_BN;
+    constexpr size_t max_elements = SIZE_MAX / sizeof(sycl::half);
+    if (K > max_elements / npad) {
+        return 0;
+    }
     size_t capacity = 1;
-    while (capacity < size) {
+    while (capacity < K * npad) {
+        if (capacity > max_elements / 2) {
+            return 0;
+        }
         capacity *= 2;
     }
     return capacity;
 }
+
+static_assert(grouped_gemm_packed_capacity(256, 3) == 32768);
+static_assert(grouped_gemm_packed_capacity(256, INT32_MAX / (2 * FG_BN) + 1) == 0);
+static_assert(grouped_gemm_packed_capacity(SIZE_MAX / FG_BN / sizeof(sycl::half), 1) == 0);
 
 static bool fused_gemm_f16_supported(dpct::queue_ptr stream) {
     try {
@@ -577,13 +593,17 @@ bool ggml_sycl_grouped_dequant_gemm_f16(ggml_type src0_type, const void * src0_b
         }
     }
     const int64_t n_tiles  = tiles.size();
+    const size_t capacity = grouped_gemm_packed_capacity(K, n_tiles);
+    if (capacity == 0) {
+        return false;
+    }
     const int64_t groups_m = (M + FG_SG_ROWS - 1) / FG_SG_ROWS;
     const int     Npad     = (int) (n_tiles * FG_BN);
 
     ggml_sycl_pool_alloc<ggml_sycl_gg_tile> tiles_dev(pool, n_tiles);
     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_gg_tile))));
 
-    ggml_sycl_pool_alloc<sycl::half> packed_b(pool, grouped_gemm_packed_capacity((size_t) K * Npad));
+    ggml_sycl_pool_alloc<sycl::half> packed_b(pool, capacity);
     grouped_gemm_pack_b(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, stream);
 
     const sycl::half *       packed    = packed_b.get();
