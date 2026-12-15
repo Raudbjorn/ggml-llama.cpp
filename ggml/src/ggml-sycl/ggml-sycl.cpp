@@ -8456,7 +8456,15 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
     props->name        = ggml_backend_sycl_device_get_name(dev);
     props->description = ggml_backend_sycl_device_get_description(dev);
     props->type        = ggml_backend_sycl_device_get_type(dev);
-    ggml_backend_sycl_device_get_memory(dev, &props->memory_free, &props->memory_total);
+
+    // Keep device capabilities available even when the memory probe fails.
+    const auto status = ggml_backend_sycl_device_memory_status(dev, &props->memory_free, &props->memory_total);
+    if (status == GGML_BACKEND_MEMORY_FAILURE) {
+        props->memory_free = props->memory_total = 0;
+    } else {
+        const auto * ctx = ggml_backend_sycl_device_context_from_device(dev);
+        ggml_sycl_memtrace_report_device("device memory query (dev)", ctx->device, props->memory_free, props->memory_total);
+    }
 
     bool host_buffer = getenv("GGML_SYCL_NO_PINNED") == nullptr;
 #ifdef GGML_SYCL_NO_PEER_COPY
