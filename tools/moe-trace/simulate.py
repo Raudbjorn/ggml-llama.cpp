@@ -542,22 +542,26 @@ def sycl_scratch_bytes(n_in: int, n_out: int) -> int:
 
 def dynamic_pools(tensors: dict[int, list[tuple[str, int]]], layers: Iterable[int], slots: int,
                   n_expert: int, min_slots: int | None = None, shared: bool = True,
-                  scratch: dict[int, list[int]] | None = None) -> dict[tuple[str, int], int]:
+                  scratch: dict[int, list[int]] | None = None,
+                  events: Iterable[list[tuple[int, Step]]] | None = None) -> dict[tuple[str, int], int]:
     """Slabs of each provider pool, one per weight type and expert size; the byte budget holds S
-    experts of every expert tensor. shared (the SYCL provider, ggml-sycl/moe-cache.cpp): the pools
-    take that budget in the order the graph first meets them (layer, then tensor order), each
-    min((left - scratch) / expert size, n_expert) slabs, where scratch (bytes per layer and tensor)
-    is held back as the largest of the plans met so far, the pool's own included. Not shared (the
-    Vulkan provider, ggml-vulkan-moe-cache.cpp): every pool sizes itself from the whole budget. A
-    pool below min_slots is not created: its tensors stay on the CPU and the budget passes on."""
+    experts of every expert tensor of `layers`. shared (the SYCL provider, ggml-sycl/moe-cache.cpp):
+    the pools take that budget in the order the provider creates them, at the first plan it accepts
+    (the replayed events, prompt plans included; without them, layer order), then tensor order,
+    each min((left - scratch) / expert size, n_expert) slabs, where scratch (bytes per layer and
+    tensor) is held back as the largest of the accepted plans met so far, the pool's own included.
+    A pool no event meets is not created. Not shared (the Vulkan provider,
+    ggml-vulkan-moe-cache.cpp): every pool sizes itself from the whole budget. A pool below
+    min_slots is not created: its tensors stay on the CPU and the budget passes on."""
     floor = PROVIDER_POOL_SLOTS_MIN if min_slots is None else min_slots
+    layers = list(layers)
+    left = sum(slots * t[1] for layer in layers for t in tensors[layer])
+    met = sorted(layers) if events is None else list(dict.fromkeys(layer for step in events for layer, _ in step))
     order: list[tuple[str, int]] = []
     reserved: dict[tuple[str, int], int] = {}  # the scratch held back when the pool is created
     held = 0
-    left = 0
-    for layer in sorted(layers):
+    for layer in met:
         for i, t in enumerate(tensors[layer]):
-            left += slots * t[1]
             if shared and scratch:
                 held = max(held, scratch[layer][i])
             if t not in order:
@@ -754,7 +758,7 @@ def main(argv: list[str] | None = None) -> int:
         # it at the creating tensor's n_expert slabs (moe-cache.cpp), whatever the budget
         if trace.tensors:
             pools = dynamic_pools(trace.tensors, decode, slots, n_expert, PROVIDER_POOL_SLOTS_MIN,
-                                  shared=args.provider == "sycl", scratch=scratch)
+                                  shared=args.provider == "sycl", scratch=scratch, events=dyn_events)
             rows.append(("dynamic", sim_dynamic_tensors(dyn_events, trace.tensors, pools, args.hot_uses,
                                                         args.inserts_per_plan, dyn_scored, fill_uses)))
         else:
@@ -778,8 +782,8 @@ def main(argv: list[str] | None = None) -> int:
               "activation transfers, synchronization and compilation")
     print("static-oracle selects residents from the scored trace itself and is optimistic")
     if trace.tensors:
-        budget = ("SYCL provider: the pools share one byte budget in graph order, less the largest device scratch "
-                  "met so far" if args.provider == "sycl"
+        budget = ("SYCL provider: the pools share one byte budget in the order of the first plan each accepts, "
+                  "less the largest device scratch met so far" if args.provider == "sycl"
                   else "Vulkan provider: every pool sizes itself from the whole budget")
         print("dynamic replays each expert tensor as its own plan on the pool of its weight type and size "
               f"({budget}); hit and ins/tok are weighted by bytes")

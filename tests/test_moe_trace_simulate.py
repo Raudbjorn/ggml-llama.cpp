@@ -617,6 +617,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual(hit, "75.0%")
         self.assertIn("Vulkan provider: every pool sizes itself", out)
 
+    def test_sycl_pools_follow_the_first_accepted_plan(self) -> None:
+        # two layers of distinct 100-byte types at n_expert 128, budget 0.25: 64 slabs in all, the
+        # provider's minimum, so only the first pool created gets any. The 10-token prompt plan of
+        # layer 0 exceeds max_batch; layer 1 routes only the output row, so its plan is accepted
+        # first and its pool takes the budget: decode hits layer 1 (warmed by the prompt), never
+        # layer 0. Pools in layer order would give layer 0 the budget (37.5%, 0.50 inserts/token)
+        simulate.PROVIDER_POOL_SLOTS_MIN = self.pool_min
+        text = HEADER.format(sid="o").replace("n_expert=4", "n_expert=128")
+        text += "# n_prompt=10 n_predict=4 n_ctx=64 n_batch=16 n_ubatch=16\n"
+        text += "# expert_tensors=0:q4_K/100\n# expert_tensors=1:q5_K/100\n"
+        text += "".join(f"-{p},0,0,1\n" for p in range(1, 11)) + "-10,1,0,1\n"
+        text += "".join(f"{s},{layer},0,1\n" for s in range(4) for layer in (0, 1))
+        code, out, err = run([write(self.tmp.name, "o.csv", text), "--budgets", "0.25"])
+        self.assertEqual(code, 0, err)
+        line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
+        self.assertEqual(line.split("|")[1].split()[1:3], ["50.0%", "0.00"], out)
+
     def test_sycl_scratch_can_disable_a_pool(self) -> None:
         # n_expert 128 at budget 0.5: 64 slabs of 1000 bytes, exactly the provider's minimum. With the
         # tensor's widths the SYCL replay holds back 2560 bytes of scratch and has no pool; Vulkan
