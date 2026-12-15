@@ -728,6 +728,9 @@ batch_result engine::decide_batch(const std::string & shared_text, const std::ve
         err  = std::string("unexpected error: ") + e.what();
         code = error_code::internal;
     }
+    // a failed request leaves none of the engine's sequences behind, the cached prefix included, as
+    // decide_plan's failures do
+    reset();
     error = { code, err };
     LOG_ERR("%s: %s (contexts %zu, fields %zu, shared %zu bytes)\n", __func__, err.c_str(), contexts.size(),
             inputs.size(), shared_text.size());

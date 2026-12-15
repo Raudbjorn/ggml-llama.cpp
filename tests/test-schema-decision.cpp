@@ -892,9 +892,15 @@ static void test_model(const std::string & path) {
                 big += big;
             }
             const std::vector<std::string> texts = { big, "" };
+            // a failed plan leaves none of the engine's sequences behind, a prefix cached by an earlier
+            // request included (as a failure in decide_plan does)
+            e.decide_plan(plan, opt, err);
+            CHECK(!err && e.has_cached_prefix(), "%s: prefix before a refused plan: %s", name.c_str(), err.message.c_str());
             e.decide_batch("", texts, cs.value.inputs, opt, err);
             CHECK(err.code == error_code::invalid_request && err.message.find("context 0 needs at least") != std::string::npos,
                   "%s: oversized prompt: '%s'", name.c_str(), err.message.c_str());
+            CHECK(!e.has_cached_prefix() && engine_seqs_empty(ctx, 0, 16), "%s: cached prefix kept after a refused plan",
+                  name.c_str());
             int plan_polls = 0;
             opt.should_abort = [&]() { return ++plan_polls > 0; };
             e.decide_batch("", { "" }, cs.value.inputs, opt, err);
