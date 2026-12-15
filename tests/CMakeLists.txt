@@ -553,6 +553,10 @@ if (TARGET gguf-model-data)
 endif()
 
 find_program(LLAMA_TEST_BASH NAMES bash)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LLAMA_TEST_BASH)
+    llama_test_cmd(${LLAMA_TEST_BASH} NAME test-turbo-quality-gate ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-turbo-quality-gate.sh)
+endif()
+
 if (LLAMA_TEST_BASH AND TARGET test-llama-archs AND TARGET test-export-graph-ops)
     add_custom_target(
         test-turbo-attention-architectures
