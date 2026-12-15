@@ -1180,6 +1180,12 @@ outcome<field_spec> make_field(const std::string & name, const std::string & typ
             n = (hi_i - lo_i) / step_i;
         }
         f.type = "number";
+        // aggregates take the offsets from the first grid value in fixed point: near 1e13 a
+        // double's spacing is a fifth of a 0.01 step, so differences of the values distort it
+        double scale = 1;
+        for (int p = 0; p < places; ++p) {
+            scale *= 10;
+        }
         for (long long i = 0; i <= n; ++i) {
             const std::string text = fixed_text(first_i + i * step_i, places, shown);
             const double      back = std::strtod(text.c_str(), nullptr);
@@ -1191,7 +1197,10 @@ outcome<field_spec> make_field(const std::string & name, const std::string & typ
             }
             f.values.push_back(common_json(back));
             f.encoded.push_back(text); // fixed decimals: every value has the same shape
-            f.numbers.push_back(back);
+            f.numbers.push_back((double) (i * step_i) / scale);
+            if (i == 0) {
+                f.number_base = back;
+            }
         }
     } else {
         return bad("supported types are boolean, enum, integer and number");

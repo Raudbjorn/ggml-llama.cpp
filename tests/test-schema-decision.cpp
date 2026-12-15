@@ -22,6 +22,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -282,6 +283,23 @@ static void test_schema() {
             CHECK(a.ok() && a.value.at("decision").at("x").get<double>() == 1000000001.0 &&
                       std::fabs(a.value.at("fields").at("x").at("mean").get<double>() - 1000000001.0) < 1e-3,
                   "large number mean: %s", a.ok() ? a.value.dump().c_str() : a.error.c_str());
+        }
+    }
+    // near 1e13 a double's spacing is about 0.002, so differences of the rounded grid values are off
+    // by a fifth of the 0.01 step: the mean 1e13 + 0.02495 must still select 1e13 + 0.02
+    {
+        auto cs = compile_text(R"({"x": {"type": "number", "minimum": 10000000000000, "maximum": 10000000000000.05, "step": 0.01, "aggregate": "mean", "description": "d"}})");
+        CHECK(cs.ok(), "fine number mean schema: %s", cs.error.c_str());
+        if (cs.ok()) {
+            result r;
+            field_result fr;
+            fr.winner = 0;
+            fr.tree   = true;
+            fr.probs  = { 0.501f, 0.0f, 0.0f, 0.0f, 0.0f, 0.499f };
+            r.fields  = { fr };
+            const auto a = assemble(cs.value, r);
+            CHECK(a.ok() && a.value.at("decision").at("x").get<double>() == std::strtod("10000000000000.02", nullptr),
+                  "fine number mean: %s", a.ok() ? a.value.dump().c_str() : a.error.c_str());
         }
     }
     if (g_failures == failures_at_start) {
