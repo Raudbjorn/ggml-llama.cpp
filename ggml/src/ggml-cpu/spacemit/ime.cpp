@@ -949,33 +949,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS> class tensor_
 };
 
 class tensor_traits_common : public tensor_traits_base {
-    bool work_size(int n_threads, const ggml_tensor * op, size_t & size) override {
-        switch (op->op) {
-            case GGML_OP_FLASH_ATTN_EXT:
-                {
-                    const int     n_tasks = n_threads;
-                    const int64_t neq2    = op->src[0]->ne[2];  // number of query heads
-                    const int64_t DK      = op->src[1]->ne[0];
-                    const int64_t DV      = op->src[2]->ne[0];  // DV
-
-                    // Tiled flash attention scratch (tile sizes defined in common.h)
-                    // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
-                    size_t prefill = sizeof(float) *
-                                     (GGML_FA_TILE_Q * DK + 2 * GGML_FA_TILE_Q * GGML_FA_TILE_KV + GGML_FA_TILE_Q * DV +
-                                      GGML_FA_TILE_KV * DV + GGML_FA_TILE_KV * DK) *
-                                     n_tasks;
-
-                    // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
-                    // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
-                    size_t n_chunks = n_tasks;
-                    size_t decode   = sizeof(float) * (neq2 * n_chunks * (2 + DV) + n_tasks * (DK + 2 * DV));
-
-                    size = MAX(prefill, decode);
-                }
-                return true;
-            default:
-                break;
-        }
+    bool work_size(int, const ggml_tensor *, size_t &) override {
+        // The CPU planner covers both RVV tiles and grouped decode partials.
         return false;
     }
 
