@@ -1,8 +1,12 @@
 #include "ggml.h"
+#include "ggml-cpp.h"
 #include "gguf.h"
 
 #include "build-info.h"
 #include "common.h"
+
+#include "../src/llama-ext.h"
+
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -23,6 +27,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <random>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -63,7 +68,7 @@
 extern char ** environ;
 #endif
 
-#if defined(__linux__)
+#if !defined(_WIN32)
 #include <sys/types.h>
 #include <pwd.h>
 #endif
@@ -276,6 +281,23 @@ int32_t common_cpu_get_num_math() {
                 return result;
             }
         }
+    }
+#elif defined(__riscv) && defined(__linux__)
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    std::string line;
+    int32_t n_a100 = 0;
+    while (std::getline(cpuinfo, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        std::string separator;
+        uint64_t marchid;
+        if (fields >> key >> separator >> std::hex >> marchid &&
+            key == "marchid" && separator == ":" && marchid == UINT64_C(0x8000000041000002)) {
+            ++n_a100;
+        }
+    }
+    if (n_a100 > 0) {
+        return n_a100;
     }
 #elif defined(__powerpc64__) || defined(__powerpc__)
     int32_t smt_factor = 1;
@@ -676,34 +698,6 @@ std::string string_from(const struct llama_context * ctx, const std::vector<llam
     return buf.str();
 }
 
-std::string string_from(const struct llama_context * ctx, const struct llama_batch & batch) {
-    std::stringstream buf;
-
-    buf << "[ ";
-
-    bool first = true;
-    for (int i = 0; i < batch.n_tokens; ++i) {
-        if (!first) {
-            buf << ", ";
-        } else {
-            first = false;
-        }
-
-        auto detokenized = common_token_to_piece(ctx, batch.token[i]);
-
-        buf << "\n"          << std::to_string(i)
-            << ", token '"   << detokenized << "'"
-            << ", pos "      << std::to_string(batch.pos[i])
-            << ", n_seq_id " << std::to_string(batch.n_seq_id[i])
-            << ", seq_id "   << std::to_string(batch.seq_id[i][0])
-            << ", logits "   << std::to_string(batch.logits[i]);
-    }
-
-    buf << " ]";
-
-    return buf.str();
-}
-
 void string_process_escapes(std::string & input) {
     std::size_t input_len = input.length();
     std::size_t output_idx = 0;
@@ -828,50 +822,56 @@ static inline bool glob_class_match(const char c, const char * pattern, const ch
 }
 
 // simple glob: * matches non-/ chars, ** matches anything including /, [] matches character class
-static inline bool glob_match(const char * pattern, const char * str) {
-    if (*pattern == '\0') {
-        return *str == '\0';
-    }
-    if (pattern[0] == '*' && pattern[1] == '*') {
-        const char * p = pattern + 2;
-        if (glob_match(p, str)) return true;
-        if (*str != '\0') return glob_match(pattern, str + 1);
+// only wildcards recurse, too many wildcards: no match
+static bool glob_match(const char * pattern, const char * str, int depth = 0) {
+    if (depth >= COMMON_RECURSIVE_LIMIT) {
         return false;
     }
-    if (*pattern == '*') {
-        const char * p = pattern + 1;
-        for (; *str != '\0' && *str != '/'; str++) {
-            if (glob_match(p, str)) return true;
-        }
-        return glob_match(p, str);
-    }
-    if (*pattern == '?' && *str != '\0' && *str != '/') {
-        return glob_match(pattern + 1, str + 1);
-    }
-    if (*pattern == '[') {
-        const char * class_end = pattern + 1;
-        // If first character after '[' is ']' or '-', treat it as literal
-        if (*class_end == ']' || *class_end == '-') {
-            class_end++;
-        }
-        while (*class_end != '\0' && *class_end != ']') {
-            class_end++;
-        }
-        if (*class_end == ']') {
-            if (*str == '\0') return false;
-            bool matched = glob_class_match(*str, pattern + 1, class_end);
-            return matched && glob_match(class_end + 1, str + 1);
-        } else {
-            if (*str == '[') {
-                return glob_match(pattern + 1, str + 1);
+    while (*pattern != '\0') {
+        if (pattern[0] == '*' && pattern[1] == '*') {
+            const char * p = pattern + 2;
+            for (;; str++) {
+                if (glob_match(p, str, depth + 1)) return true;
+                if (*str == '\0') return false;
             }
-            return false;
         }
+        if (*pattern == '*') {
+            const char * p = pattern + 1;
+            for (; *str != '\0' && *str != '/'; str++) {
+                if (glob_match(p, str, depth + 1)) return true;
+            }
+            return glob_match(p, str, depth + 1);
+        }
+        if (*pattern == '?' && *str != '\0' && *str != '/') {
+            pattern++;
+            str++;
+            continue;
+        }
+        if (*pattern == '[') {
+            const char * class_end = pattern + 1;
+            // If first character after '[' is ']' or '-', treat it as literal
+            if (*class_end == ']' || *class_end == '-') {
+                class_end++;
+            }
+            while (*class_end != '\0' && *class_end != ']') {
+                class_end++;
+            }
+            if (*class_end == ']') {
+                if (*str == '\0' || !glob_class_match(*str, pattern + 1, class_end)) return false;
+                pattern = class_end + 1;
+                str++;
+                continue;
+            }
+            if (*str != '[') return false;
+            pattern++;
+            str++;
+            continue;
+        }
+        if (*pattern != *str) return false;
+        pattern++;
+        str++;
     }
-    if (*pattern == *str) {
-        return glob_match(pattern + 1, str + 1);
-    }
-    return false;
+    return *str == '\0';
 }
 
 bool glob_match(const std::string & pattern, const std::string & str) {
@@ -958,27 +958,7 @@ bool fs_validate_filename(const std::string & filename, bool allow_subdirs) {
     return true;
 }
 
-#include <iostream>
-
-
 #ifdef _WIN32
-std::wstring utf8_to_wstring(const std::string & str) {
-    if (str.empty()) {
-        return std::wstring();
-    }
-
-    int size = MultiByteToWideChar(CP_UTF8, 0, str.c_str(), (int)str.size(), NULL, 0);
-
-    if (size <= 0) {
-        return std::wstring();
-    }
-
-    std::wstring wstr(size, 0);
-    MultiByteToWideChar(CP_UTF8, 0, str.c_str(), (int)str.size(), &wstr[0], size);
-
-    return wstr;
-}
-
 std::string wstring_to_utf8(const std::wstring & str) {
     if (str.empty()) {
         return std::string();
@@ -997,17 +977,31 @@ std::string wstring_to_utf8(const std::wstring & str) {
 }
 #endif
 
-// returns the path as a UTF-8 string, preserving its separators
-std::string fs_path_to_utf8(const std::filesystem::path & path) {
-    const auto value = path.u8string();
-    return std::string(value.begin(), value.end());
-}
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data) {
+    // a random suffix gives every writer its own temporary file, across processes and containers
+    std::random_device rd;
+    const uint64_t id = ((uint64_t) rd() << 32) | rd();
 
-// returns true if successful, false otherwise
-bool fs_create_directory_with_parents(const std::string & path) {
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::u8path(path), ec);
-    return !ec;
+    std::filesystem::path path_tmp = path;
+    path_tmp += "." + std::to_string(id) + ".tmp";
+
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+
+    std::ofstream file(path_tmp, std::ios::binary);
+    file << data;
+    file.close();
+
+    if (!file.fail()) {
+        std::filesystem::rename(path_tmp, path, ec);
+    }
+
+    if (file.fail() || ec) {
+        std::filesystem::remove(path_tmp, ec);
+        throw std::runtime_error("failed to write file: " + path.string());
+    }
 }
 
 bool fs_is_directory(const std::string & path) {
@@ -1032,171 +1026,79 @@ void common_set_env(const std::string & name, const std::string & value) {
 #endif
 }
 
-std::string fs_get_cache_directory() {
-    std::string cache_directory = "";
-    auto ensure_trailing_slash = [](std::string p) {
-        // Make sure to add trailing slash
-        if (p.empty() || p.back() != DIRECTORY_SEPARATOR) {
-            p += DIRECTORY_SEPARATOR;
-        }
-        return p;
-    };
-    cache_directory = common_get_env("LLAMA_CACHE");
-    if (cache_directory.empty()) {
-#if defined(__linux__) || defined(__FreeBSD__) || defined(_AIX) || \
-        defined(__OpenBSD__) || defined(__NetBSD__)
-        const std::string xdg_cache_home = common_get_env("XDG_CACHE_HOME");
-        const std::string home           = common_get_env("HOME");
-        if (!xdg_cache_home.empty()) {
-            cache_directory = xdg_cache_home;
-        } else if (!home.empty()) {
-            cache_directory = home + "/.cache/";
-        } else {
-#if defined(__linux__)
-            /* no $HOME is defined, fallback to getpwuid */
-            struct passwd *pw = getpwuid(getuid());
-            if ((!pw) || (!pw->pw_dir)) {
-                throw std::runtime_error("Failed to find $HOME directory");
-            }
-
-            cache_directory = std::string(pw->pw_dir) + std::string("/.cache/");
-#else /* defined(__linux__) */
-            throw std::runtime_error("Failed to find $HOME directory");
-#endif /* defined(__linux__) */
-        }
-#elif defined(__APPLE__)
-        cache_directory = common_get_env("HOME");
-        if (cache_directory.empty()) {
-            throw std::runtime_error("Failed to find $HOME directory");
-        }
-        cache_directory += "/Library/Caches/";
-#elif defined(_WIN32)
-        cache_directory = common_get_env("LOCALAPPDATA");
-        if (cache_directory.empty()) {
-            throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
-        }
-#elif defined(__EMSCRIPTEN__)
-        GGML_ABORT("not implemented on this platform");
-#else
-#  error Unknown architecture
-#endif
-        cache_directory = ensure_trailing_slash(cache_directory);
-        cache_directory += "llama.cpp";
+#if !defined(_WIN32)
+static std::filesystem::path get_home_directory() {
+    std::filesystem::path home = common_get_env("HOME");
+    if (!home.empty()) {
+        return home;
     }
-    return ensure_trailing_slash(cache_directory);
+    const struct passwd * pw = getpwuid(getuid());
+    if (!pw || !pw->pw_dir || !*pw->pw_dir) {
+        throw std::runtime_error("Failed to find $HOME directory");
+    }
+    return pw->pw_dir;
+}
+#endif
+
+std::filesystem::path fs_get_cache_directory() {
+    std::filesystem::path cache_directory = common_get_env("LLAMA_CACHE");
+    if (!cache_directory.empty()) {
+        return cache_directory;
+    }
+#if defined(_WIN32)
+    cache_directory = common_get_env("LOCALAPPDATA");
+    if (cache_directory.empty()) {
+        throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
+    }
+#elif defined(__APPLE__)
+    cache_directory = get_home_directory() / "Library/Caches";
+#else
+    cache_directory = common_get_env("XDG_CACHE_HOME");
+    if (cache_directory.empty()) {
+        cache_directory = get_home_directory() / ".cache";
+    }
+#endif
+    return cache_directory / "llama.cpp";
 }
 
-std::string fs_get_config_directory() {
-    std::string config_directory = "";
-    auto ensure_trailing_slash = [](std::string p) {
-        if (p.empty() || p.back() != DIRECTORY_SEPARATOR) {
-            p += DIRECTORY_SEPARATOR;
-        }
-        return p;
-    };
-#if defined(__linux__) || defined(__FreeBSD__) || defined(_AIX) || \
-        defined(__OpenBSD__) || defined(__NetBSD__) || defined(__APPLE__)
-    const std::string xdg_config_home = common_get_env("XDG_CONFIG_HOME");
-    const std::string home            = common_get_env("HOME");
-    if (!xdg_config_home.empty()) {
-        config_directory = xdg_config_home;
-    } else if (!home.empty()) {
-        config_directory = home + "/.config/";
-    } else {
-#if defined(__linux__)
-        /* no $HOME is defined, fallback to getpwuid */
-        struct passwd *pw = getpwuid(getuid());
-        if ((!pw) || (!pw->pw_dir)) {
-            throw std::runtime_error("Failed to find $HOME directory");
-        }
-
-        config_directory = std::string(pw->pw_dir) + std::string("/.config/");
-#else
-        throw std::runtime_error("Failed to find $HOME directory");
-#endif
-    }
-#elif defined(_WIN32)
+std::filesystem::path fs_get_config_directory() {
+    std::filesystem::path config_directory;
+#if defined(_WIN32)
     config_directory = common_get_env("APPDATA");
     if (config_directory.empty()) {
         throw std::runtime_error("Failed to find %APPDATA% directory");
     }
-#elif defined(__EMSCRIPTEN__)
-    // caller decides what to do when there is no config directory
-    throw std::runtime_error("not implemented on this platform");
 #else
-#  error Unknown architecture
+    config_directory = common_get_env("XDG_CONFIG_HOME");
+    if (config_directory.empty()) {
+        config_directory = get_home_directory() / ".config";
+    }
 #endif
-    config_directory = ensure_trailing_slash(config_directory);
-    config_directory += "llama.cpp";
-    return ensure_trailing_slash(config_directory);
+    return config_directory / "llama.cpp";
 }
 
-std::string fs_get_cache_file(const std::string & filename) {
+std::filesystem::path fs_get_cache_file(const std::string & filename) {
     GGML_ASSERT(filename.find(DIRECTORY_SEPARATOR) == std::string::npos);
-    std::string cache_directory = fs_get_cache_directory();
-    const bool success = fs_create_directory_with_parents(cache_directory);
-    if (!success) {
-        throw std::runtime_error("failed to create cache directory: " + cache_directory);
+    const std::filesystem::path cache_directory = fs_get_cache_directory();
+    std::error_code ec;
+    common_create_directories(cache_directory, ec);
+    if (ec) {
+        throw std::runtime_error("failed to create cache directory: " + cache_directory.string());
     }
-    return cache_directory + filename;
-}
-
-std::vector<common_file_info> fs_list(const std::string & path, bool include_directories) {
-    std::vector<common_file_info> files;
-    if (path.empty()) return files;
-
-    std::filesystem::path dir(path);
-    if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) {
-        return files;
-    }
-
-    for (const auto & entry : std::filesystem::directory_iterator(dir)) {
-        try {
-            // Only include regular files (skip directories)
-            const auto & p = entry.path();
-            if (std::filesystem::is_regular_file(p)) {
-                common_file_info info;
-                info.path   = p.string();
-                info.name   = p.filename().string();
-                info.is_dir = false;
-                try {
-                    info.size = static_cast<size_t>(std::filesystem::file_size(p));
-                } catch (const std::filesystem::filesystem_error &) {
-                    info.size = 0;
-                }
-                files.push_back(std::move(info));
-            } else if (include_directories && std::filesystem::is_directory(p)) {
-                common_file_info info;
-                info.path   = p.string();
-                info.name   = p.filename().string();
-                info.size   = 0; // Directories have no size
-                info.is_dir = true;
-                files.push_back(std::move(info));
-            }
-        } catch (const std::filesystem::filesystem_error &) {
-            // skip entries we cannot inspect
-            continue;
-        }
-    }
-
-    return files;
-}
-
-std::ifstream fs_open_ifstream(const std::string & fname, std::ios_base::openmode mode) {
-#ifdef _WIN32
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, fname.c_str(), -1, NULL, 0);
-    if (!wlen) { return std::ifstream(); }
-    std::vector<wchar_t> wfname(wlen);
-    (void)MultiByteToWideChar(CP_UTF8, 0, fname.c_str(), -1, wfname.data(), wlen);
-    return std::ifstream(wfname.data(), mode);
-#else
-    return std::ifstream(fname, mode);
-#endif
+    return cache_directory / filename;
 }
 
 //
 // TTY utils
 //
+
+bool common_is_tty(FILE * file) {
+#if defined(_WIN32)
+    return _isatty(_fileno(file));
+#else
+    return isatty(fileno(file));
+#endif
+}
 
 bool tty_can_use_colors() {
     // Check NO_COLOR environment variable (https://no-color.org/)
@@ -1215,10 +1117,21 @@ bool tty_can_use_colors() {
 
     // Check if stdout and stderr are connected to a terminal
     // We check both because log messages can go to either
-    bool stdout_is_tty = isatty(fileno(stdout));
-    bool stderr_is_tty = isatty(fileno(stderr));
+    return common_is_tty(stdout) || common_is_tty(stderr);
+}
 
-    return stdout_is_tty || stderr_is_tty;
+bool tty_enable_ansi() {
+#if defined(_WIN32)
+    // a Windows console renders ANSI sequences only in virtual terminal mode, pipes and files take them as is
+    for (DWORD id : { STD_OUTPUT_HANDLE, STD_ERROR_HANDLE }) {
+        HANDLE h    = GetStdHandle(id);
+        DWORD  mode = 0;
+        if (GetConsoleMode(h, &mode) && !SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING)) {
+            return false;
+        }
+    }
+#endif
+    return true;
 }
 
 //
@@ -1303,70 +1216,162 @@ struct common_init_result::impl {
     std::vector<llama_sampler_seq_config> samplers_seq_config;
 };
 
+static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NAMES = {
+    { COMMON_DECISION_TYPE_OPENJEV,        "openjev"       },
+    { COMMON_DECISION_TYPE_LEV,            "lev"           },
+    { COMMON_DECISION_TYPE_KEV,            "kev"           },
+    { COMMON_DECISION_TYPE_NIMBLE,         "nimble"        },
+    { COMMON_DECISION_TYPE_LAYA,           "laya"          },
+    { COMMON_DECISION_TYPE_CLEF,           "clef"          },
+    { COMMON_DECISION_TYPE_PPLX_DECIDER,   "pplx-decider"  },
+    { COMMON_DECISION_TYPE_VLLM_DECISION2, "vllm-decision2" },
+    { COMMON_DECISION_TYPE_VLLM_D3,        "vllm-d3"        },
+    { COMMON_DECISION_TYPE_LFM2_D1,        "lfm2-d1"       },
+    { COMMON_DECISION_TYPE_LFM2_D1_OMNI,   "lfm2-d1-omni"  },
+    { COMMON_DECISION_TYPE_GRANITE_SWITCH, "granite-switch"},
+    { COMMON_DECISION_TYPE_H2O_LIGHTNING,  "h2o-lightning" },
+    { COMMON_DECISION_TYPE_NEMOTRON_DECISION, "nvidia-nemotron-decision" },
+    { COMMON_DECISION_TYPE_MINICPM_OCR_JEV, "openbmb-minicpm-ocr-jev" },
+    { COMMON_DECISION_TYPE_LFM3_D1,        "lfm3-d1"       },
+    { COMMON_DECISION_TYPE_LFM3_D1_OMNI,   "lfm3-d1-omni"  },
+    { COMMON_DECISION_TYPE_CLEF_OMNI,      "cloudflare-clef-omni" },
+    // for future models, ALWAYS add org name prefix to avoid name collisions, e.g. "orgname-modelname"
+};
+
+static common_decision_type common_decision_type_from_string(const std::string & str) {
+    for (const auto & pair : COMMON_DECISION_TYPE_NAMES) {
+        if (pair.second == str) {
+            return pair.first;
+        }
+    }
+    return COMMON_DECISION_TYPE_UNKNOWN;
+}
+
+common_decision_type common_get_decision_type(const struct llama_model * model) {
+    char buf[64];
+    if (llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf)) < 0) {
+        return COMMON_DECISION_TYPE_NONE;
+    }
+    const std::string key = std::string(buf) + ".decision.type";
+    if (llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) < 0) {
+        return COMMON_DECISION_TYPE_NONE;
+    }
+    return common_decision_type_from_string(buf);
+}
+
+common_gguf_info common_get_gguf_info(const std::string & fname) {
+    common_gguf_info info;
+
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return info; // missing or unreadable file
+    }
+
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return info; // no architecture in the metadata
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    if (arch.empty()) {
+        return info;
+    }
+
+    const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
+    if (type_id < 0) {
+        info.decision_type = COMMON_DECISION_TYPE_NONE;
+    } else if (gguf_get_kv_type(gguf_ctx.get(), type_id) == GGUF_TYPE_STRING) {
+        info.decision_type = common_decision_type_from_string(gguf_get_val_str(gguf_ctx.get(), type_id));
+    }
+
+    // same key and type as the model loader
+    const int64_t ctx_id = gguf_find_key(gguf_ctx.get(), (arch + ".context_length").c_str());
+    if (ctx_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), ctx_id) == GGUF_TYPE_UINT32) {
+        info.n_ctx_train = gguf_get_val_u32(gguf_ctx.get(), ctx_id);
+    }
+
+    // same key as llama_model_chat_template(model, nullptr)
+    info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
+
+    info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+
+    return info;
+}
+
+void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+    if (!common_params_should_fit_device_memory(params)) {
+        return;
+    }
+
+    COM_TRC("%s", "fitting params to device memory ...\n");
+    COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
+
+    // A failed placement can already have changed the caller-owned split and override buffers.
+    const auto mparams_before = mparams;
+    const auto cparams_before = cparams;
+    const std::vector<float> tensor_split_before(params.tensor_split, params.tensor_split + llama_max_devices());
+    const auto tbo_before = params.tensor_buft_overrides;
+    const auto moe_cache_before = params.moe_cache;
+
+    // the draft context is created from the same base params and follows the main context, fit both together
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = params.speculative.has_mtp();
+
+    common_params params_dft = common_base_params_to_speculative(params);
+
+    auto mparams_dft = common_model_params_to_llama(params_dft);
+    auto cparams_dft = common_context_params_to_llama(params_dft);
+    if (spec_mtp) {
+        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    }
+    cparams_dft.n_rs_seq = 0;
+
+    const common_fit_extra_model extra = {
+        /*.paths_model  =*/ params_dft.model.get_paths(),
+        /*.mparams      =*/ &mparams_dft,
+        /*.cparams      =*/ &cparams_dft,
+        /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.fixed_ctx    =*/ params.speculative.draft.n_ctx > 0,
+    };
+
+    const auto fit_status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
+        params.tensor_split,
+        params.tensor_buft_overrides.data(),
+        params.fit_params_target.data(),
+        params.fit_params_min_ctx,
+        has_draft || spec_mtp ? &extra : nullptr,
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+        &params.moe_cache);
+    if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
+        throw std::runtime_error("failed to fit parameters to device memory (hard error); retry with -fit off");
+    }
+    if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
+        mparams = mparams_before;
+        cparams = cparams_before;
+        std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
+        std::copy(tbo_before.begin(), tbo_before.end(), params.tensor_buft_overrides.begin());
+        params.moe_cache = moe_cache_before;
+    }
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    if (params.cpu_tp) {
+        const std::string err = common_cpu_tp_size_split(params);
+        if (!err.empty()) {
+            COM_ERR("--cpu-tp: %s\n", err.c_str());
+            return;
+        }
+    }
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    if (common_params_should_fit_device_memory(params)) {
-        COM_TRC("%s", "fitting params to device memory ...\n");
-        COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
-        // Snapshot the pre-fit state so a failed fit can be rolled back to a
-        // documented fallback instead of continuing with an unproven placement.
-        const llama_model_params mparams_before = mparams;
-        const llama_context_params cparams_before = cparams;
-        const std::vector<float> tensor_split_before(
-                params.tensor_split, params.tensor_split + llama_max_devices());
-        const std::vector<llama_model_tensor_buft_override> tbo_before =
-            params.tensor_buft_overrides;
-        const common_moe_cache_params moe_cache_before = params.moe_cache;
-
-
-        // the draft context is created from the same base params and follows the main context, fit both together
-        const bool has_draft = params.speculative.has_dft();
-        const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
-
-        common_params params_dft = common_base_params_to_speculative(params);
-
-        auto mparams_dft = common_model_params_to_llama(params_dft);
-        auto cparams_dft = common_context_params_to_llama(params_dft);
-        if (spec_mtp) {
-            cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-        }
-        cparams_dft.n_rs_seq = 0;
-
-        const common_fit_extra_model extra = {
-            /*.path_model   =*/ params_dft.model.path.c_str(),
-            /*.mparams      =*/ &mparams_dft,
-            /*.cparams      =*/ &cparams_dft,
-            /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
-        };
-        const common_params_fit_status fit_status = common_fit_params(params.model.path.c_str(), &mparams, &cparams,
-            params.tensor_split,
-            params.tensor_buft_overrides.data(),
-            &params.moe_cache,
-            params.fit_params_target.data(),
-            params.fit_params_min_ctx,
-            has_draft || spec_mtp ? &extra : nullptr,
-            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
-        if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
-            throw std::runtime_error(
-                "failed to fit parameters to device memory (hard error); retry with -fit off");
-        }
-        if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
-            COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
-            mparams = mparams_before;
-            cparams = cparams_before;
-            std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
-            params.tensor_buft_overrides = tbo_before;
-            params.moe_cache = moe_cache_before;
-            // Re-point at the restored arrays (the override vector may have moved).
-            mparams.tensor_split = params.tensor_split;
-            mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty()
-                ? nullptr : params.tensor_buft_overrides.data();
-        }
-    }
+    common_fit_apply(params, mparams, cparams);
 
     if (params.moe_cache.mode_explicit || params.moe_cache.fit_selected) {
         const char * mode = params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF ? "off" :
@@ -1382,7 +1387,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         }
     }
 
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
         return;
     }
@@ -1394,6 +1399,46 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    // these decision models return a score for each token via the embeddings output
+    // TODO: maybe improve this in the future
+    const auto decision_type = common_get_decision_type(model);
+    // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
+    if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+        decision_type == COMMON_DECISION_TYPE_CLEF_OMNI ||
+        decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
+        decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
+        const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
+
+        params.embedding    = true;
+        params.pooling_type = pooling_type;
+
+        cparams.embeddings            = true;
+        cparams.pooling_type          = pooling_type;
+        cparams.n_outputs_max         = cparams.n_batch;
+        cparams.n_outputs_max_per_seq = 1;
+
+        LOG_INF("%s", "decision model reads the embeddings output, enabling embedding mode\n");
+    }
+
+    // 0 is n_batch
+    if ((decision_type == COMMON_DECISION_TYPE_LFM3_D1 || decision_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) && cparams.n_outputs_max != 0) {
+        cparams.n_outputs_max = std::max(cparams.n_outputs_max, (uint32_t) COMMON_DECISION_LFM3_D1_SET_SIZE);
+    }
+
+    if (llama_model_classifier_free_guidance(model)) {
+        params.kv_unified   = true;
+        cparams.kv_unified  = true;
+        cparams.n_seq_max  *= 2;
+    }
+
+    // embeddings need the whole batch in one ubatch, so n_batch must not be larger than n_ubatch
+    // (server.cpp does this check for --embedding, but before the model is loaded)
+    if (cparams.embeddings && cparams.n_batch > cparams.n_ubatch) {
+        LOG_WRN("embeddings enabled: setting n_batch = n_ubatch = %u\n", cparams.n_ubatch);
+        cparams.n_batch = cparams.n_ubatch;
+        params.n_batch  = params.n_ubatch;
+    }
 
     // load and optionally apply lora adapters
     for (auto & la : params.lora_adapters) {
@@ -1489,6 +1534,14 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
     return pimpl->lora;
 }
 
+// only for warmup and probe decodes, fill zeros as dummy input
+static void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
+    zeros.assign(llama_model_n_embd_out(model), 0.0f);
+    for (int32_t i = 0; i < batch.size(); ++i) {
+        batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
+    }
+}
+
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     common_init_result_ptr res(new common_init_result(params, model_only));
 
@@ -1519,7 +1572,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
 
-        const auto cvec = common_control_vector_load(params.control_vectors);
+        const auto cvec = common_control_vector_load(params.control_vectors, llama_model_n_layer(model));
         if (cvec.n_embd == -1) {
             return res;
         }
@@ -1583,7 +1636,12 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         }
 
         if (llama_model_has_encoder(model)) {
-            llama_encode(lctx, llama_batch_get_one(tmp.data(), tmp.size()));
+            common_batch batch = common_batch_get_one(lctx, tmp);
+            if (batch.size() != (int32_t) tmp.size()) {
+                LOG_WRN("%s: skipping the encoder warmup, the warmup batch could not be built\n", __func__);
+            } else {
+                llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+            }
             llama_token decoder_start_token_id = llama_model_decoder_start_token(model);
             if (decoder_start_token_id == LLAMA_TOKEN_NULL) {
                 decoder_start_token_id = bos;
@@ -1592,7 +1650,15 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             tmp.push_back(decoder_start_token_id);
         }
         if (llama_model_has_decoder(model)) {
-            llama_decode(lctx, llama_batch_get_one(tmp.data(), std::min(tmp.size(), (size_t) params.n_batch)));
+            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
+            common_batch batch = common_batch_get_one(lctx, tmp);
+            if (batch.size() != (int32_t) tmp.size()) {
+                LOG_WRN("%s: skipping the decoder warmup, the warmup batch could not be built\n", __func__);
+            } else {
+                std::vector<float> zeros;
+                common_batch_set_zero_state(batch, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -1652,15 +1718,27 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     llama_memory_clear(mem, true);
 
     // eval 2 tokens to check if the context is compatible
-    std::vector<llama_token> tmp;
-    tmp.push_back(0);
-    tmp.push_back(0);
+    const llama_token tmp[] = { 0, 0 };
 
-    int ret = llama_decode(ctx, llama_batch_get_one(tmp.data(), tmp.size()));
-    if (ret != 0) {
-        COM_ERR("llama_decode() failed: %d\n", ret);
-        res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
-        goto done;
+    {
+        common_batch batch = common_batch_get_one(ctx, tmp, 2);
+        const int32_t n_batch = llama_n_batch(ctx);
+        if (batch.size() != 2 || n_batch < 1) {
+            COM_ERR("%s", "could not build the probe batch\n");
+            res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+            goto done;
+        }
+        std::vector<float> zeros;
+        common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+        for (int32_t off = 0; off < batch.size(); off += n_batch) {
+            auto * part = batch.get_sub_batch(off, std::min(n_batch, batch.size() - off));
+            const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, part);
+            if (ret != 0) {
+                COM_ERR("llama_process() failed: %d\n", ret);
+                res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+                goto done;
+            }
+        }
     }
 
     // try to remove the last tokens
@@ -1732,6 +1810,216 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+//
+// --cpu-tp: the CPU as the last member of the tensor-parallel meta device
+//
+
+// the accelerators the tensor split uses: the explicit -dev list, or the devices that llama's
+// default selection for LLAMA_SPLIT_MODE_TENSOR takes (every device without a CPU buffer type)
+static std::vector<ggml_backend_dev_t> common_cpu_tp_accelerators(const common_params & params, bool & explicit_none) {
+    std::vector<ggml_backend_dev_t> devs;
+    explicit_none = !params.devices.empty() && params.devices.front() == nullptr;
+    if (!params.devices.empty()) {
+        for (ggml_backend_dev_t d : params.devices) {
+            if (d != nullptr && ggml_backend_dev_buffer_type(d) != ggml_backend_cpu_buffer_type()) {
+                devs.push_back(d);
+            }
+        }
+        return devs;
+    }
+    ggml_backend_load_all();
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_buffer_type(d) != ggml_backend_cpu_buffer_type()) {
+            devs.push_back(d);
+        }
+    }
+    return devs;
+}
+
+std::string common_cpu_tp_prepare(common_params & params) {
+    if (!params.cpu_tp) {
+        return params.cpu_tp_margin >= 0 ? "--cpu-tp-margin needs --cpu-tp" : "";
+    }
+    if (params.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+        return "--cpu-tp needs --split-mode tensor";
+    }
+    // -ts values are shares: NaN passes both < 0 and == 0, and an infinite share makes every
+    // normalized share NaN, which the split converts to row counts
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (!std::isfinite(params.tensor_split[i]) || params.tensor_split[i] < 0.0f) {
+            return "--cpu-tp: -ts values must be finite and not negative";
+        }
+    }
+    ggml_backend_load_all(); // with GGML_BACKEND_DL the CPU is a plugin too
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu == nullptr) {
+        return "--cpu-tp: no CPU device";
+    }
+    // a second parse of the same params (llama-server reloads) finds the CPU already appended; only
+    // this function puts the CPU there, since -dev and LLAMA_ARG_DEVICE refuse it (parse_device_list)
+    if (params.devices.size() >= 2 && params.devices[params.devices.size() - 2] == cpu) {
+        return "";
+    }
+    bool explicit_none = false;
+    const std::vector<ggml_backend_dev_t> accels = common_cpu_tp_accelerators(params, explicit_none);
+    if (explicit_none) {
+        return "--cpu-tp cannot be combined with -dev none";
+    }
+    if (accels.empty()) {
+        return "--cpu-tp: no accelerator to split with; the CPU alone needs no tensor split";
+    }
+    const size_t n_acc = accels.size();
+    if (n_acc + 1 > llama_max_devices()) {
+        return string_format("--cpu-tp: %zu accelerators and the CPU exceed the %zu devices of a split", n_acc, llama_max_devices());
+    }
+
+    // the split: -ts with one value per accelerator and one for the CPU (last), or sized later
+    // from free memory with --cpu-tp-margin; never both, so neither silently wins
+    bool any = false;
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        any = any || params.tensor_split[i] > 0.0f;
+    }
+    if (any && params.cpu_tp_margin >= 0) {
+        return "--cpu-tp: give the split either with -ts or with --cpu-tp-margin, not both";
+    }
+    if (!any && params.cpu_tp_margin < 0) {
+        return string_format("--cpu-tp needs a split: -ts with %zu values (one per accelerator, then the CPU), "
+                             "or --cpu-tp-margin MiB to size it from free memory", n_acc + 1);
+    }
+    if (any) {
+        for (size_t i = n_acc + 1; i < llama_max_devices(); ++i) {
+            if (params.tensor_split[i] != 0.0f) {
+                return string_format("--cpu-tp: -ts has more than %zu values (%zu accelerator(s) and the CPU)", n_acc + 1, n_acc);
+            }
+        }
+        if (params.tensor_split[n_acc] == 0.0f) {
+            return string_format("--cpu-tp: -ts value %zu, the CPU's share, is 0", n_acc + 1);
+        }
+    }
+
+    std::vector<ggml_backend_dev_t> devs = accels;
+    devs.push_back(cpu);
+    devs.push_back(nullptr);
+    params.devices = devs;
+
+    std::string names;
+    for (size_t i = 0; i + 1 < devs.size(); ++i) {
+        names += (i ? ", " : "") + std::string(ggml_backend_dev_name(devs[i]));
+        if (any) {
+            names += string_format(" (%g)", params.tensor_split[i]);
+        }
+    }
+    LOG_INF("%s: --cpu-tp: tensor-parallel members %s%s\n", __func__, names.c_str(),
+            any ? "" : ", split sized from free memory at load");
+    return "";
+}
+
+size_t common_model_tensor_bytes(const std::string & path, std::string & error) {
+    const auto tensor_bytes = [](gguf_context * ctx) {
+        size_t n = 0;
+        for (int64_t i = 0; i < gguf_get_n_tensors(ctx); ++i) {
+            n += gguf_get_tensor_size(ctx, i);
+        }
+        return n;
+    };
+    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * first = gguf_init_from_file(path.c_str(), ip);
+    if (first == nullptr) {
+        error = "cannot read the GGUF header of " + path;
+        return 0;
+    }
+    int n_split = 1;
+    const int64_t kid = gguf_find_key(first, "split.count");
+    if (kid >= 0 && gguf_get_kv_type(first, kid) == GGUF_TYPE_UINT16) {
+        n_split = gguf_get_val_u16(first, kid);
+    }
+    size_t total = tensor_bytes(first);
+    gguf_free(first);
+    if (n_split <= 1) {
+        return total;
+    }
+    // split numbers are zero-based here, as in the model loader: shard 0 is "-00001-of-"
+    char prefix[4096] = {};
+    if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, n_split) == 0) {
+        error = path + " is not the first file of its " + std::to_string(n_split) + "-file split";
+        return 0;
+    }
+    for (int i = 1; i < n_split; ++i) {
+        char split[4096] = {};
+        llama_split_path(split, sizeof(split), prefix, i, n_split);
+        gguf_context * ctx = gguf_init_from_file(split, ip);
+        if (ctx == nullptr) {
+            error = std::string("cannot read the GGUF header of ") + split;
+            return 0;
+        }
+        total += tensor_bytes(ctx);
+        gguf_free(ctx);
+    }
+    return total;
+}
+
+std::string common_cpu_tp_size_split(common_params & params) {
+    if (!params.cpu_tp || params.cpu_tp_margin < 0 || params.devices.size() < 3) {
+        return "";
+    }
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (params.tensor_split[i] != 0.0f) {
+            return ""; // sized by an earlier load (llama-server reloads after sleep)
+        }
+    }
+    std::string error;
+    size_t model_bytes;
+    if (params.model.shards.empty()) {
+        model_bytes = common_model_tensor_bytes(params.model.path, error);
+    } else {
+        // Only the loader knows which --shard paths replace or supplement the numbered splits.
+        auto mp = llama_model_default_params();
+        mp.vocab_only = true;
+        llama_model_ptr metadata(common_model_load(params.model.get_paths(), mp));
+        if (!metadata) {
+            return "cannot read the supplied model shards";
+        }
+        model_bytes = llama_model_size(metadata.get());
+    }
+    if (model_bytes == 0) {
+        return error.empty() ? "the model has no tensor data" : error;
+    }
+    const size_t n_acc  = params.devices.size() - 2; // accelerators, the CPU, nullptr
+    const size_t margin = (size_t) params.cpu_tp_margin * 1024 * 1024;
+    constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
+    std::vector<size_t> budget(n_acc);
+    size_t budget_total = 0;
+    for (size_t i = 0; i < n_acc; ++i) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(params.devices[i], &free, &total);
+        if (free <= margin) {
+            return string_format("%s reports %zu MiB free, not more than the %d MiB margin", ggml_backend_dev_name(params.devices[i]),
+                                 free / (1024 * 1024), params.cpu_tp_margin);
+        }
+        budget[i] = free - margin;
+        budget_total += budget[i];
+    }
+    if (budget_total >= model_bytes) {
+        // nothing for the CPU to take; changing the device set here would be a silent fallback
+        return string_format("the model's %.2f GiB of tensors fit in the %.2f GiB of free accelerator memory left after "
+                             "the margin, so the CPU would get nothing: drop --cpu-tp", model_bytes / GiB, budget_total / GiB);
+    }
+    for (size_t i = 0; i < n_acc; ++i) {
+        params.tensor_split[i] = (float) budget[i];
+    }
+    params.tensor_split[n_acc] = (float) (model_bytes - budget_total);
+    LOG_INF("%s: --cpu-tp: %.2f GiB of tensors over %zu accelerator(s) and the CPU, %d MiB left free on each "
+            "accelerator (weights only; the margin must hold the KV cache and compute buffers):\n",
+            __func__, model_bytes / GiB, n_acc, params.cpu_tp_margin);
+    for (size_t i = 0; i <= n_acc; ++i) {
+        const double bytes = params.tensor_split[i];
+        LOG_INF("%s:   %-10s %7.2f GiB (%4.1f%%)\n", __func__, ggml_backend_dev_name(params.devices[i]), bytes / GiB,
+                100.0 * bytes / (double) model_bytes);
+    }
+    return "";
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -1748,6 +2036,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
+
+    // the pack profile describes the main model's routing, never the draft's
+    if (!params.model_is_spec_draft && !params.moe_pack_profile.empty()) {
+        mparams.moe_pack_profile = params.moe_pack_profile.c_str();
+        mparams.moe_pack_slots   = params.moe_pack_slots;
+    }
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -1766,19 +2060,38 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
-                                          std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
+    // A separate draft model carries the MTP head, so the target leaves its own MTP block unloaded
+    // and the draft keeps it. The role is marked rather than read from the paths: the same file may
+    // be both. An explicit params.load_mtp still wins.
+    const bool mtp_in_draft = params.speculative.has_dft() && !params.model_is_spec_draft;
+    mparams.load_mtp                    = params.load_mtp || (params.speculative.has_mtp() && !mtp_in_draft);
 
     return mparams;
+}
+
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
+    if (paths.size() == 1) {
+        return llama_model_load_from_file(paths[0].c_str(), mparams);
+    }
+
+    std::vector<const char *> c_paths;
+    c_paths.reserve(paths.size());
+    for (const auto & path : paths) {
+        c_paths.push_back(path.c_str());
+    }
+    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
-    cparams.n_seq_max         = params.n_parallel;
-    cparams.n_outputs_max     = params.n_outputs_max;
+    cparams.n_seq_max         = params.n_parallel + params.n_seq_decision; // decision sequences sit above the slots
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+    // Synthetic executable fixtures must exercise FULL checkpoint repair.
+    cparams.n_rs_seq = 0;
+#endif
     cparams.gdn_replay        = params.gdn_replay;
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
@@ -1811,12 +2124,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
+    cparams.prefetch_experts_slots = params.prefetch_experts_slots;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.sched_async_cpu   = params.sched_async_cpu;
+    cparams.moe_spec_router_k = params.moe_spec_router_k;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
+    cparams.moe_cache_size      = params.moe_cache_size;
+    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     if (params.moe_cache.mode_explicit) {
         switch (params.moe_cache.mode) {
             case COMMON_MOE_CACHE_MODE_OFF:
@@ -1921,10 +2239,6 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
 }
 
-//
-// Batch utils
-//
-
 void common_batch_clear(struct llama_batch & batch) {
     batch.n_tokens = 0;
 }
@@ -2016,6 +2330,9 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     std::string text;
     text.resize(std::max(text.capacity(), tokens.size()));
     int32_t n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Detokenization failed: output text too large, detokenization result exceeds int32_t limit");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
@@ -2094,7 +2411,7 @@ float common_embd_similarity_cos(const float * embd1, const float * embd2, int n
 // Control vector utils
 //
 
-static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info) {
+static common_control_vector_data common_control_vector_load_one(const common_control_vector_load_info & load_info, int32_t n_layer) {
     common_control_vector_data result = { -1, {} };
 
     ggml_context * ctx = nullptr;
@@ -2135,6 +2452,10 @@ static common_control_vector_data common_control_vector_load_one(const common_co
             COM_ERR("invalid (zero) direction tensor layer index in %s\n", load_info.fname.c_str());
             result.n_embd = -1;
             break;
+        } else if (layer_idx > n_layer) {
+            COM_ERR("direction tensor layer index %d exceeds the model layer count %d in %s\n", layer_idx, n_layer, load_info.fname.c_str());
+            result.n_embd = -1;
+            break;
         }
 
         struct ggml_tensor * tensor = ggml_get_tensor(ctx, name.c_str());
@@ -2158,10 +2479,10 @@ static common_control_vector_data common_control_vector_load_one(const common_co
         }
 
         // extend if necessary - do not store data for layer 0 (it's not used)
-        result.data.resize(std::max(result.data.size(), static_cast<size_t>(result.n_embd * layer_idx)), 0.0f);
+        result.data.resize(std::max(result.data.size(), (size_t) result.n_embd * layer_idx), 0.0f);
 
         const float * src = (const float *) tensor->data;
-        float * dst = result.data.data() + result.n_embd * (layer_idx - 1);  // layer 1 at [0]
+        float * dst = result.data.data() + (size_t) result.n_embd * (layer_idx - 1);  // layer 1 at [0]
         for (int j = 0; j < result.n_embd; j++) {
             dst[j] += src[j] * load_info.strength;  // allows multiple directions for same layer in same file
         }
@@ -2179,11 +2500,11 @@ static common_control_vector_data common_control_vector_load_one(const common_co
     return result;
 }
 
-common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos) {
+common_control_vector_data common_control_vector_load(const std::vector<common_control_vector_load_info> & load_infos, int32_t n_layer) {
     common_control_vector_data result = { -1, {} };
 
     for (const auto & info : load_infos) {
-        auto cur = common_control_vector_load_one(info);
+        auto cur = common_control_vector_load_one(info, n_layer);
 
         if (cur.n_embd == -1) {
             result.n_embd = -1;
@@ -2284,32 +2605,304 @@ float lr_opt::get_lr(float epoch) const {
 }
 
 bool common_replay_last_token(struct llama_context * ctx, llama_token last_token, int32_t pos) {
-    llama_batch batch = llama_batch_get_one(&last_token, 1);
-    batch.pos = &pos;
-    if (llama_decode(ctx, batch)) {
+    common_batch batch(ctx);
+    if (batch.add(last_token, pos, 0, true) < 0) {
+        LOG_ERR("%s: failed to add token %d to the batch\n", __func__, last_token);
+        return false;
+    }
+
+    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
         LOG_ERR("%s: failed to replay last token\n", __func__);
         return false;
     }
     return true;
 }
 
-llama_batch_ext_ptr common_batch_ext_get_one(llama_context * ctx, const llama_tokens & tokens) {
-    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)) {
+    const auto rope_type = llama_model_rope_type(llama_get_model(ctx));
+    n_pos = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE ? GGML_MROPE_SECTIONS : 1;
+    n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    n_seq_max = llama_n_seq_max(ctx);
+}
+
+void common_batch::clear() {
+    tokens.clear();
+}
+
+int32_t common_batch::add(llama_token id, llama_pos pos, llama_seq_id seq_id, bool output) {
+    if (seq_id < 0 || seq_id >= n_seq_max) {
+        return -3;
+    }
+    if (id < 0 || id >= n_vocab) {
+        return -2;
+    }
+    tokens.push_back({ id, { pos, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} });
+    return size() - 1;
+}
+
+int32_t common_batch::add(llama_token id, llama_pos pos, const std::vector<llama_seq_id> & seq_ids, bool output) {
+    GGML_ASSERT(!seq_ids.empty());
+
+    const int32_t idx = add(id, pos, seq_ids[0], output);
+    if (idx < 0) {
+        return idx;
+    }
+    for (size_t s = 1; s < seq_ids.size(); ++s) {
+        if (!add_seq(idx, seq_ids[s])) {
+            remove_last();
+            return -3;
+        }
+    }
+    return idx;
+}
+
+bool common_batch::add_seq(int32_t idx, llama_seq_id seq_id) {
+    if (idx < 0 || idx >= size() || seq_id < 0 || seq_id >= n_seq_max) {
+        return false;
+    }
+    tokens[idx].seq_ids_extra.push_back(seq_id);
+    return true;
+}
+
+bool common_batch::set_output(int32_t idx, bool value) {
+    if (idx < 0 || idx >= size()) {
+        return false;
+    }
+    tokens[idx].output = value;
+    return true;
+}
+
+bool common_batch::set_embd(int32_t idx, llama_embd embd) {
+    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
+        return false;
+    }
+    tokens[idx].embd = embd;
+    return true;
+}
+
+bool common_batch::set_embd_state(int32_t idx, llama_embd state) {
+    if (idx < 0 || idx >= size() || tokens[idx].state.data != nullptr || tokens[idx].state_row >= 0) {
+        return false;
+    }
+    tokens[idx].state = state;
+    return true;
+}
+
+bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
+    if (idx < 0 || idx >= size() || row < 0 || tokens[idx].state.data != nullptr || tokens[idx].state_row >= 0) {
+        return false;
+    }
+    tokens[idx].state_row = row;
+    return true;
+}
+
+int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    if (seq_id < 0 || seq_id >= n_seq_max) {
+        return -3;
+    }
+    token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
+    for (int32_t j = 0; j < n_pos; ++j) {
+        t.pos[j] = pos[j];
+    }
+    tokens.push_back(t);
+    return size() - 1;
+}
+
+int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    if (seq_id < 0 || seq_id >= n_seq_max) {
+        return -3;
+    }
+    if (row < 0) {
+        return -2;
+    }
+    token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
+    t.embd_row = row;
+    for (int32_t j = 0; j < n_pos; ++j) {
+        t.pos[j] = pos[j];
+    }
+    tokens.push_back(t);
+    return size() - 1;
+}
+
+// remove the last entry, e.g. to roll back an add() whose set_embd() failed; false if empty
+bool common_batch::remove_last() {
+    if (tokens.empty()) {
+        return false;
+    }
+    tokens.pop_back();
+    return true;
+}
+
+llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
+    GGML_ASSERT(batch && "common_batch was not initialized with a context");
+    GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
+
+    llama_batch_ext * res = batch.get();
+    llama_batch_ext_clear(res);
+
+    for (int32_t i = off; i < off + n; ++i) {
+        const token & t = tokens[i];
+
+        int32_t idx;
+        if (t.id != LLAMA_TOKEN_NULL) {
+            idx = llama_batch_ext_add_token(res, t.seq_id, t.id);
+            if (idx < 0) {
+                GGML_ABORT("%s: failed to add token %d at index %d (error %d, n = %d)\n", __func__, t.id, i, idx, n);
+            }
+            llama_batch_ext_set_pos(res, idx, t.pos.data());
+            if (t.embd.data && !llama_batch_ext_set_embd_token(res, idx, t.embd)) {
+                GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
+            }
+        } else if (t.embd_row >= 0) {
+            idx = llama_batch_ext_add_embd_row(res, t.seq_id, t.embd_row);
+            if (idx < 0) {
+                GGML_ABORT("%s: failed to add embd row %d at index %d (error %d, n = %d)\n", __func__, t.embd_row, i, idx, n);
+            }
+            llama_batch_ext_set_pos(res, idx, t.pos.data());
+        } else {
+            idx = llama_batch_ext_add_embd(res, t.seq_id, t.embd);
+            if (idx < 0) {
+                GGML_ABORT("%s: failed to add embedding at index %d (error %d, n = %d)\n", __func__, i, idx, n);
+            }
+            llama_batch_ext_set_pos(res, idx, t.pos.data());
+        }
+        GGML_ASSERT(idx == i - off);
+
+        for (const llama_seq_id seq_id : t.seq_ids_extra) {
+            if (!llama_batch_ext_add_seq(res, idx, seq_id)) {
+                GGML_ABORT("%s: failed to add seq %d to the entry at index %d\n", __func__, seq_id, i);
+            }
+        }
+        if (t.output) {
+            llama_batch_ext_set_output_logits(res, idx, true);
+        }
+        if (t.state.data) {
+            llama_batch_ext_set_embd_state(res, idx, t.state); // contexts without a state input ignore it
+        }
+        if (t.state_row >= 0 && !llama_batch_ext_set_embd_state_row(res, idx, t.state_row)) {
+            GGML_ABORT("%s: failed to set the state row of the entry at index %d\n", __func__, i);
+        }
+        if (t.span != 0 && !(llama_batch_ext_set_pool_span(res, idx, t.span) && llama_batch_ext_set_pool_span_type(res, t.span, (llama_pool_span_type) t.span_type))) {
+            GGML_ABORT("%s: failed to set the span of the entry at index %d\n", __func__, i);
+        }
+        if (t.attn_scope != 0 && !llama_batch_ext_set_attn_scope(res, idx, t.attn_scope)) {
+            GGML_ABORT("%s: failed to set the attention scope of the entry at index %d\n", __func__, i);
+        }
+    }
+
+    return res;
+}
+
+common_batch common_batch_from_llama_batch(llama_context * ctx, const llama_batch & batch) {
+    common_batch res(ctx);
+
+    const bool has_token = batch.token != nullptr;
+    const bool has_embd  = batch.embd  != nullptr;
+
+    const size_t n_embd = llama_model_n_embd_inp(llama_get_model(ctx));
+
+    // no positions given: the legacy contract is that this batch was just decoded on ctx, so the
+    // memory already holds its rows and pos_max points at the batch's last row of each sequence.
+    // Rebuild the positions that decode used by counting back over the rows the batch holds.
+    // (Taking pos_max + 1 would hand out the positions of the *next* batch instead.)
+    auto * mem = llama_get_memory(ctx);
+    const llama_seq_id n_seq_max = (llama_seq_id) llama_n_seq_max(ctx);
+    std::vector<llama_pos> pos_next(n_seq_max, 0);
+    if (!batch.pos) {
+        // mirror llama_batch_compat::init, which generated the positions at decode: it counts a row
+        // against its first sequence id only, so a row shared with other sequences advanced their
+        // memory without advancing their position counter
+        std::vector<int32_t> n_rows(n_seq_max, 0);
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            const llama_seq_id s = batch.seq_id ? batch.seq_id[i][0] : 0;
+            if (s >= 0 && s < n_seq_max) {
+                n_rows[s]++;
+            }
+        }
+        for (llama_seq_id s = 0; s < n_seq_max; ++s) {
+            pos_next[s] = std::max(0, llama_memory_seq_pos_max(mem, s) + 1 - n_rows[s]);
+        }
+    }
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const int32_t      n_sid  = batch.seq_id && batch.n_seq_id ? batch.n_seq_id[i]  : 1;
+        const llama_seq_id seq_id = batch.seq_id                    ? batch.seq_id[i][0] : 0;
+
+        llama_pos pos[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
+        if (!batch.pos) {
+            // an out-of-range seq_id keeps pos 0 here and fails in add() with its documented error
+            if (seq_id >= 0 && seq_id < n_seq_max) {
+                pos[0] = pos_next[seq_id]++;
+            }
+        } else if (has_token) {
+            pos[0] = batch.pos[i];
+        } else {
+            // embedding batch: section-major layout pos[j*n_tokens + i]
+            for (int32_t j = 0; j < res.n_pos; ++j) {
+                pos[j] = batch.pos[j * batch.n_tokens + i];
+            }
+        }
+
+        const bool output = batch.logits ? batch.logits[i] != 0 : i == batch.n_tokens - 1;
+
+        const llama_embd embd = { has_embd ? batch.embd + (size_t) i * n_embd : nullptr, 1, n_embd };
+
+        int32_t idx;
+        if (has_token) {
+            idx = res.add(batch.token[i], pos[0], seq_id, output);
+            if (idx >= 0 && has_embd && !res.set_embd(idx, embd)) {
+                res.remove_last();
+                idx = -2;
+            }
+        } else {
+            idx = res.add_embd(embd, pos, seq_id, output);
+        }
+        if (idx < 0) {
+            // the caller sees a shorter batch than it passed in and treats that as a failure
+            LOG_ERR("%s: could not convert row %d of %d (error %d): batch full, token outside the vocab, bad row width or seq id\n",
+                    __func__, i, batch.n_tokens, idx);
+            res.clear();
+            return res;
+        }
+
+        if (n_sid > 1) {
+            // the target batch keeps every sequence id; the draft mirror (common_batch::token)
+            // holds one, so the draft implementations see only the first
+            static bool warned = false;
+            if (!warned) {
+                LOG_WRN("%s: token with %d sequence ids, the draft mirror keeps only the first one\n", __func__, n_sid);
+                warned = true;
+            }
+        }
+        for (int32_t s = 1; s < n_sid; ++s) {
+            if (!res.add_seq(idx, batch.seq_id[i][s])) {
+                LOG_ERR("%s: could not add seq id %d to row %d\n", __func__, batch.seq_id[i][s], i);
+                res.clear();
+                return res;
+            }
+        }
+    }
+
+    return res;
+}
+
+common_batch common_batch_get_one(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+    common_batch batch(ctx);
 
     auto mem = llama_get_memory(ctx);
-    llama_pos pos = mem ? llama_memory_seq_pos_max(mem, 0) + 1 : 0;
+    llama_pos pos = llama_memory_seq_pos_max(mem, 0) + 1; // -1 + 1 == 0 when the memory is empty
 
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
-        llama_batch_ext_set_pos(batch.get(), idx, &pos);
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const bool output = i == n_tokens - 1;
+        batch.add(tokens[i], pos, 0, output);
         pos++;
     }
 
-    if (!tokens.empty()) {
-        llama_batch_ext_set_output_logits(batch.get(), (int32_t) tokens.size() - 1, true);
-    }
-
     return batch;
+}
+
+common_batch common_batch_get_one(llama_context * ctx, const llama_tokens & tokens) {
+    return common_batch_get_one(ctx, tokens.data(), (int32_t) tokens.size());
 }
 
 bool common_prompt_batch_decode(
@@ -2320,6 +2913,11 @@ bool common_prompt_batch_decode(
                                int   n_batch,
                   std::string_view   state_path,
                               bool   save_state) {
+    // validate before building suffix iterators: an out-of-range n_new would point outside all_tokens
+    if (n_new < 0 || (size_t) n_new > all_tokens.size()) {
+        COM_ERR("n_new = %d is outside [0, %zu]\n", n_new, all_tokens.size());
+        return false;
+    }
     if (n_new == 0) {
         return true;
     }
@@ -2328,7 +2926,10 @@ bool common_prompt_batch_decode(
     if (save_state && n_new > 1) {
         const int n_tokens_before_last = n_new - 1;
 
-        GGML_ASSERT(n_new <= n_batch);
+        if (n_new > n_batch) {
+            COM_ERR("n_new = %d exceeds n_batch = %d\n", n_new, n_batch);
+            return false;
+        }
 
         // Decode all but the last token so we can save the memory state before decoding the last token.
         // This is done so we can restore the session state later and replay the last token.
@@ -2336,7 +2937,11 @@ bool common_prompt_batch_decode(
         // memory, so we can't just remove the last token from the memory and replay the last token which
         // is the reason for this logic.
         llama_tokens prefix_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_tokens_before_last);
-        llama_batch_ext_ptr batch_prefix = common_batch_ext_get_one(ctx, prefix_tokens);
+        common_batch batch_prefix = common_batch_get_one(ctx, prefix_tokens);
+        if (batch_prefix.size() != (int32_t) prefix_tokens.size()) {
+            COM_ERR("%s", "failed to build the prompt batch\n");
+            return false;
+        }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_prefix.get())) {
             COM_ERR("%s", "failed to eval\n");
             return false;
@@ -2346,10 +2951,11 @@ bool common_prompt_batch_decode(
         llama_state_save_file(ctx, state_path.data(), all_tokens.data(), all_tokens.size());
         COM_INF("saved session before last token to %s, n_new = %zu\n", state_path.data(), all_tokens.size());
 
-        llama_token last_token = all_tokens.back();
-        llama_batch_ext_ptr batch_last = common_batch_ext_get_one(ctx, { last_token });
-        llama_pos pos = n_past;
-        llama_batch_ext_set_pos(batch_last.get(), 0, &pos);
+        common_batch batch_last(ctx);
+        if (batch_last.add(all_tokens.back(), n_past, 0, true) < 0) {
+            COM_ERR("%s", "failed to add the last token to the batch\n");
+            return false;
+        }
 
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch_last.get())) {
             COM_ERR("%s", "failed to eval last token\n");
@@ -2358,7 +2964,11 @@ bool common_prompt_batch_decode(
         n_past++;
     } else {
         llama_tokens new_tokens(all_tokens.begin() + offset, all_tokens.begin() + offset + n_new);
-        llama_batch_ext_ptr batch = common_batch_ext_get_one(ctx, new_tokens);
+        common_batch batch = common_batch_get_one(ctx, new_tokens);
+        if (batch.size() != (int32_t) new_tokens.size()) {
+            COM_ERR("%s", "failed to build the prompt batch\n");
+            return false;
+        }
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             COM_ERR("%s", "failed to eval\n");
             return false;
@@ -2433,40 +3043,36 @@ void common_prompt_checkpoint::update_dft(
     }
 }
 
-void common_prompt_checkpoint::load_tgt(
+bool common_prompt_checkpoint::load_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) const {
     if (ctx == nullptr) {
-        return;
+        return true;
     }
 
     if (data_tgt.empty()) {
-        return;
+        return true;
     }
 
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
-    if (n != data_tgt.size()) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_tgt.size(), n);
-    }
+    return n == data_tgt.size();
 }
 
-void common_prompt_checkpoint::load_dft(
+bool common_prompt_checkpoint::load_dft(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) const {
     if (ctx == nullptr) {
-        return;
+        return true;
     }
 
     if (data_dft.empty()) {
-        return;
+        return true;
     }
 
     const size_t n = llama_state_seq_set_data_ext(ctx, data_dft.data(), data_dft.size(), seq_id, flags);
-    if (n != data_dft.size()) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", data_dft.size(), n);
-    }
+    return n == data_dft.size();
 }
 
 void common_prompt_checkpoint::clear_tgt() {

@@ -3,9 +3,9 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("ggml" C CXX ASM)
 
 ### GGML Version
-set(GGML_VERSION_MAJOR 0)
-set(GGML_VERSION_MINOR 25)
-set(GGML_VERSION_PATCH 3)
+set(GGML_VERSION_MAJOR 1)
+set(GGML_VERSION_MINOR 2)
+set(GGML_VERSION_PATCH 0)
 set(GGML_VERSION_BASE "${GGML_VERSION_MAJOR}.${GGML_VERSION_MINOR}.${GGML_VERSION_PATCH}")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/")
@@ -198,22 +198,47 @@ option(GGML_VULKAN_MEMORY_DEBUG             "ggml: enable Vulkan memory debug ou
 option(GGML_VULKAN_SHADER_DEBUG_INFO        "ggml: enable Vulkan shader debug info"           OFF)
 option(GGML_VULKAN_VALIDATE                 "ggml: enable Vulkan validation"                  OFF)
 option(GGML_VULKAN_RUN_TESTS                "ggml: run Vulkan tests"                          OFF)
+set   (GGML_VULKAN_SPIRV_INCLUDE_DIR "" CACHE PATH "ggml: override the SPIRV-Headers include directory")
 option(GGML_OPENMP                          "ggml: use OpenMP"                                ON)
 option(GGML_OPENMP_FETCH                    "ggml: fetch LLVM OpenMP"                         OFF)
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)
 option(GGML_SYCL_F16                        "ggml: use 16 bit floats for sycl calculations"   OFF)
+option(GGML_SYCL_SUPPORT_XMX                "ggml: build the XMX (DPAS) code paths in the SYCL backend" ON)
 option(GGML_SYCL_GRAPH                      "ggml: enable graphs in the SYCL backend"         ON)
 option(GGML_SYCL_HOST_MEM_FALLBACK          "ggml: allow host memory fallback in SYCL reorder (requires kernel 6.8+)" ON)
 option(GGML_SYCL_SUPPORT_LEVEL_ZERO_API     "ggml: use Level Zero API in SYCL backend"  ON)
 option(GGML_SYCL_DNN                        "ggml: enable oneDNN in the SYCL backend"         ON)
+option(GGML_SYCL_XMX_EMULATION              "ggml: compute XMX (dpas, joint_matrix) in software in the SYCL backend, for debugging" OFF)
 option(GGML_SYCL_DEVICE_CODE_SPLIT          "ggml: split SYCL device code per kernel"          ON)
+option(GGML_SYCL_FA_LARGE_GRF               "ggml: compile the 256-GRF variants of the SYCL flash-attention tile kernels (runtime knob GGML_SYCL_FA_LARGE_GRF)" OFF)
 set   (GGML_SYCL_TARGET "INTEL" CACHE STRING
                                             "ggml: sycl target device")
 set   (GGML_SYCL_DEVICE_ARCH "" CACHE STRING
                                             "ggml: sycl device architecture")
+set(GGML_SYCL_XMX_GATHER "AUTO" CACHE STRING "ggml: SYCL XMX gather kernels: AUTO, ON, or OFF")
+set_property(CACHE GGML_SYCL_XMX_GATHER PROPERTY TYPE STRING)
+set_property(CACHE GGML_SYCL_XMX_GATHER PROPERTY STRINGS AUTO ON OFF)
+include(${CMAKE_CURRENT_SOURCE_DIR}/src/ggml-sycl/xmx-gather.cmake)
+ggml_sycl_normalize_arch("${GGML_SYCL_DEVICE_ARCH}" GGML_SYCL_DEVICE_ARCH_NORMALIZED)
+set(GGML_SYCL_DEVICE_ARCH_NORMALIZED "${GGML_SYCL_DEVICE_ARCH_NORMALIZED}" CACHE INTERNAL "Normalized AOT targets" FORCE)
+ggml_sycl_xmx_gather_targets("${GGML_SYCL_XMX_GATHER}" "${GGML_SYCL_DEVICE_ARCH}" GGML_SYCL_XMX_GATHER_EFFECTIVE)
+if (NOT GGML_SYCL OR NOT GGML_SYCL_SUPPORT_XMX)
+    set(GGML_SYCL_XMX_GATHER_EFFECTIVE "OFF")
+endif()
+set(GGML_SYCL_XMX_GATHER_EFFECTIVE "${GGML_SYCL_XMX_GATHER_EFFECTIVE}" CACHE INTERNAL "Resolved gather targets" FORCE)
+if (GGML_SYCL)
+    message(STATUS "SYCL XMX gather: requested=${GGML_SYCL_XMX_GATHER}, effective=${GGML_SYCL_XMX_GATHER_EFFECTIVE}")
+endif()
 option(GGML_SYCL_SEPARATE_BUILD             "ggml: build in a nested project with its own C++ compiler, so the rest can use another compiler such as GCC or hipcc" OFF)
-set   (GGML_SYCL_SEPARATE_BUILD_CXX "icpx" CACHE STRING
-                                            "ggml: C++ compiler for GGML_SYCL_SEPARATE_BUILD")
+if (WIN32)
+    set(GGML_SYCL_SEPARATE_BUILD_CXX_DEFAULT "icx")
+else()
+    set(GGML_SYCL_SEPARATE_BUILD_CXX_DEFAULT "icpx")
+endif()
+set   (GGML_SYCL_SEPARATE_BUILD_CXX "${GGML_SYCL_SEPARATE_BUILD_CXX_DEFAULT}" CACHE STRING
+                                            "ggml: C++ compiler for GGML_SYCL_SEPARATE_BUILD (icx on Windows, icpx elsewhere)")
+set   (GGML_SYCL_SEPARATE_BUILD_ARGS "" CACHE STRING
+                                            "ggml: extra arguments for the GGML_SYCL_SEPARATE_BUILD nested configure, one -D per list element, | stands for ;")
 
 option(GGML_OPENVINO                        "ggml: use OPENVINO"                              OFF)
 
@@ -295,8 +320,6 @@ endif()
 #
 # Create CMake package
 #
-
-
 
 # Capture variables prefixed with GGML_.
 

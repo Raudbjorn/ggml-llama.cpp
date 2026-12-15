@@ -36,7 +36,7 @@ options:
   --no-warmup                               skip warmup runs before benchmarking
   --n-gen-warmup <n>                       generation tokens to run before timing (default: 1)
   -fitt, --fit-target <MiB>                 fit model to device memory with this margin per device in MiB (default: off)
-  -fitc, --fit-ctx <n>                      minimum ctx size for --fit-target (default: 4096)
+  -fitc, --fit-ctx <n>                      minimum ctx size for --fit-target (default: 0)
   -rpc, --rpc <rpc_servers>                 register RPC devices (comma separated)
 
 test parameters:
@@ -76,8 +76,6 @@ test parameters:
   -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio>
                                             (default: auto)
   -lzm, --lazy-mode <on|auto|off>           (default: auto)
-  -mmp, --mmap <0|1>                        (DEPRECATED IN FAVOUR OF --load-mode)
-  -dio, --direct-io <0|1>                   (DEPRECATED IN FAVOUR OF --load-mode)
   -embd, --embeddings <0|1>                 (default: 0)
   -ts, --tensor-split <ts0/ts1/..>          (default: 0)
   -ot --override-tensor <tensor name pattern>=<buffer type>;...

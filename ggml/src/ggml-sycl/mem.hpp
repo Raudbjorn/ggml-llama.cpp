@@ -2,6 +2,7 @@
 #define GGML_SYCL_MEM_HPP
 
 #include <sycl/sycl.hpp>
+#include "ggml-backend.h"
 
 enum MemoryAPIType {
     MEMORY_API_TYPE_LEVEL_ZERO = 0,
@@ -10,12 +11,10 @@ enum MemoryAPIType {
 
 const char* mem_api_int2str(int mem_api);
 
+ggml_backend_memory_status get_memory_size_status(sycl::device dev,
+    size_t & free_bytes, size_t & total_bytes, MemoryAPIType api_type);
+
 bool get_memory_size(sycl::device dev, size_t & free_bytes, size_t & total_bytes,
     MemoryAPIType api_type);
-
-// Non-aborting device memory query (defined in ggml-sycl.cpp). Returns false
-// when neither Level Zero Sysman nor the SYCL free-memory aspect could answer;
-// ggml_backend_sycl_get_device_memory() wraps it and GGML_ABORTs instead.
-bool sycl_get_mem_info(int device, size_t * free, size_t * total);
 
 #endif  // GGML_SYCL_MEM_HPP

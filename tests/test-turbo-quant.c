@@ -5,19 +5,51 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 extern void quantize_row_turbo3_0_ref(const float * x, void * y, int64_t k);
 extern void dequantize_row_turbo3_0(const void * x, float * y, int64_t k);
 extern void quantize_row_turbo4_0_ref(const float * x, void * y, int64_t k);
 extern void dequantize_row_turbo4_0(const void * x, float * y, int64_t k);
+extern void quantize_row_turbo5_0_ref(const float * x, void * y, int64_t k);
+extern void dequantize_row_turbo5_0(const void * x, float * y, int64_t k);
+extern void quantize_row_turbo6_0_ref(const float * x, void * y, int64_t k);
+extern void dequantize_row_turbo6_0(const void * x, float * y, int64_t k);
 extern void turbo_cpu_fwht_inverse(float * x, int group_size);
 
 _Static_assert(GGML_TYPE_TURBO2_0 == 43 && GGML_TYPE_TURBO3_0 == 44 && GGML_TYPE_TURBO4_0 == 45 &&
                GGML_TYPE_TQ3_1S == 46 && GGML_TYPE_TQ4_1S == 47 && GGML_TYPE_Q8_CR == 48 &&
-               GGML_TYPE_Q5_CR == 49 && GGML_TYPE_Q6_CR == 50, "stable serialized type IDs");
+               GGML_TYPE_Q5_CR == 49 && GGML_TYPE_Q6_CR == 50 && GGML_TYPE_TURBO5_0 == 51 &&
+               GGML_TYPE_TURBO6_0 == 52 && GGML_TYPE_TQ3_4S == 53 && GGML_TYPE_F8_E4M3 == 54, "stable runtime type IDs");
 
 /* Must match GGML_TQ_DOT_CHUNK in ggml/src/ggml-cpu/ggml-cpu.c. */
 #define TQ_DOT_CHUNK 256
+
+/* Relative RMSE of a quantize -> dequantize round trip on a Gaussian row of the given sigma. */
+static double roundtrip_rel_rmse(enum ggml_type type, float sigma, int64_t k) {
+    const struct ggml_type_traits * tr = ggml_get_type_traits(type);
+    float * src = malloc((size_t) k * sizeof(float));
+    float * out = malloc((size_t) k * sizeof(float));
+    void  * q   = malloc(ggml_row_size(type, k));
+    uint32_t state = 12345u;
+    for (int64_t i = 0; i < k; i += 2) {
+        state = state * 1664525u + 1013904223u; const float u1 = ((state >> 8) + 1.0f) / 16777217.0f;
+        state = state * 1664525u + 1013904223u; const float u2 = (state >> 8) / 16777216.0f;
+        const float r = sqrtf(-2.0f * logf(u1));
+        src[i]     = sigma * r * cosf(6.2831853f * u2);
+        src[i + 1] = sigma * r * sinf(6.2831853f * u2);
+    }
+    ggml_quantize_chunk(type, src, q, 0, 1, k, NULL);
+    tr->to_float(q, out, k);
+    double err = 0.0, ref = 0.0;
+    for (int64_t i = 0; i < k; i++) {
+        const double d = (double) out[i] - (double) src[i];
+        err += d * d;
+        ref += (double) src[i] * (double) src[i];
+    }
+    free(src); free(out); free(q);
+    return sqrt(err / ref);
+}
 
 /* Block-boundary invariant behind the chunked TurboQuant vec_dot kernels.
  *
@@ -139,16 +171,75 @@ int main(void) {
     printf("  Out: [%.4f, %.4f, %.4f, %.4f]\n",  (double)(output[0]), (double)(output[1]), (double)(output[2]), (double)(output[3]));
     mse = cosv = ni = no = 0;
     for (int i = 0; i < d; i++) { mse += (input[i]-output[i])*(input[i]-output[i]); cosv += input[i]*output[i]; ni += input[i]*input[i]; no += output[i]*output[i]; }
-    printf("  MSE=%.8f Cosine=%.6f\n\n",  (double)(mse/d), (double)(cosv/sqrtf(ni)/sqrtf(no)));
+    printf("  MSE=%.8f RMSE=%.6f sigma Cosine=%.6f\n\n",  (double)(mse/d), (double)(sqrtf(mse/ni)), (double)(cosv/sqrtf(ni)/sqrtf(no)));
+
+    /* Test 3b: turbo6
+     *
+     * Same convention and the same input as the turbo4 test above, so the two lines are
+     * directly comparable: 64 Lloyd-Max levels instead of 16 should cut the per-coordinate
+     * rmse from ~0.097 sigma to ~0.025 sigma. Dequant leaves the output in the rotated
+     * domain, so apply the inverse WHT before comparing. */
+    for (int i = 0; i < d; i++) input[i] = cosf(i*0.2f) * 5.0f;
+    quantize_row_turbo6_0_ref(input, buf, d);
+    dequantize_row_turbo6_0(buf, output, d);
+    turbo_cpu_fwht_inverse(output, d);
+    printf("Test 3b (turbo6): cos*5\n");
+    printf("  In:  [%.4f, %.4f, %.4f, %.4f]\n",  (double)(input[0]), (double)(input[1]), (double)(input[2]), (double)(input[3]));
+    printf("  Out: [%.4f, %.4f, %.4f, %.4f]\n",  (double)(output[0]), (double)(output[1]), (double)(output[2]), (double)(output[3]));
+    mse = cosv = ni = no = 0;
+    for (int i = 0; i < d; i++) { mse += (input[i]-output[i])*(input[i]-output[i]); cosv += input[i]*output[i]; ni += input[i]*input[i]; no += output[i]*output[i]; }
+    /* rmse per rotated coordinate in units of sigma = norm/sqrt(128): 0.025 expected for 64
+     * Lloyd-Max levels, 0.097 for turbo4's 16. */
+    printf("  MSE=%.8f RMSE=%.6f sigma Cosine=%.6f\n",  (double)(mse/d), (double)(sqrtf(mse/ni)), (double)(cosv/sqrtf(ni)/sqrtf(no)));
+    {
+        const float cos_turbo6  = cosv/sqrtf(ni)/sqrtf(no);
+        const float rmse_turbo6 = sqrtf(mse/ni);
+        if (!(cos_turbo6 > 0.999f) || !(rmse_turbo6 < 0.04f)) {
+            printf("=== FAILED: turbo6 cosine %.6f rmse %.6f sigma (want > 0.999, < 0.04) ===\n",
+                   (double) cos_turbo6, (double) rmse_turbo6);
+            return 1;
+        }
+    }
+    printf("\n");
+
+    /* Test 3c: turbo5
+     *
+     * Same convention and the same input as the turbo4 test above, so the two lines are
+     * directly comparable: 32 Lloyd-Max levels give a per-coordinate rmse of ~0.050 sigma
+     * (turbo6 0.025, turbo4 0.097). Dequant leaves the output in the rotated domain, so apply
+     * the inverse WHT before comparing. */
+    for (int i = 0; i < d; i++) input[i] = cosf(i*0.2f) * 5.0f;
+    quantize_row_turbo5_0_ref(input, buf, d);
+    dequantize_row_turbo5_0(buf, output, d);
+    turbo_cpu_fwht_inverse(output, d);
+    printf("Test 3c (turbo5): cos*5\n");
+    printf("  In:  [%.4f, %.4f, %.4f, %.4f]\n",  (double)(input[0]), (double)(input[1]), (double)(input[2]), (double)(input[3]));
+    printf("  Out: [%.4f, %.4f, %.4f, %.4f]\n",  (double)(output[0]), (double)(output[1]), (double)(output[2]), (double)(output[3]));
+    mse = cosv = ni = no = 0;
+    for (int i = 0; i < d; i++) { mse += (input[i]-output[i])*(input[i]-output[i]); cosv += input[i]*output[i]; ni += input[i]*input[i]; no += output[i]*output[i]; }
+    /* rmse per rotated coordinate in units of sigma = norm/sqrt(128): 0.050 expected for 32
+     * Lloyd-Max levels. */
+    printf("  MSE=%.8f RMSE=%.6f sigma Cosine=%.6f\n",  (double)(mse/d), (double)(sqrtf(mse/ni)), (double)(cosv/sqrtf(ni)/sqrtf(no)));
+    {
+        const float cos_turbo5  = cosv/sqrtf(ni)/sqrtf(no);
+        const float rmse_turbo5 = sqrtf(mse/ni);
+        if (!(cos_turbo5 > 0.998f) || !(rmse_turbo5 < 0.07f)) {   // 5-bit Lloyd-Max: rmse ~0.05 sigma -> cos ~ 1 - rmse^2/2 = 0.99875
+            printf("=== FAILED: turbo5 cosine %.6f rmse %.6f sigma (want > 0.998, < 0.07) ===\n",
+                   (double) cos_turbo5, (double) rmse_turbo5);
+            return 1;
+        }
+    }
+    printf("\n");
 
     /* Test 4: chunk-boundary invariant for every type with a chunked vec_dot */
     printf("Test 4: chunked dequant == whole-row dequant\n");
     {
         const enum ggml_type types[] = {
-            GGML_TYPE_TQ3_1S, GGML_TYPE_TQ4_1S,
+            GGML_TYPE_TQ3_1S, GGML_TYPE_TQ4_1S, GGML_TYPE_TQ3_4S,
             GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0,
+            GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0,
         };
-        const char * names[] = { "tq3_1s", "tq4_1s", "turbo2_0", "turbo3_0", "turbo4_0" };
+        const char * names[] = { "tq3_1s", "tq4_1s", "tq3_4s", "turbo2_0", "turbo3_0", "turbo4_0", "turbo6_0", "turbo5_0" };
         /* straddle TQ_DOT_CHUNK from both sides, plus a realistic row */
         const int64_t lens[] = { 128, 256, 384, 512, 4096 };
 
@@ -161,6 +252,43 @@ int main(void) {
         printf("\n");
         if (failures) {
             printf("=== FAILED: %d chunk-boundary mismatches ===\n", failures);
+            return 1;
+        }
+    }
+
+    /* Test 5: small-magnitude rows keep their precision (the fp16 block scales must not underflow) */
+    printf("Test 5: round-trip relative RMSE on small Gaussian rows\n");
+    {
+        const enum ggml_type types[] = { GGML_TYPE_TQ3_1S, GGML_TYPE_TQ3_4S };
+        const char * names[] = { "tq3_1s", "tq3_4s" };
+        const float sigmas[] = { 1e-2f, 1e-4f, 1e-5f, 1e-6f };
+        int failures = 0;
+        for (int t = 0; t < 2; t++) {
+            for (int i = 0; i < 4; i++) {
+                const double e = roundtrip_rel_rmse(types[t], sigmas[i], 4096);
+                const int ok = e < 0.25;
+                printf("  %-9s sigma=%-6g rel_rmse=%.4f %s\n", names[t], (double) sigmas[i], e, ok ? "ok" : "FAIL");
+                failures += !ok;
+            }
+        }
+        printf("\n");
+        if (failures) {
+            printf("=== FAILED: %d small-scale round trips ===\n", failures);
+            return 1;
+        }
+    }
+
+    // TQ3_4S has one fp16 scale at the start of each 56-byte super-block.
+    uint16_t blocks[2][28] = { { 0 }, { 0x7bff } };
+    if (!ggml_validate_row_data(GGML_TYPE_TQ3_4S, blocks, sizeof(blocks))) {
+        fprintf(stderr, "TQ3_4S rejected a finite scale\n");
+        return 1;
+    }
+    const uint16_t nonfinite[] = { 0x7c00, 0xfc00, 0x7e00 };
+    for (size_t i = 0; i < sizeof(nonfinite)/sizeof(nonfinite[0]); ++i) {
+        blocks[1][0] = nonfinite[i];
+        if (ggml_validate_row_data(GGML_TYPE_TQ3_4S, blocks, sizeof(blocks))) {
+            fprintf(stderr, "TQ3_4S accepted a non-finite scale in the second block\n");
             return 1;
         }
     }

@@ -1,5 +1,4 @@
 #include "../ggml/src/ggml-sycl/fusion.hpp"
-#include "../ggml/src/ggml-sycl/fused-gemm.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -97,9 +96,9 @@ int main() {
     for (auto prec : { GGML_PREC_UNDEFINED, GGML_PREC_F32, GGML_PREC_BF16, GGML_PREC_F16, GGML_PREC_Q8, GGML_PREC_Q4 }) {
         GGML_ASSERT(ggml_prec_set_src(&dst, prec, 1));
         const bool allow_f16 = prec != GGML_PREC_F32 && prec != GGML_PREC_BF16;
-        GGML_ASSERT(ggml_sycl_mul_mat_src1_allows(&dst, GGML_PREC_BF16) == (prec != GGML_PREC_F32));
-        GGML_ASSERT(ggml_sycl_mul_mat_src1_allows(&dst, GGML_PREC_F16) == allow_f16);
-        GGML_ASSERT(ggml_sycl_mul_mat_src1_allows(&dst, GGML_PREC_Q8) == (allow_f16 && prec != GGML_PREC_F16));
+        GGML_ASSERT(ggml_sycl_src1_allows(&dst, GGML_PREC_BF16) == (prec != GGML_PREC_F32));
+        GGML_ASSERT(ggml_sycl_src1_allows(&dst, GGML_PREC_F16) == allow_f16);
+        GGML_ASSERT(ggml_sycl_src1_allows(&dst, GGML_PREC_Q8) == (allow_f16 && prec != GGML_PREC_F16));
     }
 
     bool ok = true;

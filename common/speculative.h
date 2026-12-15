@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "speculative-cycle.h"
 
 struct common_speculative;
 
@@ -37,6 +38,25 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
 
 common_params common_base_params_to_speculative(const common_params & params);
 
+// Where the speculative checkpoints of one sequence of a context are kept.
+struct common_speculative_checkpoint_place {
+    llama_state_seq_flags flags     = 0; // state flags of the latest checkpoint, 0 before the first one
+    size_t                size_copy = 0; // tensor bytes of the copy the context holds on the device
+};
+
+// Picks the state flags for the next speculative checkpoint of one sequence of ctx and records them in place.
+// Call it before every checkpoint update; the load that follows has to use place.flags.
+// LLAMA_STATE_SEQ_FLAGS_ON_DEVICE keeps a device copy that --fit does not measure and that is allocated
+// again whenever its size changes. It is chosen only while every device of the model keeps its margin free
+// after the copy has grown to the new size. Otherwise the checkpoint stays on the host.
+// The whole growth is checked against each device, which overstates a device's part of a split model.
+// margins are indexed like --fit-target: by the device order of model_margins, the model they were given
+// for. A device that model does not use keeps the largest margin free.
+llama_state_seq_flags common_speculative_checkpoint_flags(
+        common_speculative_checkpoint_place & place,
+        llama_context * ctx, llama_seq_id seq_id,
+        const std::vector<size_t> & margins, const llama_model * model_margins);
+
 struct common_speculative_output_limits {
     int32_t total;
     int32_t per_seq;
@@ -45,6 +65,9 @@ struct common_speculative_output_limits {
 // return the output limits needed for speculative decoding
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
+
+// return true if the target and draft models have compatible vocabs
+bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
 
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
@@ -69,14 +92,32 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // Optional candidate rows for callers. MTP verification uses the finalized proposal, not this buffer.
+    std::vector<std::vector<llama_token_data>> * result_q = nullptr;
+
+    // the target's temp and seed, read only when the drafter samples probabilistically
+    float    temp = 1.0f;
+    uint32_t seed = LLAMA_DEFAULT_SEED;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
+// Request/proposal metadata stays behind the opaque context, outside the legacy parameter layout.
+void common_speculative_set_request_id(common_speculative * spec, llama_seq_id seq_id, int64_t request_id);
+uint64_t common_speculative_get_proposal_id(const common_speculative * spec, llama_seq_id seq_id);
+
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
-// process the batch and update the internal state of the speculative context
+// process a batch already evaluated by the target and update the speculative context's internal state
+// returns true for a null spec; otherwise stops at the first implementation returning false
+// updates made by earlier implementations are retained on failure
+bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// legacy llama_batch input, converted with common_batch_from_llama_batch() when spec has a target context
+// returns false if conversion fails; without explicit positions, target memory must still end at this batch
+// otherwise has the same result and state-update behavior as the common_batch overload
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
@@ -84,6 +125,40 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// Immutable MTP snapshot; also available with P06 enabled and cycle logging disabled.
+struct common_sampler;
+struct common_speculative_sampling_config {
+    float temperature = 0;
+    float top_p = 1;
+};
+// Pure parser for initialization and environment fixtures; error names the rejected variable/value.
+bool common_speculative_sampling_parse(const char * temperature, const char * top_p,
+        common_speculative_sampling_config & config, std::string & error);
+// Completed P06 decisions may need KV repair, but must never be sampled again.
+// The caller's draft stores the selected prefix plus the unprocessed correction.
+struct common_speculative_repair {
+    bool pending = false;
+    size_t n_draft = 0;
+
+    bool prepare(llama_tokens & draft, const llama_tokens & selected, bool stops_at_eog);
+    size_t n_decode(const llama_tokens & draft) const;
+    llama_tokens finish(const llama_tokens & draft);
+    void clear();
+};
+
+llama_tokens common_speculative_sample_and_accept(common_speculative * spec, llama_seq_id seq,
+        common_sampler * sampler, llama_context * ctx, const std::vector<int> & idxs,
+        const llama_tokens & draft, uint64_t proposal, bool replay, bool grammar_first = false,
+        bool * used_distribution = nullptr);
+void common_speculative_invalidate(common_speculative * spec, llama_seq_id seq);
+
+const common_speculative_cycle_record * common_speculative_cycle_get(const common_speculative * spec, llama_seq_id seq);
+void common_speculative_cycle_finish(common_speculative * spec, llama_seq_id seq, uint64_t proposal, size_t accepted);
+void common_speculative_cycle_cancel(common_speculative * spec, llama_seq_id seq);
+std::shared_ptr<common_speculative_cycle_phase> common_speculative_verify_begin(
+        common_speculative * spec, const std::vector<common_speculative_cycle_participant> & participants);
+void common_speculative_verify_end(common_speculative * spec, const std::shared_ptr<common_speculative_cycle_phase> & phase);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

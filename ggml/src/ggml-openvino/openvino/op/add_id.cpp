@@ -52,8 +52,10 @@ OutputVector translate_add_id(const NodeContext & context) {
         ids = std::make_shared<ov::op::v0::Convert>(ids, ov::element::i32);
     }
 
+    const auto masked = mask_skip_ids(ids);
     auto gather_axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
-    ov::Output<ov::Node> selected_bias = std::make_shared<ov::op::v8::Gather>(bias, ids, gather_axis);
+    ov::Output<ov::Node> selected_bias = std::make_shared<ov::op::v8::Gather>(bias, masked.ids, gather_axis);
+    selected_bias = zero_skipped_rows(selected_bias, masked.skip);
     selected_bias = std::make_shared<ov::op::v1::Reshape>(
         selected_bias, std::make_shared<ov::op::v3::ShapeOf>(input, ov::element::i64), false);
 
