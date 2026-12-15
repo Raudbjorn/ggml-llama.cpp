@@ -58,12 +58,14 @@ struct llama_cparams {
     bool op_offload;
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
+    bool sched_async_cpu;    // CPU splits on a scheduler worker thread
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    uint32_t moe_spec_router_k = 0; // llama-moe-trace diagnostic, see llama_context_params
     int prefetch_experts_slots = 0; // --prefetch-experts-slots: MoE expert H2D staging slots (0 = off, >=2 enables full-tensor lookahead prefetch; capped at 4)
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer

@@ -462,6 +462,7 @@ Debug output, switches that turn a default optimization off, experimental option
 - Qwen3-VL image input on the CPU needs a 32 GB system (peak about 14 GB of RAM).
 - Mamba-based models (for example Falcon-H1): on CPU and GPU, the perplexity is slightly higher than with the ggml CPU backend.
 - Quantized KV cache (`-ctk` / `-ctv`) is experimental. `q8_0` and `q4_0` run on CPU and GPU with flash attention on (`-fa on`); not on the NPU. It saves memory at long contexts, but decode and prompt processing are slower than with `f16`, because the attended rows are converted to `f16` at each step. Use it when the KV cache does not fit in memory otherwise.
+- MoE: an expert id of `-1` produces a zero row in `MUL_MAT_ID` and leaves the input row unchanged in `ADD_ID`. On the GatherMatmul path, the router's `ARGSORT` or `TOP_K` indices keep a single operation that can be fused. Other ids, including [static expert pack](MOE-PACK.md) remaps, use one GatherMatmul per slot because the CPU plugin assumes distinct indices within each token.
 
 ### GPU
 

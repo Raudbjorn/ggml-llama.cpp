@@ -2,6 +2,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -24,6 +25,28 @@ int main() {
     }
 
     llama_backend_init();
+
+    // The same 1:2 split must survive both a large row product and a sum above FLT_MAX.
+    for (float weight : { 1.0f, 1e38f, std::numeric_limits<float>::max() }) {
+        std::vector<float> shares(llama_max_devices());
+        shares[0] = weight / 2;
+        shares[1] = weight;
+        auto params = llama_model_default_params();
+        params.tensor_split = shares.data();
+        params.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, params));
+        init_model(*model, 1);
+        model->hparams.n_head_arr.fill(6);
+        model->hparams.n_head_kv_arr.fill(6);
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, true }));
+        model->tensors_by_name.emplace_back("blk.0.attn_output.weight", ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 24, 24));
+        ggml_tensor * k = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 24, 32);
+        ggml_set_name(k, "cache_k_l0");
+        llama_meta_device_get_split_state_userdata ud = { 2, model.get() };
+        const auto split = llama_meta_device_get_split_state(k, &ud);
+        GGML_ASSERT(split.axis == GGML_BACKEND_SPLIT_AXIS_0);
+        GGML_ASSERT(split.ne[0] == 8 && split.ne[1] == 16);
+    }
 
     {
         std::string errors;

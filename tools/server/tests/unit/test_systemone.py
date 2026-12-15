@@ -591,6 +591,20 @@ def test_systemone_vllm_decision2_strict(data: dict):
     assert res.status_code == 400
 
 
+def test_systemone_on_decision_only_model_with_schema_scoring_enabled():
+    global server
+    server.decision_seqs = 6
+    server.start()
+    res = server.make_request("POST", "/v1/decision", data={
+        "schema": {"angry": {"type": "boolean", "description": "Is the customer angry?"}},
+        "contexts": [TEST_STATE],
+    })
+    assert res.status_code == 501
+    res = server.make_request("POST", "/v1/systemone", data={"state": TEST_STATE, "questions": TEST_QUESTIONS})
+    assert res.status_code == 200
+    assert "angry" in res.body["answers"]
+
+
 def test_systemone_granite_switch_generate():
     global server
     server = ServerPreset.tinydecision("granite-switch")

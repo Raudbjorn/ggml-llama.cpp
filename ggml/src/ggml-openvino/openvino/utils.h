@@ -24,6 +24,18 @@ std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::Node> & node,
 
 OutputVector rename_outputs_with_suffix(const OutputVector & outputs, const std::string & suffix);
 
+// Gather treats negative ids as indices from the end. Substitute expert 0 for -1, then
+// select zero rather than multiplying by a mask: the substituted row can be non-finite.
+struct skip_ids {
+    ov::Output<ov::Node> ids;  // ids with -1 replaced by 0
+    ov::Output<ov::Node> skip; // [n_tokens, n_used] boolean, empty for router TopK indices
+};
+
+skip_ids mask_skip_ids(const ov::Output<ov::Node> & ids);
+
+// Broadcast the mask over each row of a rank-3 or rank-4 result.
+ov::Output<ov::Node> zero_skipped_rows(const ov::Output<ov::Node> & value, const ov::Output<ov::Node> & skip_rows);
+
 std::vector<float> bilinear_antialias_projection(size_t input_size, size_t output_size, bool transpose);
 ov::Output<Node> vision_reshape_target(const NodeContext & context);
 

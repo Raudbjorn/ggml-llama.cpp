@@ -2381,10 +2381,38 @@ void GgmlOvDecoder::compute_model_inputs() {
 void GgmlOvDecoder::compute_model_outputs() {
     m_model_outputs.clear();
     m_model_output_names.clear();
+    const auto uses_in_graph = [this](const ggml_tensor * t) {
+        int n = 0;
+        for (int i = 0; i < m_cgraph->n_nodes; i++) {
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                n += m_cgraph->nodes[i]->src[j] == t;
+            }
+        }
+        return n;
+    };
     for (int node_n = 0; node_n < m_cgraph->n_nodes; node_n++) {
         auto * cur_node = m_cgraph->nodes[node_n];
         // if the node op is NONE means this node is not used at all, we can skip it directly without adding to model outputs.
-        if (cur_node->op == GGML_OP_NONE || cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+        if (cur_node->op == GGML_OP_NONE) {
+            continue;
+        }
+        const int cur_node_use_count = ggml_node_get_use_count(m_cgraph, node_n);
+        // llama flags result_norm in every graph but reads it only with embeddings on, when it has no consumer.
+        const bool unread_embd = strcmp(cur_node->name, "result_norm") == 0 && cur_node_use_count > 0;
+        const bool explicit_output = (cur_node->flags & GGML_TENSOR_FLAG_OUTPUT) && !unread_embd;
+        if (cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+            // A scheduler split is a view of the whole graph, so a view consumed by a later split
+            // reads its source's memory: write the source back when it is computed here. A view
+            // nothing consumes is a graph output (an eval callback reads it), so it is written too.
+            ggml_tensor * src = cur_node->view_src;
+            if (src == nullptr || src->op == GGML_OP_NONE || src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE ||
+                (!explicit_output && cur_node_use_count > 0 && cur_node_use_count == uses_in_graph(cur_node)) ||
+                std::find(m_cgraph->nodes, m_cgraph->nodes + node_n, src) == m_cgraph->nodes + node_n) {
+                continue;
+            }
+            std::string src_name = get_tensor_ov_name(m_cgraph, src);
+            m_model_outputs[src_name] = src;
+            m_model_output_names.insert(src_name);
             continue;
         }
         const bool runtime_recurrent_write = !m_naive && is_recurrent_cache(cur_node->view_src) &&
@@ -2394,11 +2422,7 @@ void GgmlOvDecoder::compute_model_outputs() {
             continue;
         }
         const bool inactive_top_k = is_sampling_top_k(cur_node) && !(cur_node->flags & GGML_TENSOR_FLAG_COMPUTE);
-        auto cur_node_use_count = m_cgraph->use_counts[ggml_hash_find(&m_cgraph->visited_hash_set, cur_node)];
-        // llama flags result_norm in every graph but reads it only with embeddings on, when it has no consumer
-        // and is kept by the rule below.
-        const bool unread_embd = strcmp(cur_node->name, "result_norm") == 0 && cur_node_use_count > 0;
-        if (((cur_node->flags & GGML_TENSOR_FLAG_OUTPUT) && !unread_embd) || inactive_top_k) {
+        if (explicit_output || inactive_top_k) {
             const auto name = get_tensor_ov_name(m_cgraph, cur_node);
             m_model_outputs[name] = cur_node;
             m_model_output_names.insert(name);
@@ -2422,19 +2446,10 @@ void GgmlOvDecoder::compute_model_outputs() {
                 cur_node = cur_node->view_src;
             }
         } else {
-            int input_use_count = 0;
-            for (int i = 0; i < m_cgraph->n_nodes; i++) {
-                ggml_tensor * node = m_cgraph->nodes[i];
-                for (int j = 0; j < GGML_MAX_SRC; j++) {
-                    if (node->src[j] != NULL && node->src[j] == cur_node) {
-                        input_use_count++;
-                    }
-                }
-            }
             // op tests (the naive path) can read any node of the graph, e.g. the intermediate sum of a fused
             // ADD + RMS_NORM + MUL, so every node is a model output there. An in-place node is written back
             // through its view_src, as when it has no consumer.
-            if (input_use_count == cur_node_use_count) {
+            if (uses_in_graph(cur_node) == cur_node_use_count) {
                 if (!m_naive) {
                     cur_node = nullptr;
                 } else if (::is_inplace_op(cur_node)) {
@@ -3182,6 +3197,10 @@ std::vector<std::string> GgmlOvDecoder::get_output_names(int node_idx) const {
             if (m_model_params.has_rs_rollback) {
                 return {m_node_info_list[node_idx].node_name, attn_name, state_name};
             }
+            // A view crossing a split needs the packed source, not just these two internal ports.
+            if (m_model_output_names.count(m_node_info_list[node_idx].node_name)) {
+                return {m_node_info_list[node_idx].node_name};
+            }
             return {attn_name, state_name};
         }
     }
@@ -3560,6 +3579,9 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
                 auto dynamic_dim_idx = m_node_dynamic_dims[node->src[0]];
                 if (ggml_are_same_shape(node, node->src[0])) {
                     m_node_dynamic_dims[node] = dynamic_dim_idx;
+                } else if (ggml_is_vector(node)) {
+                    // Flattening merges the token axis into the vector length (e.g. top-k expert IDs).
+                    m_node_dynamic_dims[node] = 0;
                 } else {
                     size_t src_logical_nb[GGML_MAX_DIMS];
                     src_logical_nb[0] = ggml_type_size(node->src[0]->type);

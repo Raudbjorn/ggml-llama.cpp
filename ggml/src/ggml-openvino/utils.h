@@ -22,11 +22,10 @@
 #include <utility>
 #include <vector>
 
-// Cache key for a translated/compiled graph. Node count plus the two end node names identify a
-// graph during inference, where the same few graphs repeat for the whole session. The list of
-// external input names below tells those apart more precisely, but it walks every node and every
-// src slot, so it is built only when GGML_OPENVINO_FULL_GRAPH_KEY is set. Sampler row names are
-// always included, along with weight allocation generations. Static or unqualified image graphs
+// Cache key for a translated/compiled graph. Include the op sequence, end node names,
+// sampler row names and weight allocation generations. Building the full external input
+// descriptors walks every node and src slot, so inference only does that when
+// GGML_OPENVINO_FULL_GRAPH_KEY is set. Static or unqualified image graphs
 // also include input shapes. Op tests run many small graphs that can share a node count and end
 // names, and need the full key.
 struct graph_key {
@@ -34,7 +33,7 @@ struct graph_key {
     int n_leaves;
     std::string first_node_name;
     std::string last_node_name;
-    // External source descriptors, sampler row names and image shapes.
+    // Packed op sequence, external source descriptors, sampler row names and image shapes.
     std::vector<std::string> input_srcs;
     // Process-local identities used only by the private cache key.
     std::vector<size_t> weight_buffer_ids;
@@ -46,9 +45,14 @@ struct graph_key {
             last_node_name = cgraph->nodes[n_nodes - 1]->name;
         }
 
+        // Hybrid MoE graphs can have equal node counts and endpoints but different
+        // reductions, shifting the node ordinals used in compiled KV port names.
+        static_assert(GGML_OP_COUNT <= 256, "graph key stores one byte per op");
+        input_srcs.emplace_back(n_nodes, '\0');
         std::unordered_set<ggml_backend_buffer_t> weight_buffers;
         for (int i = 0; i < n_nodes; ++i) {
             const auto * node = cgraph->nodes[i];
+            input_srcs.front()[i] = static_cast<char>(node->op);
             if (node->op == GGML_OP_MUL_MAT && ggml_prec_get_src(node, 1) == GGML_PREC_F32) {
                 // Node precision guards are part of the compiled graph, including in the dynamic disk cache.
                 input_srcs.push_back("f32_matmul_" + std::to_string(i));

@@ -38,10 +38,12 @@
 #include <openvino/op/slice.hpp>
 #include <openvino/op/split.hpp>
 #include <openvino/op/squeeze.hpp>
+#include <openvino/op/strided_slice.hpp>
 #include <openvino/op/subtract.hpp>
 #include <openvino/op/transpose.hpp>
 #include <openvino/op/unsqueeze.hpp>
 #include <openvino/op/util/precision_sensitive_attribute.hpp>
+#include <openvino/op/util/topk_base.hpp>
 #include <string>
 
 namespace ov {
@@ -106,6 +108,45 @@ std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::op::v3::Shape
 
 std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::Node> & node, const std::vector<int> & dims) {
     return get_dimensions(std::make_shared<ov::op::v3::ShapeOf>(node), dims);
+}
+
+// TopK indices are never -1. Model graphs take the ids from the router's TopK through views and
+// reshapes, so they skip the -1 handling below and keep the GatherMatmul pattern that the GPU MoE
+// fusion matches.
+static bool ids_from_topk(ov::Output<ov::Node> ids) {
+    for (;;) {
+        const auto node = ids.get_node_shared_ptr();
+        if (ov::is_type<ov::op::util::TopKBase>(node)) {
+            return ids.get_index() == 1;
+        }
+        if (!ov::is_type<ov::op::v1::Reshape>(node) && !ov::is_type<ov::op::v0::Unsqueeze>(node) &&
+            !ov::is_type<ov::op::v0::Squeeze>(node) && !ov::is_type<ov::op::v0::Convert>(node) &&
+            !ov::is_type<ov::op::v1::Transpose>(node) && !ov::is_type<ov::op::v8::Slice>(node) &&
+            !ov::is_type<ov::op::v1::StridedSlice>(node)) {
+            return false;
+        }
+        ids = node->input_value(0);
+    }
+}
+
+skip_ids mask_skip_ids(const ov::Output<ov::Node> & ids) {
+    if (ids_from_topk(ids)) {
+        return {ids, {}};
+    }
+    auto minus_one = ov::op::v0::Constant::create(ids.get_element_type(), ov::Shape{}, {-1});
+    auto zero      = ov::op::v0::Constant::create(ids.get_element_type(), ov::Shape{}, {0});
+    auto skip      = std::make_shared<ov::op::v1::Equal>(ids, minus_one);
+    return { std::make_shared<ov::op::v1::Select>(skip, zero, ids), skip };
+}
+
+ov::Output<ov::Node> zero_skipped_rows(const ov::Output<ov::Node> & value, const ov::Output<ov::Node> & skip_rows) {
+    if (!skip_rows.get_node()) {
+        return value;
+    }
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto skip = std::make_shared<ov::op::v0::Unsqueeze>(skip_rows, axis);
+    auto zero = ov::op::v0::Constant::create(value.get_element_type(), ov::Shape{}, {0.0f});
+    return std::make_shared<ov::op::v1::Select>(skip, zero, value);
 }
 
 OutputVector rename_outputs_with_suffix(const OutputVector & outputs, const std::string & suffix) {

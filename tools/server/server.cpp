@@ -157,6 +157,39 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_parallel = 4;
             params.kv_unified = true;
         }
+
+        // decision branches fork from the prompt with llama_memory_seq_cp; a unified KV cache lets
+        // them share the prompt's cells, and keeps the slots' context from shrinking by n_seq_max
+        if (params.n_seq_decision > 0) {
+            if (params.n_parallel > 256 - params.n_seq_decision) {
+                SRV_ERR("--parallel %d + --decision-seqs %d exceed the 256 sequences of a context\n",
+                        params.n_parallel, params.n_seq_decision);
+                return false;
+            }
+            if (!params.kv_unified) {
+                SRV_INF("--decision-seqs %d: enabling the unified KV cache\n", params.n_seq_decision);
+                params.kv_unified = true;
+            }
+        }
+
+        // the context reserves a graph of n_seq_max equal sequences and rounds a ubatch that is no
+        // multiple of the count up past its outputs; mean pooling then aborts in ggml_mul_mat
+        // (--parallel 7 alone does too), so embeddings round the ubatch down to a multiple
+        const int32_t n_seq = params.n_parallel + params.n_seq_decision;
+        const int32_t n_ub  = std::min(params.n_batch, params.n_ubatch);
+        if (params.embedding && n_seq > 1 && n_ub % n_seq != 0 &&
+            (params.pooling_type == LLAMA_POOLING_TYPE_MEAN || params.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED)) {
+            if (n_ub < n_seq) {
+                SRV_ERR("embeddings: n_ubatch %d is smaller than the %d sequences (--parallel plus --decision-seqs)\n",
+                        n_ub, n_seq);
+                return false;
+            }
+            const int32_t n = n_ub - n_ub % n_seq;
+            SRV_WRN("embeddings with %d sequences: setting n_batch = n_ubatch = %d, a multiple of the sequence count\n",
+                    n_seq, n);
+            params.n_batch  = n;
+            params.n_ubatch = n;
+        }
     }
 
     // size the KV pool from --kv-unified-per-slot, unless the user pinned it with -c
@@ -227,6 +260,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/rerank",                ex_wrapper(routes.post_rerank));
     ctx_http.post("/v1/reranking",             ex_wrapper(routes.post_rerank));
     ctx_http.post("/v1/systemone",             ex_wrapper(routes.post_systemone));
+    ctx_http.post("/decision",                 ex_wrapper(routes.post_schema_decision));
+    ctx_http.post("/v1/decision",              ex_wrapper(routes.post_schema_decision));
     ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
@@ -630,6 +665,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_embeddings_oai         = models_routes->proxy_post;
     routes.post_rerank                 = models_routes->proxy_post;
     routes.post_systemone              = models_routes->proxy_post;
+    routes.post_schema_decision        = models_routes->proxy_post;
     routes.post_tokenize               = models_routes->proxy_post;
     routes.post_detokenize             = models_routes->proxy_post;
     routes.post_apply_template         = models_routes->proxy_post;

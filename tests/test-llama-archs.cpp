@@ -180,6 +180,10 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     }
 }
 
+// Zero selects the architecture's default expert count.
+static uint32_t g_n_expert      = 0;
+static uint32_t g_n_expert_used = 0;
+
 static void usage(char ** argv) {
     LOG("Usage: %s [options]\n\n", argv[0]);
     LOG("Options:\n");
@@ -187,6 +191,8 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  --n-expert <N>           Experts per MoE layer (default: architecture-specific)\n");
+    LOG("  --n-expert-used <N>      Experts routed per token (default: 2, 1 for zaya1)\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
@@ -819,9 +825,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // a latent width distinct from n_ff_exp catches a transposed routed_down / routed_up
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,       arch == LLM_ARCH_HY_V4_FLASH ? uint32_t(64) : n_ff);
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
-        // with more experts than a ubatch uses, the copy of the used experts in host memory skips some of them
-        ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
-        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(arch == LLM_ARCH_ZAYA1 ? 1 : 2)); // ZAYA routes top-1
+        // More experts than a ubatch uses exercises selective copies from host memory.
+        const uint32_t default_experts = host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2;
+        const uint32_t n_expert = g_n_expert ? g_n_expert : default_experts;
+        const uint32_t n_used   = g_n_expert_used ? g_n_expert_used : (arch == LLM_ARCH_ZAYA1 ? 1 : 2);
+        if (n_used > n_expert) {
+            throw std::runtime_error(string_format("--n-expert-used %u exceeds the %u experts of the %s fixture; set --n-expert",
+                                                   n_used, n_expert, llama_arch_name(arch)));
+        }
+        ms.add_kv(LLM_KV_EXPERT_COUNT,               n_expert);
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          n_used);
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
 
         uint32_t gating_func = 2;
@@ -2117,6 +2130,18 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--n-expert") == 0 || strcmp(argv[i], "--n-expert-used") == 0) {
+            const bool used = strcmp(argv[i], "--n-expert-used") == 0;
+            if (i + 1 >= argc) {
+                usage(argv);
+                return 1;
+            }
+            const int n = atoi(argv[++i]);
+            if (n < 1 || n > 64) {
+                LOG_ERR("%s: %s must be in 1..64\n", __func__, used ? "--n-expert-used" : "--n-expert");
+                return 1;
+            }
+            (used ? g_n_expert_used : g_n_expert) = (uint32_t) n;
         } else if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -2147,6 +2172,11 @@ int main(int argc, char ** argv) {
     }
     if (stdev <= 0.0f) {
         LOG_ERR("%s: stdev must be > 0\n", __func__);
+        return 1;
+    }
+    // get_gguf_ctx validates the effective counts after applying architecture defaults.
+    if (g_n_expert && g_n_expert_used > g_n_expert) {
+        LOG_ERR("%s: --n-expert-used must not exceed --n-expert\n", __func__);
         return 1;
     }
     LOG_INF("%s: using seed %zu, stdev %f\n", __func__, seed, stdev);
