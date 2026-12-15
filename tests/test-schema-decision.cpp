@@ -23,7 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
+#include <filesystem>
 #include <map>
 #include <random>
 #include <string>
@@ -311,17 +311,13 @@ static bool check_plan(const char * label, const llama_vocab * vocab, const std:
 
 static std::vector<std::string> list_vocabs(const std::string & dir) {
     std::vector<std::string> out;
-    DIR * d = opendir(dir.c_str());
-    if (!d) {
-        return out;
-    }
-    while (dirent * e = readdir(d)) {
-        const std::string name = e->d_name;
-        if (name.rfind("ggml-vocab-", 0) == 0 && name.size() > 5 && name.substr(name.size() - 5) == ".gguf") {
-            out.push_back(dir + "/" + name);
+    std::error_code ec;
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("ggml-vocab-", 0) == 0 && entry.path().extension() == ".gguf") {
+            out.push_back(entry.path().generic_string());
         }
     }
-    closedir(d);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -340,7 +336,7 @@ static void test_plan_budget(const std::string & dir) {
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;
     const std::string path = dir + "/ggml-vocab-llama-bpe.gguf";
-    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    llama_model * model = common_model_load({ path }, mp);
     CHECK(model != nullptr, "cannot load %s", path.c_str());
     if (!model) {
         return;
@@ -401,7 +397,7 @@ static void test_vocabs(const std::string & dir) {
     for (const auto & path : files) {
         llama_model_params mp = llama_model_default_params();
         mp.vocab_only = true;
-        llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+        llama_model * model = common_model_load({ path }, mp);
         if (!model) {
             continue;
         }
@@ -456,21 +452,23 @@ struct oracle {
         }
         llama_memory_clear(llama_get_memory(ctx), true);
         const int n_batch = (int) llama_n_batch(ctx);
-        llama_batch b = llama_batch_init(n_batch, 0, 1);
-        bool ok = true;
-        for (size_t i0 = 0; ok && i0 < prefix.size(); i0 += n_batch) {
-            common_batch_clear(b);
+        common_batch b(ctx);
+        for (size_t i0 = 0; i0 < prefix.size(); i0 += n_batch) {
+            b.clear();
             const size_t i1 = std::min(prefix.size(), i0 + n_batch);
             for (size_t i = i0; i < i1; ++i) {
-                common_batch_add(b, prefix[i], (llama_pos) i, { 0 }, i + 1 == prefix.size());
+                if (b.add(prefix[i], (llama_pos) i, 0, i + 1 == prefix.size()) < 0) {
+                    return nullptr;
+                }
             }
-            ok = llama_decode(ctx, b) == 0;
-        }
-        llama_batch_free(b);
-        if (!ok) {
-            return nullptr;
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                return nullptr;
+            }
         }
         const float * l = llama_get_logits_ith(ctx, -1);
+        if (!l) {
+            return nullptr;
+        }
         return &cache.emplace(prefix, std::vector<float>(l, l + n_vocab)).first->second;
     }
 };
@@ -717,6 +715,7 @@ static llama_context * make_context(llama_model * model, int n_ctx, int n_seq, i
     cp.n_batch         = n_batch;
     cp.n_ubatch        = n_ubatch;
     cp.n_seq_max       = n_seq;
+    cp.n_outputs_max   = std::min(n_seq, n_batch);
     cp.kv_unified      = true;
     cp.n_threads       = 2;
     cp.n_threads_batch = 2;
@@ -726,7 +725,7 @@ static llama_context * make_context(llama_model * model, int n_ctx, int n_seq, i
 static void test_model(const std::string & path) {
     const int failures_at_start = g_failures;
     llama_model_params mp = llama_model_default_params();
-    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    llama_model * model = common_model_load({ path }, mp);
     CHECK(model != nullptr, "cannot load %s", path.c_str());
     if (!model) {
         return;
@@ -885,6 +884,9 @@ static void test_model(const std::string & path) {
 
     // the smallest sequence budget: one context and one branch per decode
     {
+        common_batch slot(ctx);
+        CHECK(slot.add(plan.shared.front(), 0, 0, false) >= 0 && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, slot.get()) == 0,
+              "%s: cannot seed a sequence outside the decision pool", name.c_str());
         auto small = engine::create(ctx, 4, 3);
         CHECK(small.ok(), "%s: %s", name.c_str(), small.error.c_str());
         options opt;
@@ -895,6 +897,8 @@ static void test_model(const std::string & path) {
             CHECK(!err, "%s: 3 sequences: %s", name.c_str(), err.message.c_str());
             compare_with_oracle("tree, 3 sequences", o, plan, r, opt, tol);
             CHECK(r.decodes > 10, "%s: 3 sequences took only %d decodes", name.c_str(), r.decodes);
+            small.value->reset();
+            CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == 0, "%s: unrelated sequence was lost", name.c_str());
         }
         CHECK(!engine::create(ctx, 14, 3).ok(), "sequence range beyond n_seq_max accepted");
         CHECK(!engine::create(ctx, 0, 2).ok(), "2 sequences accepted");
@@ -949,7 +953,7 @@ static void test_model(const std::string & path) {
 static void test_e2e(const std::string & path) {
     const int failures_at_start = g_failures;
     llama_model_params mp = llama_model_default_params();
-    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    llama_model * model = common_model_load({ path }, mp);
     CHECK(model != nullptr, "cannot load %s", path.c_str());
     if (!model) {
         return;

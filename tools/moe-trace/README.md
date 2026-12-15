@@ -65,6 +65,8 @@ token; layer 0 always has every prompt token.
   is a routing sample, not a throughput or overlap measurement.
 - A backend that fuses the router away from `ffn_moe_topk-<il>` produces no rows;
   the tool then exits with an error instead of writing an empty trace.
+- Unset `LLAMA_MOE_RANDOM_ROUTING` for tracing. This benchmark mode substitutes
+  random experts after the router tap, so the tool refuses to write a trace.
 - `-n` must be positive and the prompt plus `-n` must fit the context.
 
 ## Expert prediction diagnostics (experimental)

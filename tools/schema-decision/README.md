@@ -4,7 +4,7 @@ Answers a finite JSON schema about one or more contexts by scoring the allowed v
 field instead of generating the JSON token by token. Each field's allowed values (enum strings,
 booleans, bounded integers, numbers on a grid) form a token trie after the field's own suffix.
 Every scored trie node runs as its own sequence forked from the context, so the fields are
-scored in batched `llama_decode` calls and cannot see each other's answers. The JSON object is
+scored in batched `llama_process` calls and cannot see each other's answers. The JSON object is
 assembled by code, so it always matches the schema.
 
 The engine (`schema-decision.{h,cpp}`) is shared with `llama-server`'s `POST /v1/decision`. It was

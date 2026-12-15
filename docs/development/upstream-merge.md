@@ -70,7 +70,7 @@ Documentation may name an excluded backend for comparison or migration guidance.
 
 ### Stable TurboQuant ABI
 
-GGUF serializes `ggml_type` numerically. Preserve these values unless a separately designed migration explicitly changes the format:
+Preserve these runtime IDs. GGUF wire IDs differ for F8_E4M3 (43), TURBO2_0 (51) and TURBO5_0 (54). Check both directions in `ggml/src/gguf.cpp` and `gguf-py/gguf/constants.py`. Rebuild clients compiled against the earlier FP8 runtime ID 51 before linking to this version.
 
 | Type | Numeric value |
 | --- | ---: |
@@ -82,7 +82,11 @@ GGUF serializes `ggml_type` numerically. Preserve these values unless a separate
 | `GGML_TYPE_Q8_CR` | 48 |
 | `GGML_TYPE_Q5_CR` | 49 |
 | `GGML_TYPE_Q6_CR` | 50 |
-| `GGML_TYPE_COUNT` | 51 |
+| `GGML_TYPE_TURBO5_0` | 51 |
+| `GGML_TYPE_TURBO6_0` | 52 |
+| `GGML_TYPE_TQ3_4S` | 53 |
+| `GGML_TYPE_F8_E4M3` | 54 |
+| `GGML_TYPE_COUNT` | 55 |
 
 Never resolve an enum conflict by accepting whichever side compiles. First compare numeric assignments, serialized consumers, block definitions, static assertions, quantizers, and backend switches. A renumbered type can compile and still silently misread existing GGUF files.
 
@@ -90,7 +94,7 @@ The separate `llama_ftype` / Python `LlamaFileType` namespace is serialized as
 `general.file_type`. PR 51 assigns its new Q8_CR/Q5_CR/Q6_CR values 512/513/514,
 below the `GUESSED=1024` flag and away from the next upstream slots. This is a
 fork-selected range, not an upstream reservation. Existing TQ3_1S/TQ4_1S values
-43/44 remain unchanged. Audit both enum namespaces on every future sync; never
+43/44 remain unchanged. TQ3_4S uses file type 47, not its tensor ID 53. Audit both enum namespaces on every future sync; never
 confuse these file-type IDs with tensor-type IDs 48/49/50.
 
 `GGML_OP_TURBO_WHT` must also remain present in the op enum, name tables, graph builder, CPU implementation, and SYCL dispatch.
@@ -407,7 +411,11 @@ expected = {
     'GGML_TYPE_Q8_CR': 48,
     'GGML_TYPE_Q5_CR': 49,
     'GGML_TYPE_Q6_CR': 50,
-    'GGML_TYPE_COUNT': 51,
+    'GGML_TYPE_TURBO5_0': 51,
+    'GGML_TYPE_TURBO6_0': 52,
+    'GGML_TYPE_TQ3_4S': 53,
+    'GGML_TYPE_F8_E4M3': 54,
+    'GGML_TYPE_COUNT': 55,
 }
 for name, value in expected.items():
     match = re.search(rf'\b{name}\s*=\s*(\d+)', text)
@@ -822,7 +830,7 @@ A verification statement must name the exact command or observable result. "Buil
 - [ ] Snapshot differs from upstream only by intentional sanitization.
 - [ ] Snapshot tree matches the sanitized tree object and its sole parent is the real merge base.
 - [ ] All conflicts resolved by behavior, not blanket side selection.
-- [ ] TurboQuant numeric type ABI remains 43-50 with count 51.
+- [ ] TurboQuant runtime IDs remain 43-53, FP8 uses 54, and count is 55.
 - [ ] Fork-owned sources, graph wiring, KV policy, and SYCL dispatch remain present.
 - [ ] Fork governance, `scripts`, vendor policy, and server proxy policy survived with explicit dispositions; `.github/`, `ci/` and `CONTRIBUTING.md` remain absent.
 - [ ] No excluded backend is compiled, registered, or required at runtime.

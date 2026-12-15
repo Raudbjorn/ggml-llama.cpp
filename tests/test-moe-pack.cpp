@@ -22,6 +22,7 @@
 //   MODEL is a MoE fixture with separate gate/up/down experts and at least
 //   eight experts per layer (test-llama-archs --n-expert 8 --n-expert-used 2).
 
+#include "common.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
@@ -310,6 +311,7 @@ static run_result run_model(const std::string & path, const char * profile, int3
     cp.n_ctx           = 64;
     cp.n_batch         = 16;
     cp.n_ubatch        = 16;
+    cp.n_outputs_max_per_seq = 0; // compare logits for every prompt token
     cp.n_threads       = 2;
     cp.n_threads_batch = 2;
     cp.sched_async_cpu = async;
@@ -328,42 +330,31 @@ static run_result run_model(const std::string & path, const char * profile, int3
     const std::vector<llama_token> prompt = { 1, 5, 9, 2, 33, 17, 4, 4, 8, 60, 21, 3 };
     const std::vector<llama_token> steps  = { 7, 11, 13, 19 };
 
-    llama_batch batch = llama_batch_init((int32_t) prompt.size(), 0, 1);
-    bool ok = true;
-    batch.n_tokens = (int32_t) prompt.size();
+    common_batch batch(ctx);
     for (size_t i = 0; i < prompt.size(); i++) {
-        batch.token[i]     = prompt[i];
-        batch.pos[i]       = (llama_pos) i;
-        batch.n_seq_id[i]  = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i]    = 1;
+        batch.add(prompt[i], (llama_pos) i, 0, true);
     }
     if (abort_first) {
         g_abort = true;
         llama_set_abort_callback(ctx, abort_requested, nullptr);
-        r.abort_rc = llama_decode(ctx, batch);
+        r.abort_rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         g_abort = false;
         llama_memory_clear(llama_get_memory(ctx), true);
     }
-    ok = llama_decode(ctx, batch) == 0;
+    bool ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
     for (size_t i = 0; ok && i < prompt.size(); i++) {
         const float * l = llama_get_logits_ith(ctx, (int32_t) i);
         r.logits.insert(r.logits.end(), l, l + n_vocab);
     }
     for (size_t s = 0; ok && s < steps.size(); s++) {
-        batch.n_tokens     = 1;
-        batch.token[0]     = steps[s];
-        batch.pos[0]       = (llama_pos) (prompt.size() + s);
-        batch.n_seq_id[0]  = 1;
-        batch.seq_id[0][0] = 0;
-        batch.logits[0]    = 1;
-        ok = llama_decode(ctx, batch) == 0;
+        batch.clear();
+        batch.add(steps[s], (llama_pos) (prompt.size() + s), 0, true);
+        ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
         if (ok) {
             const float * l = llama_get_logits_ith(ctx, 0);
             r.logits.insert(r.logits.end(), l, l + n_vocab);
         }
     }
-    llama_batch_free(batch);
     llama_free(ctx);
     llama_model_free(model);
 
@@ -753,6 +744,7 @@ int main(int argc, char ** argv) {
             cp.n_ctx           = 1024;
             cp.n_batch         = 1024;
             cp.n_ubatch        = 1024;
+            cp.n_outputs_max_per_seq = 0;
             cp.n_threads       = 2;
             cp.n_threads_batch = 2;
             ctx = llama_init_from_model(model, cp);
@@ -774,24 +766,16 @@ int main(int argc, char ** argv) {
         // llama_take_n_moe_pack_used (llama-bench's moe_pack field) counts the computed graphs
         if (ctx) {
             const int32_t before = llama_take_n_moe_pack_used(ctx); // reserve graphs are not computed
-            llama_batch batch = llama_batch_init(600, 0, 1);
-            batch.n_tokens = 600;
-            for (int32_t i = 0; i < batch.n_tokens; i++) {
-                batch.token[i]     = 1 + i % 50;
-                batch.pos[i]       = i;
-                batch.n_seq_id[i]  = 1;
-                batch.seq_id[i][0] = 0;
-                batch.logits[i]    = 1; // the last layer computes only the output rows
+            common_batch batch(ctx);
+            for (int32_t i = 0; i < 600; i++) {
+                batch.add(1 + i % 50, i, 0, true); // the last layer computes only the output rows
             }
-            const bool prompt_ok = llama_decode(ctx, batch) == 0;
+            const bool prompt_ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
             const int32_t prompt_used = llama_take_n_moe_pack_used(ctx);
-            batch.n_tokens     = 1;
-            batch.token[0]     = 7;
-            batch.pos[0]       = 600;
-            batch.logits[0]    = 1;
-            const bool step_ok = llama_decode(ctx, batch) == 0;
+            batch.clear();
+            batch.add(7, 600, 0, true);
+            const bool step_ok = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
             const int32_t step_used = llama_take_n_moe_pack_used(ctx);
-            llama_batch_free(batch);
             CHECK(prompt_ok && step_ok, "prompt-limit device: decode failed");
             CHECK(before == -1 && prompt_used == 0 && step_used == 2,
                     "prompt-limit device: packs used: %d before a decode, %d by a 600-token prompt, %d by a step; expected -1, 0, 2",

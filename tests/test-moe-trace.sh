@@ -17,6 +17,9 @@ trace_bin=$2
 python_bin=${3:-}
 simulate_py=${4:-}
 
+# Reduced precision can change the sampled token when the diagnostic graph adds a split.
+export GGML_OPENVINO_CPU_CONFIG="${GGML_OPENVINO_CPU_CONFIG:-INFERENCE_PRECISION_HINT=f32}"
+
 for bin in "$archs_bin" "$trace_bin"; do
     if [ ! -x "$bin" ]; then
         printf 'required binary is not executable: %s\n' "$bin" >&2
@@ -27,7 +30,9 @@ done
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/llama-moe-trace.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 
-"$archs_bin" -o "$work_dir" -a '^(qwen3moe|qwen35moe|grovemoe|llama)$' > "$work_dir/archs.log" 2>&1
+# Route a subset of the experts so the host oracle can distinguish a wrong top-k set.
+"$archs_bin" -o "$work_dir" -a '^(qwen3moe|qwen35moe|grovemoe|llama)$' -s 42 --n-expert 4 --n-expert-used 2 \
+    > "$work_dir/archs.log" 2>&1
 
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
@@ -82,6 +87,17 @@ for arch in qwen3moe qwen35moe; do
     n_rows=$(grep -v '^#' "$out" | awk -F, '$2 == 0 && $1 < 0' | wc -l)
     [ "$n_rows" -eq "$n_prompt" ] || fail "$arch: $n_rows layer 0 prompt rows for $n_prompt tokens"
 
+    # Only the last token of each ubatch reaches the final FFN, including the short final chunk.
+    n_layer=$(sed -n 's/^# n_layer=\([0-9]*\)$/\1/p' "$out")
+    awk -F, -v layer="$((n_layer - 1))" -v n="$n_prompt" '
+        $1 ~ /^-/ && $2 == layer {
+            end += 4
+            if (end > n) { end = n }
+            if (-$1 != end || seen[end]++) { exit 1 }
+        }
+        END { if (end != n) { exit 1 } }
+    ' "$out" || fail "$arch: final layer prompt rows do not match ubatch ends"
+
     n_decode=$(grep -v '^#' "$out" | awk -F, '$2 == 0 && $1 >= 0' | wc -l)
     [ "$n_decode" -ge 1 ] && [ "$n_decode" -le "$n_predict" ] || fail "$arch: $n_decode decode rows for -n $n_predict"
 
@@ -121,7 +137,6 @@ for arch in qwen3moe qwen35moe; do
     if [ -n "$python_bin" ]; then
         "$python_bin" "$(dirname "$simulate_py")/hidden.py" "$hid" > "$work_dir/$arch.hidsum" 2>&1 \
             || fail "$arch: hidden.py rejected the dump: $(tail -n 2 "$work_dir/$arch.hidsum")"
-        n_layer=$(sed -n 's/^# n_layer=\([0-9]*\)$/\1/p' "$out")
         for tag in layer_out residual_after_attention router_input; do
             grep -q "^records $tag: $((3 * n_layer))$" "$work_dir/$arch.hidsum" \
                 || fail "$arch: expected $((3 * n_layer)) $tag records: $(cat "$work_dir/$arch.hidsum")"
@@ -307,6 +322,13 @@ if "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "hello" -n 2 -c 64 \
 fi
 printf 'ok: unwritable output rejected\n'
 
+if LLAMA_MOE_RANDOM_ROUTING=1 "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "hello" -n 1 -c 64 \
+        -o "$work_dir/random.csv" > "$work_dir/random.log" 2>&1; then
+    fail "benchmark-only random expert routing must not produce a trace"
+fi
+grep -q "LLAMA_MOE_RANDOM_ROUTING" "$work_dir/random.log" || fail "random routing: missing diagnostic"
+[ ! -e "$work_dir/random.csv" ] || fail "random routing left an invalid trace"
+
 for bad in '--spec-router 12abc' '--spec-router -1' '--hidden-n 0'; do
     # shellcheck disable=SC2086
     if "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "hello" -n 1 -c 64 -o "$work_dir/y.csv" $bad \
@@ -461,7 +483,7 @@ if grep -q "was traced on another model" "$work_dir/own.log"; then
     fail "a profile of the model itself was refused"
 fi
 mkdir -p "$work_dir/reseed"
-"$archs_bin" -o "$work_dir/reseed" -a '^qwen3moe$' -s 4242 > "$work_dir/reseed.log" 2>&1
+"$archs_bin" -o "$work_dir/reseed" -a '^qwen3moe$' -s 4242 --n-expert 4 --n-expert-used 2 > "$work_dir/reseed.log" 2>&1
 "$trace_bin" -m "$work_dir/reseed/qwen3moe-moe.gguf" -p "hello" -n 1 -c 64 --moe-pack-profile "$work_dir/again.csv" \
     --moe-pack-slots 1 -o "$work_dir/reseed.csv" > "$work_dir/reseed-trace.log" 2>&1 \
     || fail "tracing the reseeded fixture failed: $(tail -n 2 "$work_dir/reseed-trace.log")"

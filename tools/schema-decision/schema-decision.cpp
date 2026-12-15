@@ -25,16 +25,6 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-// owns a llama_batch for the duration of one decode
-struct batch_holder {
-    llama_batch batch;
-
-    explicit batch_holder(int32_t n_tokens) : batch(llama_batch_init(n_tokens, 0, 1)) {}
-    ~batch_holder() { llama_batch_free(batch); }
-    batch_holder(const batch_holder &)             = delete;
-    batch_holder & operator=(const batch_holder &) = delete;
-};
-
 failure fail_with(error_code code, std::string message) {
     return { code, std::move(message) };
 }
@@ -46,7 +36,7 @@ failure decode_error(int rc, const char * what) {
     if (rc == 2) {
         return fail_with(error_code::cancelled, std::string("the decision ") + what + " decode was aborted");
     }
-    return fail_with(error_code::internal, std::string("llama_decode failed on the decision ") + what + " (" + std::to_string(rc) + ")");
+    return fail_with(error_code::internal, std::string("llama_process failed on the decision ") + what + " (" + std::to_string(rc) + ")");
 }
 
 failure cancelled() {
@@ -493,6 +483,10 @@ outcome<std::unique_ptr<engine>> engine::create(llama_context * ctx, llama_seq_i
                     ") exceed the context's " + std::to_string(n_seq_max) + " sequences";
         return out;
     }
+    // Backend samplers can replace full-vocabulary logits with a filtered candidate list.
+    for (llama_seq_id s = seq_base; s < seq_base + n_seqs; ++s) {
+        llama_set_sampler(ctx, s, nullptr);
+    }
     out.value.reset(new engine(ctx, seq_base, n_seqs));
     return out;
 }
@@ -511,29 +505,31 @@ void engine::reset() {
 
 // Decode several prompts, each on its own sequence, packed into as few batches as n_batch allows.
 failure engine::decode_parts(const std::vector<prompt_part> & parts, const options & opt, int & n_decodes) {
-    const int    n_batch = (int) llama_n_batch(ctx);
-    batch_holder b(n_batch);
+    const int n_batch = (int) llama_n_batch(ctx);
+    common_batch b(ctx);
     const auto flush = [&]() -> failure {
-        if (b.batch.n_tokens == 0) {
+        if (b.size() == 0) {
             return {};
         }
         if (aborted(opt)) {
             return cancelled();
         }
-        const int rc = llama_decode(ctx, b.batch);
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
         ++n_decodes;
-        common_batch_clear(b.batch);
+        b.clear();
         return rc == 0 ? failure{} : decode_error(rc, "prompt");
     };
     for (const auto & p : parts) {
         for (size_t i = 0; i < p.toks->size(); ++i) {
-            if (b.batch.n_tokens == n_batch) {
+            if (b.size() == n_batch) {
                 failure err = flush();
                 if (err) {
                     return err;
                 }
             }
-            common_batch_add(b.batch, (*p.toks)[i], p.pos0 + (llama_pos) i, { p.seq }, false);
+            if (b.add((*p.toks)[i], p.pos0 + (llama_pos) i, p.seq, false) < 0) {
+                return fail_with(error_code::internal, "failed to add a decision prompt token");
+            }
         }
     }
     return flush();
@@ -590,6 +586,8 @@ failure engine::score_branches(const std::vector<branch> & branches, llama_seq_i
         });
     }
     const int max_rows = (int) (pad_branches ? llama_n_ubatch(ctx) : llama_n_batch(ctx));
+    common_batch b(ctx);
+    std::vector<int32_t> out_idx;
     size_t start = 0;
     while (start < order.size()) {
         const int width = (int) branches[order[start]].toks.size(); // padded length of this group
@@ -612,8 +610,8 @@ failure engine::score_branches(const std::vector<branch> & branches, llama_seq_i
                 llama_memory_seq_rm(mem, first + (llama_seq_id) (k - start), -1, -1);
             }
         };
-        batch_holder     b(rows);
-        std::vector<int> out_idx;
+        b.clear();
+        out_idx.clear();
         for (size_t k = start; k < end; ++k) {
             const auto &       br  = branches[order[k]];
             const llama_seq_id seq = first + (llama_seq_id) (k - start);
@@ -623,17 +621,21 @@ failure engine::score_branches(const std::vector<branch> & branches, llama_seq_i
             rows_of[order[k]] = (size_t) n;
             for (int i = 0; i < n; ++i) {
                 const bool last = i + 1 == (int) br.toks.size();
-                if (last) {
-                    out_idx.push_back(b.batch.n_tokens);
+                const int32_t idx = b.add(br.toks[std::min(i, (int) br.toks.size() - 1)], br.pos0 + (llama_pos) i, seq, last);
+                if (idx < 0) {
+                    clear_group();
+                    return fail_with(error_code::internal, "failed to add a decision branch token");
                 }
-                common_batch_add(b.batch, br.toks[std::min(i, (int) br.toks.size() - 1)], br.pos0 + (llama_pos) i, { seq }, last);
+                if (last) {
+                    out_idx.push_back(idx);
+                }
             }
         }
         if (aborted(opt)) {
             clear_group();
             return cancelled();
         }
-        const int rc = llama_decode(ctx, b.batch);
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
         ++n_decodes;
         if (rc != 0) {
             clear_group();
@@ -844,7 +846,7 @@ batch_result engine::decide_plan(const token_plan & plan, const options & opt, f
             if (err) {
                 return fail(err);
             }
-            llama_synchronize(ctx); // llama_decode is asynchronous: bill the prefill to the prefill time
+            llama_synchronize(ctx); // bill asynchronous prompt processing to the prefill time
             out.prefill_ms += ms_since(tp);
 
             // round 1 carries every tree node and each greedy field's first step; later rounds
@@ -1403,7 +1405,7 @@ outcome<rendered_prompt> render_prompt(const common_chat_templates * tmpls, bool
         usr.role    = "user";
         usr.content = sentinel;
         in.messages = { sys, usr };
-        const std::string prompt = common_chat_templates_apply(tmpls, in).prompt;
+        const std::string prompt = common_chat_templates_apply(tmpls, in).prompt.str();
         const size_t at = prompt.find(sentinel);
         if (at == std::string::npos || prompt.find(sentinel, at + 1) != std::string::npos) {
             out.error = "the chat template must render the user message exactly once and unchanged";

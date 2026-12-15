@@ -12,6 +12,9 @@ archs_bin=$1
 pack_bin=$2
 bench_bin=${3:-}
 
+# Compare split and unsplit graphs at the same precision, not the CPU plugin's preferred reduced precision.
+export GGML_OPENVINO_CPU_CONFIG="${GGML_OPENVINO_CPU_CONFIG:-INFERENCE_PRECISION_HINT=f32}"
+
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/llama-moe-pack.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 
@@ -19,7 +22,7 @@ trap 'rm -rf "$work_dir"' EXIT
 "$archs_bin" -o "$work_dir" -a '^(qwen3moe|qwen35moe|smallthinker|grok)$' -s 42 --n-expert 8 --n-expert-used 2 \
     > "$work_dir/archs.log" 2>&1
 
-# without --n-expert the expert count follows the arch: deepseek2 fixtures have 64, the others 2
+# Without --n-expert, deepseek2 defaults to 64 experts and qwen3moe to 2.
 mkdir -p "$work_dir/default-count"
 "$archs_bin" -o "$work_dir/default-count" -a '^deepseek2$' -s 42 --n-expert-used 3 > "$work_dir/default-count.log" 2>&1 || {
     tail -n 3 "$work_dir/default-count.log" >&2

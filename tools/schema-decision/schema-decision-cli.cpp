@@ -10,6 +10,7 @@
 #include "log.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -68,20 +69,21 @@ static int run_cli(common_params & params) {
 
     // the engine owns every sequence of the context (n_seq_max = n_parallel + n_seq_decision);
     // branches share the trunk's cells
-    params.n_parallel = 0;
-    params.kv_unified = true;
+    params.n_parallel    = 0;
+    params.kv_unified    = true;
+    params.n_outputs_max = std::min(params.n_batch, params.n_seq_decision);
 
     llama_backend_init();
     llama_numa_init(params.numa);
 
     common_init_result_ptr init = common_init_from_params(params);
     if (!init || !init->model() || !init->context()) {
-        LOG_ERR("%s: failed to load model %s\n", __func__, params.model.path.c_str());
+        LOG_ERR("%s: failed to load model %s\n", __func__, params.model.get_name().c_str());
         return 1;
     }
     llama_context * ctx = init->context();
 
-    auto eng = schema_decision::engine::create(ctx, 0, (int) llama_n_seq_max(ctx));
+    auto eng = schema_decision::engine::create(ctx, 0, params.n_seq_decision);
     if (!eng.ok()) {
         LOG_ERR("%s: %s\n", __func__, eng.error.c_str());
         return 1;

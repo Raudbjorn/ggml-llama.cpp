@@ -3,7 +3,7 @@ add_subdirectory(hash)
 add_subdirectory(miniaudio)
 add_subdirectory(nlohmann)
 add_subdirectory(sheredom)
-add_subdirectory(stb)
+add_subdirectory(wuffs)
 
 # used by the server and download helpers
 if (LLAMA_BUILD_SERVER OR LLAMA_DOWNLOAD)

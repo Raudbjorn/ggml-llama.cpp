@@ -146,8 +146,8 @@ Zero Sysman), so the hint can be optimistic.
 - Each pack tensor is assembled in host memory and written in one call, since
   OpenVINO converts weights only on a full-tensor write. The load therefore holds
   one pack tensor (slots x one expert slab) of transient host memory.
-- Every packed layer adds about ten nodes (id remap, a second gate/up/down
-  chain, the add); the graph node budget grows by 16 per packed layer.
+- The graph reserves 16 extra nodes per packed layer for remapping, the second
+  expert chain and the merge, or 32 when the BF16 down projection needs rescaling.
 
 ## Overlapping the cold chain (`--sched-async-cpu`, experimental)
 
@@ -169,10 +169,10 @@ remap stays on the CPU, so nothing overlaps.
 
 | | |
 | --- | --- |
-| Waits for the CPU split | splits on CPU-device or host-buffer backends, splits sharing its buffer type, and splits that read a tensor root the CPU split writes or write one it uses |
+| Waits for the CPU split | splits on CPU-device or host-buffer backends, splits sharing its buffer type, splits with a host-weight copy callback, and splits that read a tensor root the CPU split writes or write one it uses |
 | Runs without the worker | graphs with an eval callback (`llama-moe-trace`, `LLAMA_ENABLE_INNERQ=1`), schedulers with a `--moe-cache` session, splits with a prefetch slot; BLAS splits and the `--cpu-tp` meta device's CPU member stay on the main thread |
 | On return | every graph compute has joined the worker, as without it |
-| Errors | a failed or aborted CPU split is the graph's status; `llama_decode` returns 2 on an abort |
+| Errors | a failed or aborted CPU split is the graph's status; `llama_process` returns 2 on a decode abort |
 | Counters | `ggml_backend_sched_free: async CPU splits: N, splits launched without waiting for one: M` at `-lv 5` (completion) or `-v` (bench); `M` counts the splits the scheduler launched while a CPU split was on the worker and not joined, not how long the two ran together (a short CPU split may have finished already): time decode for that |
 
 Hazards to measure before relying on it on the A770:
@@ -182,7 +182,7 @@ Hazards to measure before relying on it on the A770:
   about two per offloaded layer per token, and it is paid whether or not anything
   overlaps.
 - A `--moe-cache` provider submits to the device's own queue from inside the CPU
-  split (Vulkan without the backend's submit lock, SYCL on the backend's in-order
+  split (Vulkan under the backend's submit lock, SYCL on the backend's in-order
   stream), so a scheduler with a cache session refuses the worker
   (`ggml_backend_sched_set_async_cpu` returns false). Packs turn the cache off,
   so this costs the pack path nothing.

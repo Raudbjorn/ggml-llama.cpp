@@ -37,7 +37,7 @@ Preserve these invariants:
 
 - Retained backends are CPU, BLAS, SYCL, Vulkan, and OpenVINO. Keep CANN, CUDA, ET, Hexagon, HIP, Metal, MUSA, OpenCL, RPC, VirtGPU, WebGPU, zDNN, and ZenDNN removed, including new upstream files under excluded directories and their CMake/registry/runtime dependencies. Historical prose, SYCL OpenCL target names, and OpenVINO dependencies are not backend registrations.
 - Keep fork-deleted `.github/`, `ci/`, `.devops/`, `CONTRIBUTING.md`, and `flake.nix` absent. Derive other exclusions from the pinned fork tree and current policy; do not delete by guess or restore modify/delete conflicts in bulk.
-- Preserve TurboQuant slots 43-45, TQ slots 46-47, CR slots 48-50, count 51, block layouts, and `GGML_OP_TURBO_WHT`. Check serialized IDs, type traits, quantization functions, graph wiring, KV policies, and backend dispatch together.
+- Preserve TurboQuant slots 43-45, TQ slots 46-47, CR slots 48-50, CPU Turbo5/Turbo6/TQ3_4S slots 51-53, FP8 slot 54, count 55, block layouts, and `GGML_OP_TURBO_WHT`. Check the GGUF wire IDs (FP8=43, turbo2=51, turbo5=54), type traits, quantization functions, graph wiring, KV policies, and backend dispatch together.
 - Preserve fork research/archive content, plans, scripts, vendor patches, proxy policy, documentation layout, `.codex/agents/`, `.claude/agents/`, and `.claude/skills/`. Do not hydrate or reformat large historical archives just to make a check quiet.
 
 Zero unexplained reversals of fork deletions is the completion criterion. Replacing a fork file with a newer upstream mechanism requires a named replacement and a behavior check; classify it as a deliberate retirement, not accidental loss.
