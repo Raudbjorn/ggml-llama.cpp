@@ -845,7 +845,8 @@ extern "C" {
             llama_memory_t mem,
                       bool data);
 
-    // Clear data buffers while preserving per-cache InnerQ calibration metadata.
+    // Clear data and sequence metadata. KV caches restore their InnerQ calibration.
+    // Memory types without a specialized clear behave as if llama_memory_clear(mem, true) was called.
     LLAMA_API void llama_memory_clear_data_only(llama_memory_t mem);
 
     // Removes all tokens that belong to the specified sequence and have positions in [p0, p1)
