@@ -1267,6 +1267,75 @@ static std::vector<ggml_backend_dev_t> parse_device_list(const std::string & val
     return devices;
 }
 
+static const char * common_device_type_name(enum ggml_backend_dev_type type) {
+    switch (type) {
+        case GGML_BACKEND_DEVICE_TYPE_CPU:   return "cpu";
+        case GGML_BACKEND_DEVICE_TYPE_GPU:   return "gpu";
+        case GGML_BACKEND_DEVICE_TYPE_IGPU:  return "igpu";
+        case GGML_BACKEND_DEVICE_TYPE_ACCEL: return "accelerator";
+        case GGML_BACKEND_DEVICE_TYPE_META:  return "meta";
+        default:                              return "unknown";
+    }
+}
+
+static const char * common_memory_status_name(enum ggml_backend_memory_status status) {
+    switch (status) {
+        case GGML_BACKEND_MEMORY_EXACT_LEVEL_ZERO: return "exact_level_zero";
+        case GGML_BACKEND_MEMORY_EXACT_SYCL:       return "exact_sycl";
+        case GGML_BACKEND_MEMORY_TOTAL_AS_FREE:    return "total_as_free";
+        case GGML_BACKEND_MEMORY_FAILURE:          return "failure";
+        default:                                   return "unknown";
+    }
+}
+
+std::string common_available_devices_report() {
+    constexpr size_t MiB = 1024 * 1024;
+    json report = {
+        {"schema_version", 1},
+        {"version", llama_version()},
+        {"build", llama_build_info()},
+        {"devices", json::array()},
+    };
+
+    ggml_backend_load_all();
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+
+        ggml_backend_dev_props props {};
+        ggml_backend_dev_get_props(dev, &props);
+
+        size_t free = 0;
+        size_t total = 0;
+        const auto memory_status = ggml_backend_dev_memory_status(dev, &free, &total);
+        json device = {
+            {"name", ggml_backend_dev_name(dev)},
+            {"description", ggml_backend_dev_description(dev)},
+            {"backend", ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))},
+            {"type", common_device_type_name(props.type)},
+            {"device_id", props.device_id ? json(props.device_id) : json(nullptr)},
+            {"memory", {
+                {"free_bytes", memory_status == GGML_BACKEND_MEMORY_FAILURE ? json(nullptr) : json(free)},
+                {"total_bytes", memory_status == GGML_BACKEND_MEMORY_FAILURE ? json(nullptr) : json(total)},
+                {"status", common_memory_status_name(memory_status)},
+            }},
+            {"capabilities", {
+                {"async", props.caps.async},
+                {"host_buffer", props.caps.host_buffer},
+                {"buffer_from_host_ptr", props.caps.buffer_from_host_ptr},
+                {"events", props.caps.events},
+                {"mmap_support", props.caps.mmap_support},
+                {"fast_async_host_input", props.caps.fast_async_host_input},
+            }},
+        };
+        report["devices"].push_back(std::move(device));
+    }
+
+    return report.dump();
+}
+
 void common_print_available_devices() {
     constexpr size_t MiB = 1024 * 1024;
     std::vector<ggml_backend_dev_t> devices;
@@ -2868,6 +2937,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.devices = parse_device_list(value);
         }
     ).set_env("LLAMA_ARG_DEVICE"));
+    add_opt(common_arg(
+        {"--device-report"},
+        "print a versioned JSON report of available devices and exit",
+        [](common_params &) {
+            printf("%s\n", common_available_devices_report().c_str());
+            exit(0);
+        }
+    ));
     add_opt(common_arg(
         {"--list-devices"},
         "print list of available devices and exit",

@@ -17,7 +17,16 @@
 #undef NDEBUG
 #include <cassert>
 
+
+static void test_device_report_schema() {
+    const auto report = common_json::parse(common_available_devices_report());
+    assert(report.is_object());
+    assert(report.at("schema_version").get<int>() == 1);
+    assert(report.at("devices").is_array());
+}
+
 static void test(void) {
+    test_device_report_schema();
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
