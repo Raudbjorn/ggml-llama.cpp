@@ -748,6 +748,11 @@ def main(argv: list[str] | None = None) -> int:
     print()
 
     with_cost = args.slab_mb is not None
+    if with_cost:
+        # A decimal GB/s is one MB per millisecond; --slab-mb is in binary MiB.
+        slab_mb = args.slab_mb * (1024**2 / 1_000_000)
+        read_ms = slab_mb / args.ram_gbs
+        upload_ms = slab_mb / args.link_gbs
     # routed expert reads per decode step, from the rows themselves: a layer may route on fewer steps
     reads_per_step = sum(len(ids) for step in events for _, ids in step) / len(events)
     # the provider also plans the prompt calls of at most max_batch tokens: they warm the pools unscored
@@ -791,9 +796,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             line = f"{frac:>7.4f} {slots:>5} | {name:>14} {res.hit:>7.1%} {res.inserts_per_step:>8.2f}"
             if with_cost:
-                miss_mb = reads_per_step * (1.0 - res.hit) * args.slab_mb
-                up_mb = res.inserts_per_step * args.slab_mb
-                line += f" {miss_mb / args.ram_gbs:>9.2f} {up_mb / args.link_gbs:>7.2f}"
+                miss_ms = reads_per_step * (1.0 - res.hit) * read_ms
+                up_ms = res.inserts_per_step * upload_ms
+                line += f" {miss_ms:>9.2f} {up_ms:>7.2f}"
             print(line)
         print()
     if with_cost:

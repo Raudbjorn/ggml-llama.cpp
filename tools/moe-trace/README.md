@@ -213,9 +213,10 @@ the same rule to a `--moe-pack-profile`, between its sessions and against the
 loaded model, and refuses a profile traced with adapters: it cannot check that
 the context applies the same ones. Sessions are replayed in file order with cache state
 carried over; `reelect-K` adds each session's prompt routing to its counts when
-that session starts. The cost columns appear only when `--slab-mb`,
-`--ram-gbs` and `--link-gbs` are all given; they are an assumed model that
-excludes kernels, activation transfers, synchronization and compilation.
+that session starts. The cost columns require `--slab-mb` in MiB and both
+`--ram-gbs` and `--link-gbs` in decimal GB/s. They estimate milliseconds per
+decode step for host reads and uploads, excluding kernels, activation transfers,
+synchronization and compilation.
 
 Tests: `tests/test-moe-trace.sh` (ctest `test-moe-trace`, with
 `tests/moe_trace_oracle.py`) and `tests/test_moe_trace_simulate.py` (ctest

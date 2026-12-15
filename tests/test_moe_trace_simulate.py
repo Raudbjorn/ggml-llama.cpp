@@ -447,12 +447,13 @@ class CliTests(unittest.TestCase):
         # layer 1 routes only at pos 0: 6 expert reads over 2 decode steps is 3 per step, not
         # one row of each layer (4). One slot per layer misses every read under lru.
         uneven = write(self.tmp.name, "u.csv", HEADER.format(sid="u") + "0,0,0,1\n1,0,2,3\n0,1,0,1\n")
-        code, out, err = run([uneven, "--budgets", "0.25", "--slab-mb", "1000", "--ram-gbs", "1", "--link-gbs", "1"])
+        code, out, err = run([uneven, "--budgets", "0.25", "--slab-mb", "1000", "--ram-gbs", "1", "--link-gbs", "2"])
         self.assertEqual(code, 0, err)
         lru = next(line for line in out.splitlines() if "| " in line and line.split("|")[1].split()[0] == "lru")
         cols = lru.split("|")[1].split()
         self.assertEqual(cols[1], "0.0%")
-        self.assertEqual(cols[3], "3000.00")
+        # Three 1000 MiB reads and uploads at 1 GB/s and 2 GB/s, respectively.
+        self.assertEqual(cols[3:], ["3145.73", "1572.86"])
 
     def test_insert_rates_follow_the_decode_events(self) -> None:
         # session a routes only layer 0, session b only layer 1: two decode events, one insert
