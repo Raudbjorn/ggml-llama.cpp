@@ -87,6 +87,14 @@ static constexpr int64_t grouped_gemm_max_tiles(int64_t total_rows, int64_t n_as
 // BN = 16 split 17 + 17 need 2 + 2 tiles, where the ceil gives 3.
 static_assert(grouped_gemm_max_tiles(34, 2, 16) == 4);
 
+// Packed B has an int VNNI stride (up to 2 elements per column) and a 32-bit ESIMD byte pitch.
+static constexpr bool grouped_gemm_size_ok(int64_t max_tiles, int bn, int64_t k) {
+    return max_tiles > 0 && max_tiles <= INT32_MAX / 2 / bn &&
+           (size_t) k <= SIZE_MAX / sizeof(float) / (max_tiles * bn);
+}
+static_assert(grouped_gemm_size_ok(3, 32, 256));
+static_assert(!grouped_gemm_size_ok(INT32_MAX / 64 + 1, 32, 256));
+
 // src1 [N][K] -> packed [K/V][Npad][V] so B tiles load straight from global memory
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
@@ -868,6 +876,9 @@ static void fused_dequant_gemm_tile(
                 for (int s = 0; s < FG_KSPLIT; ++s) {
                     sum += tile_c[s * S::SG_ROWS * S::BN + r * S::BN + c];
                 }
+                if (dst_rows.scales) {
+                    sum *= dst_rows.scales[n];
+                }
                 if (dst_rows.map) {
                     const mmid_row_mapping row = dst_rows.map[n];
                     float * out = (float *) (dst_rows.base + (row.i1 % dst_rows.ne1) * dst_rows.nb1 + row.i2 * dst_rows.nb2);
@@ -935,7 +946,30 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
 // zero past n1. The column runs fastest so a sub-group writes one contiguous run.
 template <typename S>
 static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const ggml_sycl_grouped_gemm_tile * tiles,
-                                int Npad, int K, dpct::queue_ptr stream) {
+                                int Npad, int K, float * scales, size_t rows, dpct::queue_ptr stream,
+                                ggml_sycl_grouped_gemm_rows src_rows = {}) {
+    const auto input = [=](size_t row) {
+        if (!src_rows.map) {
+            return y + row * K;
+        }
+        const mmid_row_mapping r = src_rows.map[row];
+        return (const float *) (src_rows.base + (r.i1 % src_rows.ne1) * src_rows.nb1 + r.i2 * src_rows.nb2);
+    };
+    if constexpr (std::is_same_v<typename S::tsb, fg_half>) {
+        // Scale only rows outside F16 range. Both schedules index scales in expert order.
+        stream->parallel_for(sycl::nd_range<1>(rows * S::WG_SIZE, S::WG_SIZE), [=](sycl::nd_item<1> item) {
+            const size_t row = item.get_group(0);
+            const float * src = input(row);
+            float amax = 0.0f;
+            for (size_t k = item.get_local_id(0); k < (size_t) K; k += S::WG_SIZE) {
+                amax = sycl::fmax(amax, sycl::fabs(src[k]));
+            }
+            amax = sycl::reduce_over_group(item.get_group(), amax, sycl::maximum<float>());
+            if (item.get_local_id(0) == 0) {
+                scales[row] = sycl::fmax(1.0f, amax / 65504.0f);
+            }
+        });
+    }
     using E        = typename S::EB;
     constexpr int V = S::VNNI;
     const int kqs   = K / V;
@@ -948,10 +982,11 @@ static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const
         // one guarded load run per work-item, as a per-element select costs ~1.5% prefill
         typename S::tsb vals[V] = {};
         if (row < tile.n1) {
-            const float * src = y + (size_t) row * K + V * kq;
+            const float * src = input(row) + V * kq;
+            const float scale = scales ? scales[row] : 1.0f;
 #pragma unroll
             for (int v = 0; v < V; ++v) {
-                vals[v] = E::cvt(src[v]);
+                vals[v] = E::cvt(src[v] / scale);
             }
         }
         typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
@@ -1069,6 +1104,9 @@ static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * 
 
     // src1 is read in its own type: one pass, converted in registers only if B differs
     ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+    if (!packed_b.get()) {
+        return false;
+    }
     if (src1_type == GGML_TYPE_F16) {
         fused_gemm_pack_b<typename S::EB>((const sycl::half *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
     } else if (src1_type == GGML_TYPE_BF16) {
@@ -1125,6 +1163,11 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
                            const float * src1, float * dst, const int64_t * expert_row_offsets, int64_t n_as, int64_t M,
                            int64_t K, std::vector<ggml_sycl_grouped_gemm_tile> & tiles, ggml_sycl_pool & pool,
                            dpct::queue_ptr stream) {
+    const int64_t rows = expert_row_offsets[n_as];
+    const int64_t max_tiles = grouped_gemm_max_tiles(rows, n_as, S::BN);
+    if (!grouped_gemm_size_ok(max_tiles, S::BN, K)) {
+        return false;
+    }
     // the host knows every slice, so it lays out the work-groups: no search on the device
     tiles.clear();
     for (int64_t e = 0; e < n_as; ++e) {
@@ -1137,14 +1180,19 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
     const int     Npad     = (int) (n_tiles * S::BN);
 
-    const int64_t max_tiles = grouped_gemm_max_tiles(expert_row_offsets[n_as], n_as, S::BN);
     GGML_ASSERT(n_tiles <= max_tiles);
     ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, max_tiles);
+    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * max_tiles * S::BN);
+    ggml_sycl_pool_alloc<float> scales(pool);
+    if (!tiles_dev.get() || !packed_b.get() || (std::is_same_v<typename S::tsb, fg_half> && !scales.alloc(rows))) {
+        return false;
+    }
     SYCL_CHECK(CHECK_TRY_ERROR(
         stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_grouped_gemm_tile))));
 
-    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * max_tiles * S::BN);
-    grouped_gemm_pack_b<S>(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, stream);
+    grouped_gemm_pack_b<S>(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, scales.get(), rows, stream);
+    ggml_sycl_grouped_gemm_rows dst_rows = {};
+    dst_rows.scales = scales.get();
 
     const typename S::tsb *             packed    = packed_b.get();
     const ggml_sycl_grouped_gemm_tile * tiles_ptr = tiles_dev.get();
@@ -1153,7 +1201,7 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
         using T = decltype(tag);
         grouped_dequant_gemm_launch<S, typename T::type, T::reordered>(src0_dd, expert_stride, tiles_ptr, packed, dst,
                                                                        (int) M, Npad, (int) K, n_tiles, groups_m,
-                                                                       stream);
+                                                                       stream, dst_rows);
     });
 }
 
@@ -1308,45 +1356,29 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
     } else {
         const int64_t total_rows = n_tokens * n_ids;
         const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, S::BN);
-        if (max_tiles > INT32_MAX / S::BN) {
+        if (!grouped_gemm_size_ok(max_tiles, S::BN, K)) {
             return false;
         }
         const int Npad = (int) (max_tiles * S::BN);
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
         ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        ggml_sycl_pool_alloc<float> scales(pool);
+        if (!rows.get() || !tiles.get() || !offsets.get() || !packed_b.get() ||
+            (std::is_same_v<typename S::tsb, fg_half> && !scales.alloc(total_rows))) {
+            return false;
+        }
         if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
                                            rows.get(), tiles.get(), offsets.get(), stream)) {
             return false;
         }
         src1.map = rows.get();
         dst.map = rows.get();
-        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        dst.scales = scales.get();
         const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
         typename S::tsb * packed = packed_b.get();
-        using E = typename S::EB;
-        constexpr int V = S::VNNI;
-        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
-            const size_t idx = id[0];
-            const int kq = idx / Npad;
-            const int n = idx - (size_t) kq * Npad;
-            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
-            const int row = tile.n0 + n % S::BN;
-            typename S::tsb vals[V] = {};
-            if (row < tile.n1) {
-                const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
-#pragma unroll
-                for (int v = 0; v < V; ++v) {
-                    vals[v] = E::cvt(in[v]);
-                }
-            }
-            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-            for (int v = 0; v < V; ++v) {
-                out[v] = vals[v];
-            }
-        });
+        grouped_gemm_pack_b<S>(nullptr, packed, tile_ptr, Npad, (int) K, scales.get(), total_rows, stream, src1);
         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
         return fg_visit_type(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);
@@ -1376,7 +1408,7 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
         device.get_info<sycl::info::device::local_mem_size>() < 3 * (n_as + 1) * sizeof(uint32_t)) {
         return false;
     }
-    if (grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN) > INT32_MAX / GGML_SYCL_FG_BN) {
+    if (!grouped_gemm_size_ok(grouped_gemm_max_tiles(total_rows, n_as, GGML_SYCL_FG_BN), GGML_SYCL_FG_BN, K)) {
         return false;
     }
     const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec), src0_type, reordered);

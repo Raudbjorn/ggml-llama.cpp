@@ -7780,6 +7780,17 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
+// A contiguous weight view has no SYCL reorder metadata. Its 256000 dot must stay finite.
+struct test_mul_mat_q8_view : public test_mul_mat {
+    test_mul_mat_q8_view() : test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 1, 256,
+                                         {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 33) {}
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        init_tensor_uniform(ggml_get_tensor(ctx, "a"), 1.0f, 1.0f);
+        init_tensor_uniform(ggml_get_tensor(ctx, "b"), 1000.0f, 1000.0f);
+    }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations), or with prec = GGML_PREC_Q4 the W4A4 path requested by the graph
 struct test_mul_mat_w4a8 : public test_mul_mat {
     const ggml_prec prec;
@@ -15654,6 +15665,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
 
+    test_cases.emplace_back(new test_mul_mat_q8_view());
+
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         // Q8_0 requires K to be a multiple of its block size (32)
@@ -15683,6 +15696,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_prec_src1_bf16_src0(GGML_TYPE_F32, 128, 512, 512));
     test_cases.emplace_back(new test_mul_mat_prec_src1_bf16_src0(GGML_TYPE_F32,  67,  33, 100));
     test_cases.emplace_back(new test_mul_mat_prec_src1_bf16_src0(GGML_TYPE_F32,  64,  32, 256, {2, 3}, {2, 1}));
+
+    // Both experts get every row. The F32 request must survive both sides of SYCL's 8-row MMVQ limit.
+    for (int n : {2, 8, 9}) {
+        test_cases.emplace_back(new test_mul_mat_id_prec_src1_f32(GGML_TYPE_IQ4_NL, 2, 2, false, 32, n, 256));
+    }
 
     // src1 precision on the MoE path: mm_id (n >= 32) and mv_id (n < 32), broadcast and partial K
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_MXFP4}) {
@@ -17943,6 +17961,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
     }
+
+    // Q5_K plain and reordered SwiGLU are both eligible at four columns.
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q5_K, GGML_GLU_OP_SWIGLU, 4, 32, 256,
+        false, 1, 1, false, false, true, false, {1, 1}));
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
     // columns on both sides of the 8 and 16 column tiles

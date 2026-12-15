@@ -3506,7 +3506,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&
         ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1]) {
+        row_diff == src0->ne[1] && ggml_sycl_src1_allows(dst, GGML_PREC_BF16)) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
         if (src1->type != GGML_TYPE_BF16) {
@@ -5493,7 +5493,7 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
 
 static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        !ggml_type_is_turbo(src0->type) && !is_tq_weight(src0->type) &&
+           !ggml_type_is_turbo(src0->type) && !is_tq_weight(src0->type) && ggml_sycl_src1_allows(dst, GGML_PREC_Q8) &&
            (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || can_use_xmx_batch(device, src0, src1));
 }
 
@@ -5592,6 +5592,13 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
     } else if (use_dequantize_mul_mat_vec) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
+        // A plain Q8_0 view cannot use ESIMD. Scalar half accumulation can overflow.
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        if (src0->type == GGML_TYPE_Q8_0 && use_mul_mat_vec_q && !g_ggml_sycl_prioritize_dmmv &&
+            (!extra || !extra->optimized_feature.reorder)) {
+            ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
+            return;
+        }
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
     } else if (use_mul_mat_vec_q) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
@@ -5729,6 +5736,10 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     const ggml_tensor * wg   = gate->src[0];
     const ggml_tensor * act  = up->src[1];
 
+    if (!ggml_sycl_src1_allows(up, GGML_PREC_Q8) || !ggml_sycl_src1_allows(gate, GGML_PREC_Q8)) {
+        return false;
+    }
+
     // this writes glu->data directly rather than the per-device row slices that
     // ggml_sycl_op_mul_mat() stitches back together, so it cannot serve split weights
     if (ggml_backend_buffer_is_sycl_split(wu->buffer) || ggml_backend_buffer_is_sycl_split(wg->buffer)) {
@@ -5772,17 +5783,12 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
         return false;
     }
 
-    // quant pairs the reorder kernel does not serve (mixed gate/up types, q5_K off BMG) take the
-    // standard-layout fused path instead; same-type q4_K / q5_K keep the reorder path below
+    // Mixed pairs and devices without Q5_K reuse can still fuse plain weights.
     const bool reorder_pair = wg->type == wu->type &&
-        (wu->type == GGML_TYPE_Q4_K || (wu->type == GGML_TYPE_Q5_K && ggml_sycl_q5_k_mmvq_reuse(ctx.device)));
+        (wu->type == GGML_TYPE_Q4_K || (wu->type == GGML_TYPE_Q5_K &&
+            (ggml_sycl_q5_k_mmvq_reuse(ctx.device) ||
+             ggml_sycl_info().devices[ctx.device].hw_info.arch == gpu_arch::intel_gpu_acm_g10)));
     if (!reorder_pair) {
-        const auto is_plain_type = [](ggml_type type) {
-            return type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ4_XS;
-        };
-        if (!is_plain_type(wu->type) || !is_plain_type(wg->type)) {
-            return false;
-        }
         return ggml_sycl_mul_mat_glu_mmvq_plain(ctx, glu, gate, up, wu, wg, act);
     }
 
@@ -5799,7 +5805,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     const auto * extra_u = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
     const auto * extra_g = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
     if (!extra_u || !extra_g || !extra_u->optimized_feature.reorder || !extra_g->optimized_feature.reorder) {
-        return false;
+        return ggml_sycl_mul_mat_glu_mmvq_plain(ctx, glu, gate, up, wu, wg, act);
     }
 
     // log the up mat-mul: glu's own srcs are the two intermediates the fusion never materialises
@@ -5965,6 +5971,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const int64_t ne12 = src1->ne[2];
 
     if (ne12 != 1) return false;
+    if (!ggml_sycl_src1_allows(dst, GGML_PREC_Q8)) return false;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
     if (!ggml_is_contiguous(src1)) return false;
@@ -7725,7 +7732,7 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
     // Match the library selection in ggml_sycl_op_mul_mat_sycl for a single local device.
     if (native_dnnl) {
 #ifdef GGML_SYCL_HAS_BF16
-        if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0)) {
+        if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0) && ggml_sycl_src1_allows(dst, GGML_PREC_BF16)) {
             return false;
         }
 #endif

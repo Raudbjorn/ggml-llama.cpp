@@ -161,11 +161,14 @@ static inline int32_t ggml_sycl_src1_prec(const ggml_tensor * dst) {
                                                                                        ggml_prec_get_src(dst, 1);
 }
 
+static inline bool ggml_sycl_src1_allows(const ggml_tensor * dst, ggml_prec prec) {
+    const int32_t limit = ggml_sycl_src1_prec(dst);
+    return limit == GGML_PREC_UNDEFINED || limit >= prec;
+}
+
 // [TAG_GGML_PREC] the library GEMM and dmmv may convert src1 of the MUL_MAT/MUL_MAT_ID op dst to f16
 static inline bool ggml_sycl_src1_f16_ok(const ggml_tensor * dst) {
-    const int32_t src1_prec = ggml_sycl_src1_prec(dst);
-    return g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
-           (src1_prec == GGML_PREC_UNDEFINED || src1_prec >= GGML_PREC_F16);
+    return g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 && ggml_sycl_src1_allows(dst, GGML_PREC_F16);
 }
 extern int g_ggml_sycl_enable_flash_attention;
 extern int g_ggml_sycl_dev2dev_memcpy;

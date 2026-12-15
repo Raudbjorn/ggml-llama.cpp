@@ -1628,6 +1628,9 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
                 }
             }
             const int n = tile.n0 + c;
+            if constexpr (std::is_same_v<T, sycl::half>) {
+                col *= dst_rows.scales[n];
+            }
             if (dst_rows.map) {
                 float * out = (float *) (dst_rows.base + (size_t) r1[c] * dst_rows.nb1 + i2[c] * dst_rows.nb2) + m0;
                 block_store<float, MR>(out, col, element_aligned_tag{});

@@ -13,6 +13,7 @@ struct ggml_sycl_grouped_gemm_rows {
     int64_t                  ne1;
     size_t                   nb1;
     size_t                   nb2;
+    const float *            scales = nullptr; // restore F16-packed rows in the output epilogue
 };
 
 // FG_AOT_SG: the sub-group size of the XMX combinations of an AOT target (XMX_AOT_SG, xmx.hpp).
