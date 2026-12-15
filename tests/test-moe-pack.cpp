@@ -711,11 +711,15 @@ int main(int argc, char ** argv) {
     }
 
     // a device that runs the pack for a decode step but not for a prompt batch would copy the
-    // pack every prompt ubatch: no pack there
-    {
+    // pack every prompt ubatch: neither the fit pass nor the real load should keep it
+    for (bool no_alloc : { true, false }) {
         ggml_backend_dev_t devices[2] = { limited_device("DecodeOnly", 8), nullptr };
         llama_model_params mp = model_params(p_mixed.c_str(), 2, PLACE_DEVICE);
         mp.devices = devices;
+        mp.no_alloc = no_alloc;
+        if (no_alloc) {
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        }
         {
             std::lock_guard<std::mutex> lock(g_log_mutex);
             g_log.clear();
@@ -728,11 +732,11 @@ int main(int argc, char ** argv) {
             std::lock_guard<std::mutex> lock(g_log_mutex);
             log = g_log;
         }
-        CHECK(n_packed == 0, "decode-only device: %d pack layer(s), expected none", n_packed);
+        CHECK(n_packed == 0, "decode-only device (no_alloc=%d): %d pack layer(s), expected none", no_alloc, n_packed);
         CHECK(contains(log, "DecodeOnly cannot run MUL_MAT_ID on f32 experts") && contains(log, "for 512 token(s)"),
                 "decode-only device: missing the prompt-batch refusal");
         if (model && n_packed == 0 && contains(log, "for 512 token(s)")) {
-            printf("ok: no pack on a device that runs MUL_MAT_ID only for decode steps\n");
+            printf("ok: no pack on a decode-only device (no_alloc=%d)\n", no_alloc);
         }
         llama_model_free(model);
     }

@@ -2388,7 +2388,7 @@ void llm_graph_context::build_moe_spec_router(ggml_tensor * attn_norm, ggml_tens
 
 const ggml_tensor * llama_moe_pack_unsupported(const llama_moe_pack_layer & pk, int64_t n_used, int64_t n_tokens) {
     if (pk.dev == nullptr || pk.down == nullptr || pk.down->buffer == nullptr) {
-        return nullptr; // a no_alloc model (the --fit pass): the loader did not probe either
+        return nullptr;
     }
     for (ggml_tensor * w : { pk.gate, pk.up, pk.gate_up, pk.down }) {
         if (w == nullptr) {

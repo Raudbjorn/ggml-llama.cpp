@@ -2780,6 +2780,27 @@ void llama_model_base::init_moe_packs(llama_model_loader & ml) {
         }
         ggml_backend_buffer_ptr buf_ptr(buf);
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        // The fit pass binds dummy weight buffers. Probe the same decode and prompt shapes
+        // as the real load before charging any pack bytes to this device.
+        const int64_t n_used = hparams.n_expert_used_max();
+        const ggml_tensor * unsupported = nullptr;
+        int64_t unsupported_tokens = 0;
+        for (size_t i = 0; i < packs.size() && !unsupported; i++) {
+            for (const int64_t n_tokens : { (int64_t) 1, (int64_t) 512 }) {
+                if ((unsupported = llama_moe_pack_unsupported(packs[i], n_used, n_tokens))) {
+                    unsupported_tokens = n_tokens;
+                    break;
+                }
+            }
+        }
+        if (unsupported) {
+            LLAMA_LOG_WARN("%s: %s cannot run MUL_MAT_ID on %s experts (%s) for %lld token(s) - %zu layer(s) without a pack%s\n",
+                    __func__, ggml_backend_dev_name(dev), ggml_type_name(unsupported->type), unsupported->name,
+                    (long long) unsupported_tokens, entries.size(), dry);
+            continue;
+        }
+
         ggml_backend_buffer_ptr maps_ptr(alloc_ctx(ctx_maps.get(), map_buft));
         if (!maps_ptr) {
             LLAMA_LOG_WARN("%s: allocating the expert maps failed - %zu layer(s) without a pack\n", __func__, entries.size());
@@ -2788,29 +2809,6 @@ void llama_model_base::init_moe_packs(llama_model_loader & ml) {
         ggml_backend_buffer_set_usage(maps_ptr.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
         if (!ml.no_alloc) {
-            // the hot matmuls must run on the pack device, or every evaluation copies the pack;
-            // support depends on the type and shape of each pack tensor and, on some backends, on
-            // the batch: probe a decode step and the batch the loader probes expert weights with
-            // (weight_buft_supported: n_expert_used ids for 512 tokens); build_moe_ffn probes the
-            // graph's own batch again and leaves the pack out where the device rejects it
-            const int64_t n_used = (int64_t) hparams.n_expert_used_max();
-            const ggml_tensor * unsupported = nullptr;
-            int64_t unsupported_tokens = 0;
-            for (size_t i = 0; i < packs.size() && !unsupported; i++) {
-                for (const int64_t n_tokens : { (int64_t) 1, (int64_t) 512 }) {
-                    if ((unsupported = llama_moe_pack_unsupported(packs[i], n_used, n_tokens))) {
-                        unsupported_tokens = n_tokens;
-                        break;
-                    }
-                }
-            }
-            if (unsupported) {
-                LLAMA_LOG_WARN("%s: %s cannot run MUL_MAT_ID on %s experts (%s) for %lld token(s) - %zu layer(s) without a pack\n",
-                        __func__, ggml_backend_dev_name(dev), ggml_type_name(unsupported->type), unsupported->name,
-                        (long long) unsupported_tokens, entries.size());
-                continue;
-            }
-
             // upload the selected experts from the model file in their stored layout; the
             // CPU-side tensors may have been repacked and are not read back
             std::vector<int32_t> map_hot, map_cold;
