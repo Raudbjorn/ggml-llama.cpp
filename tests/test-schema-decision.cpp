@@ -7,6 +7,7 @@
 //                                          oracle (any tokenizer, e.g. test-llama-archs fixtures)
 //   test-schema-decision --e2e FILE...     text requests through the chat template against the
 //                                          oracle on the joint tokenization (a real model)
+//   test-schema-decision --encoder FILE... a model with an encoder is refused: the engine only decodes
 //
 // The oracle decodes every trie prefix from an empty memory on one sequence: no forks, no
 // cached prefix, no grouping and no padding, so it checks all of those in the engine.
@@ -986,6 +987,32 @@ static void test_model(const std::string & path) {
 
 // ---------------------------------------------------------------- end to end on a real model
 
+// the engine only decodes: on a model with an encoder (T5, a DFlash draft head) it would score
+// against stale or unset encoder output, so it must refuse the context
+static void test_encoder_model(const std::string & path) {
+    const int failures_at_start = g_failures;
+    llama_model_params mp = llama_model_default_params();
+    llama_model * model = common_model_load({ path }, mp);
+    CHECK(model != nullptr, "cannot load %s", path.c_str());
+    if (!model) {
+        return;
+    }
+    const std::string name = path.substr(path.rfind('/') + 1);
+    CHECK(llama_model_has_encoder(model), "%s: the fixture has no encoder", name.c_str());
+    llama_context * ctx = make_context(model, 512, 4, 64, 32);
+    CHECK(ctx != nullptr, "%s: context creation failed", name.c_str());
+    if (ctx) {
+        const auto eng = engine::create(ctx, 0, 3);
+        CHECK(!eng.ok() && eng.error.find("encoder") != std::string::npos, "%s: engine with an encoder: %s",
+              name.c_str(), eng.ok() ? "accepted" : eng.error.c_str());
+        llama_free(ctx);
+    }
+    llama_model_free(model);
+    if (g_failures == failures_at_start) {
+        printf("ok: %s: a model with an encoder is refused\n", name.c_str());
+    }
+}
+
 static void test_e2e(const std::string & path) {
     const int failures_at_start = g_failures;
     llama_model_params mp = llama_model_default_params();
@@ -1077,7 +1104,7 @@ static void test_e2e(const std::string & path) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s --vocab DIR | --model FILE... | --e2e FILE...\n", argv[0]);
+        fprintf(stderr, "usage: %s --vocab DIR | --model FILE... | --e2e FILE... | --encoder FILE...\n", argv[0]);
         return 2;
     }
     llama_log_set(quiet_log, nullptr);
@@ -1095,6 +1122,10 @@ int main(int argc, char ** argv) {
     } else if (mode == "--e2e") {
         for (int i = 2; i < argc; i++) {
             test_e2e(argv[i]);
+        }
+    } else if (mode == "--encoder") {
+        for (int i = 2; i < argc; i++) {
+            test_encoder_model(argv[i]);
         }
     } else {
         fprintf(stderr, "unknown mode %s\n", mode.c_str());

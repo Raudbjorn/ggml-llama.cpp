@@ -473,6 +473,12 @@ outcome<std::unique_ptr<engine>> engine::create(llama_context * ctx, llama_seq_i
         out.error = "a decision engine needs a context with memory";
         return out;
     }
+    // the engine only decodes: with an encoder (T5, a DFlash draft head) it would score against
+    // stale or unset encoder output
+    if (llama_model_has_encoder(llama_get_model(ctx))) {
+        out.error = "a decision engine needs a decoder-only model: it does not run the model's encoder";
+        return out;
+    }
     if (n_seqs < 3) {
         out.error = "a decision engine needs at least 3 sequences (cached prefix, trunk, branch), got " + std::to_string(n_seqs);
         return out;
