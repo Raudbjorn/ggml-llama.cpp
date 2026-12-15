@@ -6,12 +6,14 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <unordered_map>
 #include <vector>
 
@@ -121,10 +123,14 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    // for rejection sampling; independent of the draft, or the target distribution is not preserved
+    std::mt19937 rng;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
+        rng.seed(llama_sampler_get_seed(chain) ^ 0x9e3779b9u);
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -184,9 +190,28 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
-struct common_sampler * common_sampler_init(const struct llama_model * model, struct common_params_sampling & params) {
+struct common_sampler * common_sampler_init(
+        const struct llama_model * model,
+        struct common_params_sampling & params) {
+    if (!std::isfinite(params.penalty_repeat) ||
+        params.penalty_repeat <= 0.0f ||
+        !std::isfinite(1.0f/params.penalty_repeat)) {
+        throw std::invalid_argument("penalty_repeat must be finite and greater than 0");
+    }
+    if (!std::isfinite(params.penalty_freq)) {
+        throw std::invalid_argument("penalty_freq must be finite");
+    }
+    if (!std::isfinite(params.penalty_present)) {
+        throw std::invalid_argument("penalty_present must be finite");
+    }
     const llama_vocab * vocab = llama_model_get_vocab(model);
-
+    if (!common_grammar_value(params.grammar).empty()) {
+        for (const auto & b : params.logit_bias) {
+            if (b.bias == -INFINITY && llama_vocab_is_eog(vocab, b.token)) {
+                throw std::invalid_argument("EOG tokens cannot be banned when a grammar is set");
+            }
+        }
+    }
     llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
 
     lparams.no_perf = params.no_perf;
@@ -202,7 +227,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
 #ifdef LLAMA_USE_LLGUIDANCE
         grmr = llama_sampler_init_llg(vocab, "lark", grammar_str.c_str());
 #else
-        GGML_ABORT("llguidance (cmake -DLLAMA_LLGUIDANCE=ON) is not enabled");
+        throw std::runtime_error("failed to parse grammar: llguidance is not enabled");
 #endif // LLAMA_USE_LLGUIDANCE
     } else {
         std::vector<std::string> trigger_patterns;
@@ -239,7 +264,8 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                     break;
                 }
                 default:
-                    GGML_ASSERT(false && "unknown trigger type");
+                    throw std::runtime_error(
+                        "unknown grammar trigger type: " + std::to_string(trigger.type));
             }
         }
 
@@ -258,6 +284,9 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                  grmr = llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root");
              }
         }
+    }
+    if (!grmr && !grammar_str.empty()) {
+        throw std::runtime_error("failed to parse grammar");
     }
 
     // Compute prefill tokens from the generation prompt
@@ -296,7 +325,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
     if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
         rbudget = common_reasoning_budget_init(
             vocab,
-            params.reasoning_budget_start,
+            {params.reasoning_budget_start},
             params.reasoning_budget_end,
             params.reasoning_budget_forced,
             params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
@@ -307,8 +336,19 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         }
     }
 
-    if (params.has_logit_bias()) {
-        samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), params.logit_bias.size(), params.logit_bias.data()));
+    // logit bias: user biases + model suppress tokens (-INFINITY)
+    {
+        std::vector<llama_logit_bias> merged = params.logit_bias;
+
+        int32_t n_suppress = 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        for (int32_t i = 0; i < n_suppress; ++i) {
+            merged.push_back({ suppress[i], -INFINITY });
+        }
+
+        if (!merged.empty()) {
+            samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+        }
     }
 
     if (params.mirostat == 0) {
@@ -324,7 +364,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                         for (const auto & str : params.dry_sequence_breakers) {
                             c_breakers.push_back(str.c_str());
                         }
-                        samplers.push_back(llama_sampler_init_dry(vocab, llama_model_n_ctx_train(model), params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
+                        samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
                     }
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_K:
@@ -352,7 +392,7 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
                     samplers.push_back(llama_sampler_init_infill(vocab));
                     break;
                 case COMMON_SAMPLER_TYPE_PENALTIES:
-                    samplers.push_back(llama_sampler_init_penalties(params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+                    samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
                     break;
                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
                     // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
@@ -369,8 +409,11 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
             // only if user explicitly included adaptive-p sampler
             samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
         } else {
-            // default: sample from distribution
-            samplers.push_back(llama_sampler_init_dist(params.seed));
+            // Keep distribution sampling when callers request probabilities.
+            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+                ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+                 (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -406,6 +449,8 @@ struct common_sampler * common_sampler_init(const struct llama_model * model, st
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
+        // mix it, the chain and the draft are seeded from this one too
+        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
     return result;
@@ -450,6 +495,17 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     if (gsmpl->rbudget && is_generated) {
         llama_sampler_accept(gsmpl->rbudget, token);
+
+        // if done, replay end sequence which may contain a grammar trigger
+        const bool is_done = common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_DONE;
+        if (gsmpl->grmr && !accept_grammar && is_done) {
+            const llama_tokens * end_seq = common_reasoning_budget_get_end_match(gsmpl->rbudget);
+            if (end_seq) {
+                for (const llama_token end_token : *end_seq) {
+                    llama_sampler_accept(gsmpl->grmr, end_token);
+                }
+            }
+        }
     }
 
     if (gsmpl->grmr && accept_grammar) {
@@ -470,7 +526,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -478,7 +534,32 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
+        /* .rng     = */ gsmpl->rng,
     };
+    result->cur_p.data = gsmpl->cur_p.data ? result->cur.data() + (gsmpl->cur_p.data - gsmpl->cur.data()) : nullptr;
+    result->t_total_us = gsmpl->t_total_us;
+    return result;
+}
+
+void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+    if (!src || !dst || src == dst) {
+        return;
+    }
+
+    GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
+    GGML_ASSERT((src->rbudget == nullptr) == (dst->rbudget == nullptr));
+
+    llama_sampler_copy(src->grmr,    dst->grmr);
+    llama_sampler_copy(src->rbudget, dst->rbudget);
+    llama_sampler_copy(src->chain,   dst->chain);
+
+    dst->params     = src->params;
+    dst->prev       = src->prev;
+    dst->cur        = src->cur;
+    dst->cur_p      = src->cur_p;
+    dst->cur_p.data = src->cur_p.data ? dst->cur.data() + (src->cur_p.data - src->cur.data()) : nullptr; // preserve candidate offset
+    dst->rng        = src->rng;
+    dst->t_total_us = src->t_total_us;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -521,6 +602,7 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
         LOG_INF("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
         LOG_INF("%s: unaccounted time = %10.2f ms / %5.1f %%      (total - sampling - prompt eval - eval) / (total)\n", __func__, t_unacc_ms, t_unacc_pc);
         LOG_INF("%s:    graphs reused = %10d\n", __func__, data.n_reused);
+        LOG_INF("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
 
         common_memory_breakdown_print(ctx);
     }
@@ -624,6 +706,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
@@ -632,7 +716,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         result.push_back(id);
 
-        if (draft[i] != id) {
+        // do not accept draft tokens after an EOG - they are not output but would stay in the context
+        // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
+        if (draft[i] != id || (!gsmpl->params.ignore_eos && llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
             break;
         }
     }
@@ -646,6 +732,212 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return result;
+}
+
+static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
+    for (size_t k = 0; k < n; ++k) {
+        if (data[k].id == id) {
+            return data[k].p;
+        }
+    }
+    return 0.0f;
+}
+
+// fork: only known stateless transforms and the final categorical selector qualify.
+bool common_sampler_dist_supported(const common_sampler * gsmpl) {
+    if (gsmpl->grmr || gsmpl->rbudget || gsmpl->params.mirostat ||
+            gsmpl->params.backend_sampling || gsmpl->params.temp <= 0 ||
+            gsmpl->params.penalty_repeat != 1 || gsmpl->params.penalty_freq != 0 ||
+            gsmpl->params.penalty_present != 0 || gsmpl->params.dry_multiplier != 0 ||
+            gsmpl->params.reasoning_budget_tokens >= 0 || gsmpl->params.reasoning_control) {
+        return false;
+    }
+    const int count = llama_sampler_chain_n(gsmpl->chain);
+    for (int i = 0; i < count; ++i) {
+        const auto * node = llama_sampler_chain_get(gsmpl->chain, i);
+        if (!node || !node->iface || !node->iface->name) { return false; }
+        const char * label = llama_sampler_name(node);
+        if (!label) { return false; }
+        const std::string name = label;
+        if (i == count - 1) {
+            if (name != "dist") { return false; }
+        } else if (name != "top-k" && name != "top-p" && name != "min-p" &&
+                name != "typical" && name != "top-n-sigma" && name != "temp" &&
+                name != "temp-ext" && name != "logit-bias" && name != "?top-k" &&
+                name != "?top-p" && name != "?min-p" && name != "?typical" &&
+                name != "?top-n-sigma" && name != "?temp" && name != "?temp-ext" &&
+                name != "?logit-bias" && name != "?penalties" && name != "?dry" && name != "?xtc") {
+            return false;
+        }
+    }
+    return count > 0;
+}
+
+bool common_sampler_dist_valid(const std::vector<llama_token_data> & row, int32_t n_vocab, llama_token emitted) {
+    // Float softmax accumulation is allowed 1e-5 absolute normalization error.
+    constexpr double mass_tolerance = 1e-5;
+    double sum = 0;
+    if (n_vocab <= 0 || row.empty() || row.size() > size_t(n_vocab)) { return false; }
+    std::vector<bool> seen(n_vocab, false);
+    bool found = emitted == LLAMA_TOKEN_NULL;
+    for (const auto & entry : row) {
+        if (entry.id < 0 || entry.id >= n_vocab || !std::isfinite(entry.p) || entry.p < 0 ||
+                seen[entry.id]) { return false; }
+        seen[entry.id] = true;
+        sum += entry.p;
+        found = found || (entry.id == emitted && entry.p > 0);
+    }
+    return found && !row.empty() && std::abs(sum - 1.0) <= mass_tolerance;
+}
+
+llama_token common_sampler_dist_draw(const std::vector<llama_token_data> & row, double unit) {
+    GGML_ASSERT(unit >= 0 && unit < 1);
+    double sum = 0;
+    for (const auto & item : row) {
+        GGML_ASSERT(std::isfinite(item.p) && item.p >= 0);
+        sum += item.p;
+    }
+    GGML_ASSERT(sum > 0 && std::isfinite(sum));
+    double u = unit * sum;
+    llama_token last = LLAMA_TOKEN_NULL;
+    for (const auto & item : row) {
+        if (item.p <= 0) { continue; }
+        last = item.id;
+        u -= item.p;
+        if (u < 0) { return last; }
+    }
+    return last;
+}
+
+llama_tokens common_sampler_sample_and_accept_n_dist(common_sampler * gsmpl,
+        const common_sampler_dist_source & source, const std::vector<int> & idxs,
+        const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & q,
+        std::string & reason, bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    auto fallback = [&](const char * why) {
+        reason = why;
+        return source.exact(gsmpl, grammar_first);
+    };
+    if (!common_sampler_dist_supported(gsmpl)) { return fallback("unsupported_target_sampler"); }
+    if (q.size() != draft.size() || draft.empty()) { return fallback("missing_or_misaligned_q"); }
+    for (size_t i = 0; i < q.size(); ++i) {
+        if (draft[i] < 0 || draft[i] >= source.n_vocab || q[i].size() > LLAMA_DRAFT_TOP_K ||
+                !common_sampler_dist_valid(q[i], source.n_vocab, draft[i])) {
+            return fallback("invalid_q");
+        }
+    }
+    for (int idx : idxs) {
+        if (source.backend_selected(idx)) { return fallback("backend_target_token"); }
+    }
+
+    common_sampler_ptr work(common_sampler_clone(gsmpl));
+    std::vector<std::vector<llama_token_data>> p(idxs.size());
+    // Validate even unreachable suffix rows; a late failure discards all clone RNG draws.
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        if (!source.distribution(work.get(), idxs[i], grammar_first, p[i]) ||
+                !common_sampler_dist_valid(p[i], source.n_vocab)) {
+            return fallback("invalid_target_distribution");
+        }
+    }
+
+    auto mass = [](const std::vector<llama_token_data> & row) {
+        double sum = 0;
+        for (const auto & item : row) { sum += item.p; }
+        return sum;
+    };
+    llama_tokens result;
+    bool all_accepted = true;
+    std::uniform_real_distribution<double> uniform(0, 1);
+    for (size_t i = 0; i < draft.size(); ++i) {
+        const double p_mass = mass(p[i]);
+        const double q_mass = mass(q[i]);
+        const double px = prob_of(p[i].data(), p[i].size(), draft[i]) / p_mass;
+        const double qx = prob_of(q[i].data(), q[i].size(), draft[i]) / q_mass;
+        if (uniform(work->rng) * qx < px) {
+            result.push_back(draft[i]);
+        } else {
+            // Outside p's support max(p-q, 0) is zero, including q-only IDs.
+            std::vector<double> residual;
+            double mass = 0;
+            for (const auto & item : p[i]) {
+                const double r = std::max(0.0, double(item.p) / p_mass - prob_of(q[i].data(), q[i].size(), item.id) / q_mass);
+                residual.push_back(r);
+                mass += r;
+            }
+            llama_token correction = LLAMA_TOKEN_NULL;
+            if (mass > 0) {
+                double u = uniform(work->rng) * mass;
+                for (size_t j = 0; j < residual.size(); ++j) {
+                    if (residual[j] <= 0) { continue; }
+                    correction = p[i][j].id;
+                    u -= residual[j];
+                    if (u < 0) { break; }
+                }
+            } else {
+                correction = common_sampler_dist_draw(p[i], uniform(work->rng));
+            }
+            all_accepted = false;
+            result.push_back(correction);
+            break;
+        }
+    }
+    if (all_accepted) {
+        result.push_back(common_sampler_dist_draw(p.back(), uniform(work->rng)));
+    }
+    for (llama_token token : result) { common_sampler_accept(work.get(), token, true); }
+    // The owning vectors and their candidate pointers move together; no partial live copy.
+    std::swap(*gsmpl, *work);
+    reason = "distribution";
+    return result;
+}
+
+llama_tokens common_sampler_sample_and_accept_n_dist(common_sampler * gsmpl, llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & q, std::string & reason, bool grammar_first) {
+    common_sampler_dist_source source{
+        llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))),
+        [ctx](int idx) { return llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL; },
+        [ctx](common_sampler * work, int idx, bool first, std::vector<llama_token_data> & row) {
+            const float * logits = llama_get_sampled_logits_ith(ctx, idx);
+            size_t count = llama_get_sampled_logits_count_ith(ctx, idx);
+            if (!logits) {
+                logits = llama_get_logits_ith(ctx, idx);
+                count = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            }
+            if (!logits || !count) { return false; }
+            bool finite = false;
+            for (size_t i = 0; i < count; ++i) {
+                if (std::isnan(logits[i]) || logits[i] == INFINITY) { return false; }
+                finite = finite || std::isfinite(logits[i]);
+            }
+            if (!finite) { return false; }
+            common_sampler_sample(work, ctx, idx, first);
+            const auto * cur = common_sampler_get_candidates(work, false);
+            row.assign(cur->data, cur->data + cur->size);
+            return true;
+        },
+        [ctx, &idxs, &draft](common_sampler * original, bool first) {
+            return common_sampler_sample_and_accept_n(original, ctx, idxs, draft, first);
+        },
+    };
+    return common_sampler_sample_and_accept_n_dist(gsmpl, source, idxs, draft, q, reason, grammar_first);
+}
+
+// The legacy entry point has no proposal ownership; it cannot authorize q reuse.
+std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(common_sampler * gsmpl, llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft,
+        const std::vector<std::vector<llama_token_data>> & /*draft_q*/, bool grammar_first) {
+    return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+}
+
+size_t common_sampler_eog_prefix(const llama_tokens & tokens, bool ignore_eog,
+        const std::function<bool(llama_token)> & is_eog) {
+    if (!ignore_eog) {
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (is_eog(tokens[i])) { return i + 1; }
+        }
+    }
+    return tokens.size();
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {
@@ -859,4 +1151,42 @@ std::vector<common_sampler_type> common_sampler_types_from_chars(const std::stri
     }
 
     return samplers;
+}
+
+void common_sampling_add_preserved_tokens(common_params_sampling & sampling, const llama_vocab * vocab, const std::vector<std::string> & tokens) {
+    GGML_ASSERT(vocab != nullptr);
+    for (const auto & t : tokens) {
+        auto ids = common_tokenize(vocab, t, false, true);
+        if (ids.size() == 1) {
+            sampling.preserved_tokens.insert(ids[0]);
+        }
+    }
+}
+
+void common_sampling_add_grammar_triggers(common_params_sampling & sampling, const llama_vocab * vocab, std::vector<common_grammar_trigger> triggers) {
+    GGML_ASSERT(vocab != nullptr);
+    for (auto & trigger : triggers) {
+        if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD) {
+            const auto & word = trigger.value;
+            auto ids = common_tokenize(vocab, word, false, true);
+            if (ids.size() == 1) {
+                auto token = ids[0];
+                if (std::find(sampling.preserved_tokens.begin(), sampling.preserved_tokens.end(), (llama_token) token) == sampling.preserved_tokens.end()) {
+                    throw std::runtime_error("Grammar trigger word should be marked as preserved token: " + word);
+                }
+                common_grammar_trigger token_trigger;
+                token_trigger.type  = COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN;
+                token_trigger.value = word;
+                token_trigger.token = token;
+                sampling.grammar_triggers.push_back(std::move(token_trigger));
+            } else {
+                sampling.grammar_triggers.push_back({COMMON_GRAMMAR_TRIGGER_TYPE_WORD, word});
+            }
+        } else {
+            sampling.grammar_triggers.push_back(std::move(trigger));
+        }
+    }
+    if (sampling.grammar_lazy && sampling.grammar_triggers.empty()) {
+        throw std::runtime_error("Error: no triggers set for lazy grammar!");
+    }
 }

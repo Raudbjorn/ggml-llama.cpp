@@ -8,7 +8,7 @@
 #
 # Usage:
 #   bash scripts/turbo-quality-gate.sh
-#   TURBO_QUALITY_STRICT=1 bash scripts/turbo-quality-gate.sh  # require inputs and run both correctness passes
+#   TURBO_QUALITY_STRICT=1 bash scripts/turbo-quality-gate.sh  # require inputs and two clean correctness passes
 #
 # Env vars (sensible script-relative defaults; override to redirect):
 #   LLAMA            path to llama.cpp bin dir    (default: $SCRIPT_DIR/../build-port/bin)
@@ -21,7 +21,7 @@
 #
 # Exit codes in priority order for both modes (first match wins):
 #   124 = any timeout, even if another stage failed
-#     1 = failure (including harness XPASS) without a timeout
+#     1 = failure (including XPASS in either mode and XFAIL in strict mode) without a timeout
 #     2 = strict mode with a nonzero SKIP_COUNT and no failure or timeout
 #     0 = success (SKIP allowed in non-strict mode)
 #
@@ -43,7 +43,7 @@ case "${TURBO_QUALITY_STRICT:-0}" in
 esac
 
 # Per-stage tempdir for captured stdout/stderr.
-STAGE_LOG_DIR="$(mktemp -d -t turbo-gate.XXXXXX)"
+STAGE_LOG_DIR="$(mktemp -d 2>/dev/null || mktemp -d "${TMPDIR:-/tmp}/turbo-gate.XXXXXX")"
 if [ -z "$STAGE_LOG_DIR" ] || [ ! -d "$STAGE_LOG_DIR" ]; then
   echo "ERROR: failed to create temporary directory for stage logs" >&2
   exit 1
@@ -54,6 +54,27 @@ FAIL_COUNT=0
 SKIP_COUNT=0
 TIMEOUT_COUNT=0
 FAIL_MESSAGES=""
+
+# run_timeout <seconds> <cmd...> - portable wall-clock cap.
+# GNU coreutils `timeout` is not installed by default on macOS (and `gtimeout`
+# only exists when coreutils is present), yet the gate must stay portable. When
+# neither binary is found we run the command directly instead of aborting the
+# stage with "command not found"; when one IS present we use it so a device-lost
+# SYCL hang fails fast (exit 124) instead of stalling CI forever.
+TIMEOUT_CMD=""
+if command -v timeout >/dev/null 2>&1; then
+    TIMEOUT_CMD="timeout"
+elif command -v gtimeout >/dev/null 2>&1; then
+    TIMEOUT_CMD="gtimeout"
+fi
+run_timeout() {
+    local secs="$1"; shift
+    if [ -n "$TIMEOUT_CMD" ]; then
+        "$TIMEOUT_CMD" "$secs" "$@"
+    else
+        "$@"
+    fi
+}
 
 # emit_summary: deterministic one-line per stage
 emit_summary() {
@@ -68,11 +89,49 @@ emit_summary() {
   esac
 }
 
-# stage_correctness - always uses -fa on. In strict mode, also runs a
-# second pass with LLAMA_TEST_TURBO_FA=1 to exercise the turbo-FA path.
+# The harness exits zero for expected failures and skipped probes. Strict mode accepts neither.
+run_correctness() {
+  local label="$1" log="$2"
+  shift 2
+  local rc=0 summary reason failures=1 skips
+  run_timeout 180 env ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}" \
+    "$@" "$CORRECTNESS_BIN" >"$log" 2>&1 || rc=$?
+  if (( rc == 124 )); then
+    TIMEOUT_COUNT=$((TIMEOUT_COUNT + 1))
+    emit_summary "$label" "124" "$log" ""
+    return 1
+  fi
+
+  # Match exactly one complete summary, with the four decimal int counters in harness order.
+  local n='([0-9]{1,10})'
+  local pattern="^== summary: $n GATE-FAIL, $n XPASS \(promote to GATE!\), $n xfail \(expected-broken\), $n SKIP ==$"
+  summary=$(grep '^== summary:' "$log")
+  if [[ $summary =~ $pattern ]]; then
+    failures=$((10#${BASH_REMATCH[1]} + 10#${BASH_REMATCH[2]} + STRICT * 10#${BASH_REMATCH[3]}))
+    skips=$((10#${BASH_REMATCH[4]}))
+    SKIP_COUNT=$((SKIP_COUNT + skips))
+    if (( rc == 0 && failures == 0 )); then
+      if (( skips > 0 )); then
+        emit_summary "$label" "SKIP" "$log" "$skips harness probes skipped"
+        return "$STRICT"
+      fi
+      emit_summary "$label" "PASS" "$log" ""
+      return 0
+    fi
+    reason="harness exited $rc; $summary"
+  else
+    reason="harness exited $rc; missing, malformed or duplicate summary"
+  fi
+  FAIL_COUNT=$((FAIL_COUNT + (failures > 0 ? failures : 1)))
+  FAIL_MESSAGES="$FAIL_MESSAGES\n  - $label: $reason"
+  emit_summary "$label" "FAIL" "$log" "$reason"
+  return 1
+}
+
+# The first pass inherits the caller's environment. After a clean strict pass,
+# run again with LLAMA_TEST_TURBO_FA=1 and LLAMA_TEST_INNERQ=1.
 stage_correctness() {
-  local stage_label="0.1 correctness (LLAMA_TEST_TURBO_FA=0)"
-  local log="$STAGE_LOG_DIR/correctness-a.log"
+  local stage_label="0.1 correctness (LLAMA_TEST_TURBO_FA=${LLAMA_TEST_TURBO_FA:-0})"
 
   if [ "$CORRECTNESS_BIN" = "skip" ]; then
     if [ "$STRICT" = "1" ]; then
@@ -93,61 +152,21 @@ stage_correctness() {
     return
   fi
 
-  if timeout 180 env ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}" "$CORRECTNESS_BIN" >"$log" 2>&1; then
-    grep -qE '^== summary: 0 GATE-FAIL,' "$log" || {
-      FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: harness did not report 0 GATE-FAIL"
-      FAIL_COUNT=$((FAIL_COUNT+1))
-      emit_summary "$stage_label" "FAIL" "$log" "harness GATE-FAIL non-zero or missing summary"
-      return
-    }
-    emit_summary "$stage_label" "PASS" "$log" ""
-  else
-    local rc=$?
-    if [ "$rc" = "124" ]; then
-      TIMEOUT_COUNT=$((TIMEOUT_COUNT+1))
-      emit_summary "$stage_label" "124" "$log" ""
-    else
-      FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: harness exited $rc"
-      FAIL_COUNT=$((FAIL_COUNT+1))
-      emit_summary "$stage_label" "FAIL" "$log" "harness exited $rc"
-    fi
-  fi
-
-  if [ "$STRICT" = "1" ]; then
-    local stage_label2="0.2 correctness (LLAMA_TEST_TURBO_FA=1)"
-    local log2="$STAGE_LOG_DIR/correctness-b.log"
-    if timeout 180 env ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}" \
-         LLAMA_TEST_TURBO_FA=1 "$CORRECTNESS_BIN" >"$log2" 2>&1; then
-      grep -qE '^== summary: 0 GATE-FAIL,' "$log2" || {
-        FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label2}: harness did not report 0 GATE-FAIL"
-        FAIL_COUNT=$((FAIL_COUNT+1))
-        emit_summary "$stage_label2" "FAIL" "$log2" "harness GATE-FAIL non-zero or missing summary"
-        return
-      }
-      emit_summary "$stage_label2" "PASS" "$log2" ""
-    else
-      local rc2=$?
-      if [ "$rc2" = "124" ]; then
-        TIMEOUT_COUNT=$((TIMEOUT_COUNT+1))
-        emit_summary "$stage_label2" "124" "$log2" ""
-      else
-        FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label2}: harness exited $rc2"
-        FAIL_COUNT=$((FAIL_COUNT+1))
-        emit_summary "$stage_label2" "FAIL" "$log2" "harness exited $rc2"
-      fi
-    fi
+  run_correctness "$stage_label" "$STAGE_LOG_DIR/correctness-a.log" || return
+  if (( STRICT )); then
+    run_correctness "0.2 correctness (LLAMA_TEST_TURBO_FA=1, LLAMA_TEST_INNERQ=1)" \
+      "$STAGE_LOG_DIR/correctness-b.log" LLAMA_TEST_TURBO_FA=1 LLAMA_TEST_INNERQ=1
   fi
 }
 
-# validate_numeric <label> <value> - sets METRIC_VALID
+# validate_numeric <label> <value> - returns 0 if numeric, 1 if missing/non-numeric
 validate_numeric() {
   local label="$1" val="$2"
   if [ -z "$val" ] || ! printf '%s' "$val" | grep -qE '^[0-9]+(\.[0-9]+)?$'; then
     echo "    [warn] $label missing or non-numeric: '$val'" >&2
-    METRIC_VALID=0
-    return
+    return 1
   fi
-  METRIC_VALID=1
+  return 0
 }
 
 # stage_ppl - perplexity check. -fa on is mandatory.
@@ -155,7 +174,9 @@ stage_ppl() {
   local stage_label="1 perplexity (turbo3 vs q8_0, -fa on)"
   local log_t="$STAGE_LOG_DIR/ppl-turbo.log"
   local log_q="$STAGE_LOG_DIR/ppl-q8.log"
-  local rc_t rc_q ppl_turbo_valid ppl_q8_valid ppl_limit
+  local rc_t rc_q ppl_limit
+
+
 
   if [ -z "$MODEL" ] || [ ! -f "$MODEL" ]; then
     if [ "$STRICT" = "1" ]; then
@@ -180,11 +201,17 @@ stage_ppl() {
     fi
     return
   fi
+  if [ ! -x "$LLAMA/llama-perplexity" ]; then
+    FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: llama-perplexity binary missing or not executable at $LLAMA/llama-perplexity"
+    FAIL_COUNT=$((FAIL_COUNT+1))
+    emit_summary "$stage_label" "FAIL" "-" "binary missing at $LLAMA/llama-perplexity"
+    return
+  fi
 
-  timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 512 \
+  run_timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 512 \
     -ctk turbo3 -ctv turbo3 -fa on --chunks 8 -ngl 99 >"$log_t" 2>&1
   rc_t=$?
-  timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 512 \
+  run_timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 512 \
     -ctk q8_0 -ctv q8_0 -fa on --chunks 8 -ngl 99 >"$log_q" 2>&1
   rc_q=$?
 
@@ -205,13 +232,7 @@ stage_ppl() {
 
   PPL_TURBO=$(grep "Final" "$log_t" | grep -oE 'PPL = [0-9.]+' | grep -oE '[0-9.]+' | tail -1)
   PPL_Q8=$(grep "Final" "$log_q" | grep -oE 'PPL = [0-9.]+' | grep -oE '[0-9.]+' | tail -1)
-  METRIC_VALID=0
-  validate_numeric "PPL_TURBO" "$PPL_TURBO"
-  ppl_turbo_valid=$METRIC_VALID
-  METRIC_VALID=0
-  validate_numeric "PPL_Q8" "$PPL_Q8"
-  ppl_q8_valid=$METRIC_VALID
-  if [ "$ppl_turbo_valid" != "1" ] || [ "$ppl_q8_valid" != "1" ]; then
+  if ! validate_numeric "PPL_TURBO" "$PPL_TURBO" || ! validate_numeric "PPL_Q8" "$PPL_Q8"; then
     PRESERVE_LOGS=1
     FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: final PPL missing or non-numeric (logs=$log_t + $log_q)"
     FAIL_COUNT=$((FAIL_COUNT+1))
@@ -239,6 +260,8 @@ stage_scaling() {
   local log_q="$STAGE_LOG_DIR/scaling-q8.log"
   local rc_t rc_q ratio
 
+
+
   if [ -z "$MODEL" ] || [ ! -f "$MODEL" ] || [ -z "$WIKI" ] || [ ! -f "$WIKI" ]; then
     if [ "$STRICT" = "1" ]; then
       FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: MODEL or WIKI unset"
@@ -250,11 +273,17 @@ stage_scaling() {
     fi
     return
   fi
+  if [ ! -x "$LLAMA/llama-perplexity" ]; then
+    FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: llama-perplexity binary missing or not executable at $LLAMA/llama-perplexity"
+    FAIL_COUNT=$((FAIL_COUNT+1))
+    emit_summary "$stage_label" "FAIL" "-" "binary missing at $LLAMA/llama-perplexity"
+    return
+  fi
 
-  timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 4096 \
+  run_timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 4096 \
     -ctk turbo3 -ctv turbo3 -fa on --chunks 4 -ngl 99 >"$log_t" 2>&1
   rc_t=$?
-  timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 4096 \
+  run_timeout 600 "$LLAMA/llama-perplexity" -m "$MODEL" -f "$WIKI" -c 4096 \
     -ctk q8_0 -ctv q8_0 -fa on --chunks 4 -ngl 99 >"$log_q" 2>&1
   rc_q=$?
 
@@ -273,16 +302,27 @@ stage_scaling() {
     return
   fi
 
-  TURBO_TPS=$(grep "prompt eval" "$log_t" | grep -oE '[0-9.]+ tokens per second' | grep -oE '[0-9.]+' | tail -1)
-  Q8_TPS=$(grep "prompt eval" "$log_q" | grep -oE '[0-9.]+ tokens per second' | grep -oE '[0-9.]+' | tail -1)
+  # Prefer the perf-summary "prompt eval ... tokens per second" line; fall back
+  # to deriving prefill t/s from "perplexity: N seconds per pass" and the n_ctx
+  # printed on the "calculating perplexity" line (upstream 2026-07 dropped the
+  # perf summary from llama-perplexity output).
+  extract_prefill_tps() {
+    local log="$1" tps spp nctx
+    tps=$(grep "prompt eval" "$log" | grep -oE '[0-9.]+ tokens per second' | grep -oE '[0-9.]+' | tail -1)
+    if [ -n "$tps" ]; then
+      printf '%s' "$tps"
+      return
+    fi
+    spp=$(grep -oE 'perplexity: [0-9.]+ seconds per pass' "$log" | grep -oE '[0-9.]+' | tail -1)
+    nctx=$(grep -oE 'n_ctx=[0-9]+' "$log" | grep -oE '[0-9]+' | tail -1)
+    if [ -n "$spp" ] && [ -n "$nctx" ]; then
+      awk -v n="$nctx" -v s="$spp" 'BEGIN { if (s > 0) printf "%.2f", n / s }'
+    fi
+  }
+  TURBO_TPS=$(extract_prefill_tps "$log_t")
+  Q8_TPS=$(extract_prefill_tps "$log_q")
 
-  METRIC_VALID=0
-  validate_numeric "TURBO_TPS" "$TURBO_TPS"
-  local tps_turbo_valid=$METRIC_VALID
-  METRIC_VALID=0
-  validate_numeric "Q8_TPS" "$Q8_TPS"
-  local tps_q8_valid=$METRIC_VALID
-  if [ "$tps_turbo_valid" != "1" ] || [ "$tps_q8_valid" != "1" ] || \
+  if ! validate_numeric "TURBO_TPS" "$TURBO_TPS" || ! validate_numeric "Q8_TPS" "$Q8_TPS" || \
      ! awk -v q="$Q8_TPS" 'BEGIN { exit !(q > 0) }'; then
     PRESERVE_LOGS=1
     FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: prefill t/s missing, non-numeric, or q8_0 is zero (logs=$log_t + $log_q)"

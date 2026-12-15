@@ -1,4 +1,78 @@
-# A770/SYCL spec-decode + KV-type tuning — findings (R1)
+# A770/SYCL spec-decode + KV-type tuning - findings (R1)
+
+## 2026-07-26 correction - the f16 exactness claim does not reproduce
+
+The 2026-07-22 entry below concludes that "the fixed suite supports global speculation with
+f16 KV" on the strength of f16 `free_prose` being target-exact at 11.46x. **That does not
+reproduce.**
+
+Re-run on the same model file (verified identical inode,
+`/mnt/mrgr/models/llama31-8b-heretic/Meta-Llama-3.1-8B-Instruct-heretic.Q4_K_M.gguf`), same
+repository, `REPEATS=3`, `ONLY=f16`:
+
+| prompt | target-only | ngram-mod | ngram-mod+map-k4v | exact? |
+|---|---:|---:|---:|---|
+| code_edit | 21.42 | 75.22 | 78.15 | yes, 1 hash |
+| multi_turn | 21.58 | 51.41 | 51.74 | yes, 1 hash |
+| free_prose | 21.42 | 23.14 | 23.12 | **no, 3 distinct hashes in 3 runs** |
+
+Target-only produced a single hash in every class, so plain decode remains deterministic;
+the divergence appears only when speculation varies the batch shape.
+
+Run twice, at `GGML_SYCL_MAX_WG_PER_CU=16` (the promoted flash-attention occupancy default)
+and at `2` (the previous effective value). **Results were identical at both**, which
+exonerates the occupancy change as a cause and establishes the behaviour as pre-existing.
+
+The original 11.46x figure is additionally implausible on its own terms: measured draft
+acceptance for `free_prose` is 0.615-0.680, which for ngram drafting implies roughly
+1.5-2.5x, not 11x. A warm prompt cache is the most likely explanation.
+
+### Consequence
+
+**Exactness tracks prompt class, not KV cache type.** Both f16 and q8_0 are target-exact on
+the copy-heavy classes (`code_edit`, `multi_turn`) and non-exact on `free_prose`. The
+f16/q8_0 split in the entry below is therefore not supported, and the proposal to enable
+speculation by default whenever KV is f16 is withdrawn.
+
+The surviving recommendation is the same for both KV types, and is what the q8_0 half of the
+entry below already says: promote `ngram-mod,ngram-map-k4v` only for controlled copy-heavy
+workloads, where it is worth 2.4x-3.7x and stays target-exact. Keep target-only as the
+general default. A server cannot classify an incoming prompt as copy-heavy in advance, so
+this stays an operator decision rather than an automatic one.
+
+## 2026-07-22 P5 descendant revalidation (supersedes global q8_0 recommendation)
+
+The original R1/R2 record below is retained as historical evidence. A stricter
+five-repeat final-candidate revalidation at `d7a2bcf1d` used the source-pinned P5 JIT build,
+native completion token IDs, token hashes, completion counts, target
+probabilities where the server returned them, and the server's accepted-draft
+contract otherwise.
+
+| KV | prompt | target-only tg | ngram-mod+map-k4v tg | speedup | target-exact |
+|---|---|---:|---:|---:|---|
+| q8_0 | code_edit | 21.61 | 89.81 | 4.15x | yes |
+| q8_0 | multi_turn | 22.01 | 55.12 | 2.50x | yes |
+| q8_0 | free_prose | 21.78 | 35.98 | 1.65x | **no** |
+| f16 | code_edit | 21.52 | 90.19 | 4.19x | yes |
+| f16 | multi_turn | 21.70 | 54.63 | 2.52x | yes |
+| f16 | free_prose | 21.53 | 246.65 | 11.46x | yes |
+
+All recorded internal verifier invariants passed. The q8_0 `free_prose` arm,
+however, produced four distinct hashes across five deterministic repetitions
+and did not stay target-exact. Therefore the old global q8_0 launch
+recommendation at the bottom of R1 is withdrawn. Keep target-only as the
+general q8_0 default. Promote `ngram-mod,ngram-map-k4v` only for controlled
+q8_0 copy-heavy classes represented by `code_edit` and `multi_turn`. The fixed
+suite supports global speculation with f16 KV, but that does not replace q8_0
+as the deep-context production KV default.
+
+The hostile `NMATCH=4 NMIN=4 NMAX=64` gate also passed. With q8_0, target-only
+ran at 21.82 t/s, unguarded speculation fell to 15.30 t/s, and
+`--spec-ngram-mod-dead-off 3` tripped once per warmup/repetition and recovered
+to 27.83 t/s. All hostile hashes matched target-only. Durable raw summaries,
+rejection positions, accepted/drafted counts, target-evaluation counts, and
+the adjudication are under
+`results/p5-post-campaign/phase6-speculation/` and `phase7-final/`.
 
 Reproducible benchmark of speculative decoding (`--spec-type`) × KV cache type
 on the Intel Arc A770, implementing recommendation **R1** of the fork-perf

@@ -60,6 +60,9 @@ typedef sycl::half2 ggml_half2;
 #define QI1_0 (QK1_0 / 32)
 #define QR1_0 1
 
+#define QI2_0 (QK2_0 / 32)
+#define QR2_0 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -145,6 +148,13 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
 
+#define QK2_0 64
+typedef struct {
+    ggml_half d;              // delta (scale)
+    uint8_t qs[QK2_0 / 4];   // 2 bits per element
+} block_q2_0;
+static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta
@@ -208,6 +218,21 @@ typedef struct {
     int8_t  qs[QK8_0]; // quants
 } block_q8_0;
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
+
+// Q8_CR / Q5_CR: same block layout as Q8_0 / Q5_0, but the blocks encode a
+// tensor rotated along rows in groups of QK8_CR with the normalized
+// Kronecker-Hadamard matrix (see ggml-quants.c). mul_mat must rotate the other
+// operand the same way before the dot products.
+#define QK8_CR 256
+typedef struct {
+    block_q8_0 blocks[QK8_CR/QK8_0];
+} block_q8_cr;
+static_assert(sizeof(block_q8_cr) == QK8_CR/QK8_0*(sizeof(ggml_half) + QK8_0), "wrong q8_cr block size/padding");
+
+typedef struct {
+    block_q5_0 blocks[QK8_CR/QK5_0];
+} block_q5_cr;
+static_assert(sizeof(block_q5_cr) == QK8_CR/QK5_0*(sizeof(ggml_half) + sizeof(uint32_t) + QK5_0/2), "wrong q5_cr block size/padding");
 
 #define QK8_1 32
 typedef struct {
@@ -293,6 +318,36 @@ static_assert(sizeof(block_turbo4_0) == 2*sizeof(ggml_half) + QK_TURBO4*3/8 + QK
 
 static_assert(QK_TURBO4 == 128, "turbo4 kernels assume QK_TURBO4 == 128");
 
+// TurboQuant 6-bit: 6-bit PolarQuant, 64 Lloyd-Max centroids for N(0, 1/128).
+// Per block: norm(fp16) + 4-bit low plane (64 bytes) + 2-bit high plane (32 bytes)
+// = 98 bytes per 128 values = 6.125 bits/value -> 2.6x compression vs fp16
+// Split planes, not dense 6-bit: qs[] keeps the exact element order of block_turbo4_0.qs, so the
+// turbo4 nibble readers and tile loaders still work. Dense 6-bit would put element boundaries at
+// bit 6/12/18 and break the half2-pair extraction that the KQ dot and tile loaders need.
+#define QK_TURBO6 128
+typedef struct {
+    ggml_half  norm;                //  2 bytes: corrected L2 norm, identical semantics to turbo4
+    uint8_t    qs[QK_TURBO6 / 2];      // 64 bytes: low 4 bits of each 6-bit code (nibble packed)
+    uint8_t    qh[QK_TURBO6 / 4];      // 32 bytes: high 2 bits of each code (4 per byte)
+} block_turbo6_0;                      // 98 bytes total (6.125 bpw)
+static_assert(sizeof(block_turbo6_0) == 98, "wrong turbo6_0 block size");
+static_assert(sizeof(block_turbo6_0) == sizeof(ggml_half) + QK_TURBO6/2 + QK_TURBO6/4, "wrong turbo6_0 block size/padding");
+static_assert(QK_TURBO6 == 128, "turbo6 kernels assume QK_TURBO6 == 128");
+
+// TurboQuant 5-bit: 128-value block, 32 antisymmetric Lloyd-Max centroids c[0..31] for N(0, 1/128)
+// (c[31-i] == -c[i]) stored sign-magnitude: qs[] holds the 4-bit magnitude index m of each value
+// (|value| = c[16+m] * norm, nibble packed) and qh[] its sign bit (1 = negative, 8 per byte, bit i%8),
+// so a decoder needs only a 16-entry magnitude table and a sign flip. Centroid code = neg ? 15-m : 16+m.
+#define QK_TURBO5 128
+typedef struct {
+    ggml_half  norm;                //  2 bytes: corrected L2 norm, identical semantics to turbo6
+    uint8_t    qs[QK_TURBO5 / 2];      // 64 bytes: 4-bit magnitude index of each value (nibble packed)
+    uint8_t    qh[QK_TURBO5 / 8];      // 16 bytes: sign bit of each value, 1 = negative (8 per byte, bit i%8)
+} block_turbo5_0;                      // 82 bytes total (5.125 bpw)
+static_assert(sizeof(block_turbo5_0) == 82, "wrong turbo5_0 block size");
+static_assert(sizeof(block_turbo5_0) == sizeof(ggml_half) + QK_TURBO5/2 + QK_TURBO5/8, "wrong turbo5_0 block size/padding");
+static_assert(QK_TURBO5 == 128, "turbo5 kernels assume QK_TURBO5 == 128");
+
 // TurboQuant 2-bit: 2-bit PolarQuant indices only (no QJL)
 // Per block: norm(fp16) + 2-bit indices (32 bytes) = 34 bytes per 128 values
 // = 2.125 bits/value -> 7.5x compression vs fp16
@@ -332,6 +387,21 @@ typedef struct {
 } block_tq4_1s;                         // 20 bytes total
 static_assert(sizeof(block_tq4_1s) == 20, "wrong tq4_1s block size");
 
+// TQ3_4S: TQ3_1S with cheaper scales. Four consecutive 32-value sub-blocks (128 values) share
+// one fp16 scale d, the largest of their eight half-block scales, and each half-block scale is a
+// 6-bit fraction of it: half h of sub-block b has scale d * q[2*b + h] / 63, q in 0..63. q[j] is bits 6j..6j+5 of sc[] read as a
+// little-endian bit string, so the 8-byte header {d, sc} read as one little-endian 64-bit word
+// holds q[j] at bit 16 + 6j. The 3-bit indices of sub-block b are qs[12*b .. 12*b + 11], packed
+// exactly as in block_tq3_1s, so the TQ3_1S decode applies to each sub-block unchanged.
+// 2 + 6 + 48 = 56 bytes per 128 values = 3.5 bits/value
+#define QK_TQ3_4S 128
+typedef struct {
+    ggml_half d;                        //  2 bytes: super-block scale
+    uint8_t   sc[6];                    //  6 bytes: eight 6-bit half-block scale multiples
+    uint8_t   qs[QK_TQ3_4S * 3 / 8];    // 48 bytes: 3-bit indices, 12 bytes per sub-block
+} block_tq3_4s;                         // 56 bytes total
+static_assert(sizeof(block_tq3_4s) == 56, "wrong tq3_4s block size");
+
 //
 // Super-block quantization structures
 //
@@ -364,6 +434,7 @@ typedef struct {
     ggml_half d;           // super-block scale
 } block_q3_K;
 static_assert(sizeof(block_q3_K) == sizeof(ggml_half) + QK_K / 4 + QK_K / 8 + 12, "wrong q3_K block size/padding");
+
 
 // 4-bit quantization
 // 8 blocks of 32 elements each
@@ -411,6 +482,11 @@ typedef struct {
     ggml_half d;             // super-block scale
 } block_q6_K;
 static_assert(sizeof(block_q6_K) == sizeof(ggml_half) + QK_K / 16 + 3*QK_K/4, "wrong q6_K block size/padding");
+
+// Q6_CR: same block layout as Q6_K, but the block encodes a ConvRot-rotated group of QK_K weights.
+// QK_K == QK8_CR == 256, so one block_q6_K is exactly one ConvRot group.
+typedef block_q6_K block_q6_cr;
+static_assert(sizeof(block_q6_cr) == sizeof(ggml_half) + QK_K / 16 + 3*QK_K/4, "wrong q6_cr block size/padding");
 
 // This is only used for intermediate quantization and dot products
 typedef struct {
@@ -1152,16 +1228,21 @@ GGML_TABLE_BEGIN(int8_t, kvalues_iq4nl, 16)
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 GGML_TABLE_END()
 
-// e2m1 values (doubled)
+GGML_TABLE_BEGIN(int8_t, kvalues_tq4, 16)
+    -127, -96, -75, -58, -44, -31, -18, -6, 6, 18, 31, 44, 58, 75, 96, 127,
+GGML_TABLE_END()
+
+// e2m1 values (doubled), shared by MXFP4 and NVFP4
 // ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf
-GGML_TABLE_BEGIN(int8_t, kvalues_mxfp4, 16)
+GGML_TABLE_BEGIN(int8_t, kvalues_fp4, 16)
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
 GGML_TABLE_END()
+#define kvalues_mxfp4 kvalues_fp4
 
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C)
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
     0xffffffffffff0101, 0xffffffffff00ff00, 0xffffffffff000000, 0xffffffffff01ffff,

@@ -4,7 +4,11 @@
 #include "speculative.h"
 #include "log.h"
 #include "llama.h"
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+#include "../../tests/test-speculative-consumer.h"
+#endif
 
+#include <algorithm>
 #include <clocale>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +33,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    const auto output_limits = common_speculative_get_output_limits(
+            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+    params.n_outputs_max = output_limits.total;
+    params.n_outputs_max_per_seq = output_limits.per_seq;
+
     // init llama.cpp
     llama_backend_init();
     llama_numa_init(params.numa);
@@ -45,45 +54,23 @@ int main(int argc, char ** argv) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
 
-    // load the draft model
-    llama_model_ptr model_dft;
-    llama_context_ptr ctx_dft;
+    // load the draft model (if any) - this also creates the MTP draft context when MTP speculation is enabled
+    common_speculative_init_result_ptr spec_init;
 
-    // TODO: simplify this logic
     {
-        const auto & params_spec = params.speculative.draft;
+        common_params params_dft = common_base_params_to_speculative(params);
 
-        auto params_dft = params;
-
-        params_dft.devices      = params_spec.devices;
-        params_dft.model        = params_spec.mparams;
-        params_dft.n_gpu_layers = params_spec.n_gpu_layers;
-
-        if (params_spec.cpuparams.n_threads > 0) {
-            params_dft.cpuparams.n_threads       = params.speculative.draft.cpuparams.n_threads;
-            params_dft.cpuparams_batch.n_threads = params.speculative.draft.cpuparams_batch.n_threads;
-        }
-
-        params_dft.tensor_buft_overrides = params.speculative.draft.tensor_buft_overrides;
-
-        auto mparams_dft = common_model_params_to_llama(params_dft);
-
-        model_dft.reset(llama_model_load_from_file(params_dft.model.path.c_str(), mparams_dft));
-        if (model_dft == nullptr) {
-            LOG_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
-            return 1;
-        }
-
-        auto cparams = common_context_params_to_llama(params_dft);
-        ctx_dft.reset(llama_init_from_model(model_dft.get(), cparams));
+        spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
 
         params.speculative.draft.ctx_tgt = ctx_tgt;
-        params.speculative.draft.ctx_dft = ctx_dft.get();
+        params.speculative.draft.ctx_dft = spec_init->context();
     }
 
+    llama_context * ctx_dft = params.speculative.draft.ctx_dft;
+
     // check if the context supports partial sequence removal
-    const bool use_ckpt_tgt = (common_context_can_seq_rm(ctx_tgt)       == COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
-    const bool use_ckpt_dft = (common_context_can_seq_rm(ctx_dft.get()) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL);
+    const bool use_ckpt_tgt = common_context_can_seq_rm(ctx_tgt) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+    const bool use_ckpt_dft = common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
     if (use_ckpt_tgt) {
         LOG_INF("speculative decoding will use checkpoints (context does not support partial sequence removal)\n");
@@ -129,9 +116,35 @@ int main(int argc, char ** argv) {
     // target model sampling context
     common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
 
-    // eval the prompt
-    llama_decode(ctx_tgt,       llama_batch_get_one(inp.data(), inp.size() - 1));
-    llama_decode(ctx_dft.get(), llama_batch_get_one(inp.data(), inp.size() - 1));
+    // init the speculator
+    const auto & params_spec = params.speculative;
+
+    struct common_speculative * spec = nullptr;
+    try {
+        spec = common_speculative_init(params.speculative, 1);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+    }
+
+    if (spec == nullptr) {
+        LOG_ERR("%s", "failed to initialize speculative decoding\n");
+        return 1;
+    }
+
+    // eval the prompt on the target and feed it to the speculative implementation(s)
+    {
+        common_batch batch_prompt(ctx_tgt);
+        for (size_t i = 0; i < inp.size() - 1; ++i) {
+            batch_prompt.add(inp[i], i, seq_id, false);
+        }
+
+        llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
+
+        if (!common_speculative_process(spec, batch_prompt)) {
+            LOG_ERR("%s", "failed to process speculative prompt\n");
+            return 1;
+        }
+    }
 
     // note: keep the last token separate!
     llama_token id_last = inp.back();
@@ -142,18 +155,20 @@ int main(int argc, char ** argv) {
 
     int n_past = inp.size() - 1;
 
-    // init the speculator
-    const auto & params_spec = params.speculative;
-
-    struct common_speculative * spec = common_speculative_init(params.speculative, 1);
-
     common_speculative_begin(spec, seq_id, prompt_tgt);
 
-    llama_batch batch_tgt = llama_batch_init(llama_n_batch(ctx_tgt), 0, 1);
-
-    size_t n_draft = 0;
+    common_batch batch_tgt(ctx_tgt);
 
     llama_tokens draft;
+    uint64_t proposal_id = 0;
+    bool replay = false;
+    common_speculative_repair repair;
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+    test_spec_consumer fixture;
+    GGML_ASSERT(fixture.name.empty() || use_ckpt_tgt);
+    fixture.event("capability", {{"full", use_ckpt_tgt}});
+#endif
+
     common_prompt_checkpoint ckpt;
 
     const auto t_enc_end = ggml_time_us();
@@ -168,6 +183,7 @@ int main(int argc, char ** argv) {
         // offloaded to a remote device. it doesn't even have to be based on an LLM. instead, it can provide tokens
         // from a cache or lookup tables.
         //
+        GGML_ASSERT(!repair.pending || !draft.empty());
         if (draft.empty()) {
             ckpt.update_pos(
                     prompt_tgt.size(),
@@ -175,22 +191,33 @@ int main(int argc, char ** argv) {
                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), seq_id));
 
             if (use_ckpt_dft) {
-                ckpt.update_dft(ctx_dft.get(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             }
+
+            // determine the max draft that fits the remaining context and generation budget
+            int n_draft_max = (int) llama_n_ctx(ctx_tgt) - n_past - 2;
+            if (params.n_predict >= 0) {
+                n_draft_max = std::min(n_draft_max, params.n_predict - n_predict - 1);
+            }
+            n_draft_max = std::max(n_draft_max, 0);
 
             // generate a new draft
             common_speculative_get_draft_params(spec, seq_id) = {
                 /* .drafting   = */ true,
-                /* .n_max      = */ -1,
-                /* .n_past     = */ n_past,
+                /* .n_max      = */ n_draft_max,
+                /* .pos0       = */ n_past,
                 /* .id_last    = */ id_last,
                 /* .prompt     = */ &prompt_tgt,
                 /* .result     = */ &draft, // output
             };
+            auto & dp = common_speculative_get_draft_params(spec, seq_id);
+            dp.seed = params.sampling.seed;
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+            fixture.fresh_draft();
+#endif
             common_speculative_draft(spec);
-
-            // save the original draft size
-            n_draft = draft.size();
+            proposal_id = common_speculative_get_proposal_id(spec, seq_id);
+            replay = false;
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
@@ -200,10 +227,13 @@ int main(int argc, char ** argv) {
                 }
             }
 
-            {
-                ckpt.load_dft(ctx_dft.get(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // reset the draft context to the checkpoint before verification
+            if (ctx_dft) {
+                if (use_ckpt_dft) {
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                }
 
-                llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), seq_id, ckpt.pos_max + 1, -1);
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
             }
         } else {
             // we have a previous (partial) draft to reuse from checkpoint restoration
@@ -212,32 +242,52 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // always have a token to evaluate from before - id_last
-        common_batch_clear(batch_tgt);
-        common_batch_add  (batch_tgt, id_last, n_past++, { seq_id }, true);
+        const bool repairing = repair.pending;
+        const size_t n_decode = repair.n_decode(draft);
+        const size_t n_original_draft = repairing ? repair.n_draft : draft.size();
 
-        // evaluate the target model on [id_last, draft0, draft1, ..., draftN-1]
+        // always have a token to evaluate from before - id_last
+        batch_tgt.clear();
+        batch_tgt.add(id_last, n_past++, seq_id, true);
+
+        auto verify_phase = common_speculative_verify_begin(spec, {{proposal_id, seq_id}});
+        // Repair excludes the selected correction: it remains the next unprocessed token.
+        // Ordinary verification evaluates [id_last, draft0, ..., draftN-1].
         {
-            for (size_t i = 0; i < draft.size(); ++i) {
-                common_batch_add(batch_tgt, draft[i], n_past + i, { seq_id }, true);
+            for (size_t i = 0; i < n_decode; ++i) {
+                batch_tgt.add(draft[i], n_past + i, seq_id, true);
             }
 
-            //LOG_DBG("target batch: %s\n", string_from(ctx_tgt, batch_tgt).c_str());
-
-            llama_decode(ctx_tgt, batch_tgt);
+            auto * batch = batch_tgt.get();
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+            fixture.decode(batch, seq_id, repairing);
+#endif
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+                LOG_ERR("%s: failed to decode the target batch\n", __func__);
+                common_speculative_verify_end(spec, verify_phase);
+                return 1;
+            }
         }
 
-        // evaluate the same batch with the draft model
-        {
-            // TODO: extend to support MTP, Eagle, etc. See server code for reference
-            llama_decode(ctx_dft.get(), batch_tgt);
+        // Hand the target's batch to the speculative layer and let it advance the draft in
+        // whatever way its kind requires. A standalone draft model replays the tokens, which is
+        // what this example used to do by hand; an MTP head instead needs the target's hidden
+        // states, and this call is the only thing that captures them. Doing it by hand left the
+        // head drafting from an empty state, which reads as fluent text that ignores the target.
+        if (!common_speculative_process(spec, batch_tgt)) {
+            LOG_ERR("%s: failed to advance the draft with the target's batch\n", __func__);
+            common_speculative_verify_end(spec, verify_phase);
+            return 1;
         }
 
         // only save the sampler sampler state if we use checkpoints
         common_sampler_ptr smpl_save;
-        if (use_ckpt_tgt) {
+        if (use_ckpt_tgt && !repairing) {
             smpl_save.reset(common_sampler_clone(smpl.get()));
         }
+
+        // save the size of the draft being verified
+        const size_t n_draft = draft.size();
 
         // sample from the full target batch and return the accepted tokens based on the target sampler
         //
@@ -246,46 +296,85 @@ int main(int argc, char ** argv) {
         // available logits from the batch and sample the next token until we run out of logits or the sampler
         // disagrees with the draft
         //
-        auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        std::vector<int> idxs(n_decode + 1);
+        for (size_t i = 0; i < idxs.size(); ++i) { idxs[i] = i; }
+        bool used_distribution = false;
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+        if (!repairing) { fixture.attempt(); }
+#endif
+        auto ids = repairing ? repair.finish(draft) :
+                common_speculative_sample_and_accept(spec, seq_id, smpl.get(), ctx_tgt,
+                        idxs, draft, proposal_id, replay, false, &used_distribution);
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+        if (!repairing) {
+            fixture.decision(ids, smpl.get(), smpl_save.get(), draft, id_last, proposal_id,
+                    used_distribution, ctx_tgt, vocab, params.sampling.ignore_eos);
+        } else {
+            fixture.repaired(ids, smpl.get(), n_original_draft, common_speculative_cycle_get(spec, seq_id));
+        }
+#endif
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
 
         GGML_ASSERT(ids.size() > 0); // there will always be at least one accepted token
+        common_speculative_verify_end(spec, verify_phase);
+
+        const size_t effective_size = common_sampler_eog_prefix(ids, params.sampling.ignore_eos,
+                [vocab](llama_token token) { return llama_vocab_is_eog(vocab, token); });
+        const bool stops_at_eog = !params.sampling.ignore_eos && llama_vocab_is_eog(vocab, ids[effective_size - 1]);
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+        fixture.policy(stops_at_eog, effective_size, params.sampling.ignore_eos);
+#endif
+        size_t accepted_drafts = std::min(ids.size() - 1, effective_size);
 
         // check for partial draft acceptance:
         // if the context doesn't support partial sequence removal, restore the checkpoint
         // and make the accepted tokens the new partial draft for the next iteration
-        if (use_ckpt_tgt && ids.size() - 1 < draft.size()) {
-            LOG_DBG("partial acceptance: %zu < %zu, restoring checkpoint\n", ids.size() - 1, draft.size());
+        if (use_ckpt_tgt && ids.size() - 1 < n_decode && !stops_at_eog) {
+            LOG_DBG("partial acceptance: %zu < %zu, restoring checkpoint\n", ids.size() - 1, n_draft);
 
-            draft = std::move(ids);
+            common_speculative_invalidate(spec, seq_id);
+            replay = true;
+            if (used_distribution) {
+                const bool prepared = repair.prepare(draft, ids, stops_at_eog);
+                GGML_ASSERT(prepared);
+            } else {
+                draft = std::move(ids);
+            }
 
             {
-                ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                GGML_ASSERT(ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                 llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, ckpt.pos_max + 1, -1);
             }
 
-            {
-                ckpt.load_dft(ctx_dft.get(), seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (ctx_dft) {
+                GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
-                llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), seq_id, ckpt.pos_max + 1, -1);
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
             }
 
             prompt_tgt.resize(ckpt.n_tokens);
-            smpl = std::move(smpl_save);
+            if (!used_distribution) { smpl = std::move(smpl_save); }
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+            fixture.prepared(repair, draft, smpl.get());
+#endif
 
             n_past = (int) prompt_tgt.size();
 
             continue;
         }
 
-        common_speculative_accept(spec, seq_id, ids.size() - 1);
+        common_speculative_accept(spec, seq_id, accepted_drafts);
+        if (replay && accepted_drafts >= n_draft) { --accepted_drafts; }
+        common_speculative_cycle_finish(spec, seq_id, proposal_id, accepted_drafts);
+        proposal_id = 0;
+        ids.resize(effective_size);
 
         // full acceptance: consume the draft and commit accepted tokens
         n_past    += ids.size() - 1;
-        n_drafted += n_draft; // note: we ignore the discarded small drafts
-        n_accept  += ids.size() - 1;
+        n_drafted += n_original_draft; // repair retains the original proposal denominator
+        n_accept  += accepted_drafts;
         n_predict += ids.size();
 
         // process the accepted tokens and update contexts
@@ -297,8 +386,11 @@ int main(int argc, char ** argv) {
             prompt_tgt.push_back(id_last);
 
             id_last = ids[i];
+#ifdef LLAMA_TEST_SPEC_CONSUMER
+            fixture.visit(id_last);
+#endif
 
-            if (llama_vocab_is_eog(vocab, id_last)) {
+            if (!params.sampling.ignore_eos && llama_vocab_is_eog(vocab, id_last)) {
                 has_eos = true;
                 break;
             }
@@ -317,11 +409,14 @@ int main(int argc, char ** argv) {
         // clear the draft since it has been consumed
         draft.clear();
 
-        {
+        if (!has_eos) {
             LOG_DBG("clear kv cache from any extra tokens, n_past = %d\n", n_past);
 
-            llama_memory_seq_rm(llama_get_memory(ctx_tgt),       seq_id, n_past, -1);
-            llama_memory_seq_rm(llama_get_memory(ctx_dft.get()), seq_id, n_past, -1);
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, n_past, -1);
+
+            if (ctx_dft) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);
+            }
         }
 
         if ((params.n_predict >= 0 && n_predict > params.n_predict) || has_eos) {
@@ -347,12 +442,12 @@ int main(int argc, char ** argv) {
 
     LOG_INF("\n");
     LOG_INF("draft:\n\n");
+    common_speculative_print_stats(spec);
 
     LOG_INF("\n");
     LOG_INF("target:\n\n");
     common_perf_print(ctx_tgt, smpl.get());
 
-    llama_batch_free(batch_tgt);
 
     common_speculative_free(spec);
 
