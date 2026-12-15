@@ -97,7 +97,7 @@ run_correctness() {
   if (( rc == 124 )); then
     TIMEOUT_COUNT=$((TIMEOUT_COUNT + 1))
     emit_summary "$label" "124" "$log" ""
-    return
+    return 1
   fi
 
   # Match exactly one complete summary, with the four decimal int counters in harness order.
@@ -111,10 +111,10 @@ run_correctness() {
     if (( rc == 0 && failures == 0 )); then
       if (( skips > 0 )); then
         emit_summary "$label" "SKIP" "$log" "$skips harness probes skipped"
-      else
-        emit_summary "$label" "PASS" "$log" ""
+        return "$STRICT"
       fi
-      return
+      emit_summary "$label" "PASS" "$log" ""
+      return 0
     fi
     reason="harness exited $rc; $summary"
   else
@@ -123,8 +123,11 @@ run_correctness() {
   FAIL_COUNT=$((FAIL_COUNT + (failures > 0 ? failures : 1)))
   FAIL_MESSAGES="$FAIL_MESSAGES\n  - $label: $reason"
   emit_summary "$label" "FAIL" "$log" "$reason"
+  return 1
 }
 
+# The first pass inherits the caller's environment. After a clean strict pass,
+# run again with LLAMA_TEST_TURBO_FA=1 and LLAMA_TEST_INNERQ=1.
 stage_correctness() {
   local stage_label="0.1 correctness (LLAMA_TEST_TURBO_FA=${LLAMA_TEST_TURBO_FA:-0})"
 
@@ -147,7 +150,7 @@ stage_correctness() {
     return
   fi
 
-  run_correctness "$stage_label" "$STAGE_LOG_DIR/correctness-a.log"
+  run_correctness "$stage_label" "$STAGE_LOG_DIR/correctness-a.log" || return
   if (( STRICT )); then
     run_correctness "0.2 correctness (LLAMA_TEST_TURBO_FA=1, LLAMA_TEST_INNERQ=1)" \
       "$STAGE_LOG_DIR/correctness-b.log" LLAMA_TEST_TURBO_FA=1 LLAMA_TEST_INNERQ=1
