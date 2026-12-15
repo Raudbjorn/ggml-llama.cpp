@@ -471,11 +471,14 @@ Q8_1_BLOCK = (32, 36)          # QK8_1 values in a block_q8_1 of 36 bytes: the S
 def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable], hot_uses: int,
          inserts_per_plan: int, fill_uses: bool = False) -> tuple[int, int]:
     """One provider plan on one pool (uses: LRU order, head = oldest): it fills at most
-    inserts_per_plan of its misses, and it cannot evict a unit it hit or filled (the
-    provider pins those); its other misses run on the CPU and are not inserted. A key that
-    recurs after its fill in the plan (tokens of a prompt plan routing one expert) is served
-    from the fill; the SYCL provider does not count it as a use, the Vulkan provider, whose
+    inserts_per_plan of the misses it counted before filling, and it cannot evict a unit it
+    already hit or filled (the provider pins those); its other misses run on the CPU and are
+    not inserted, including a unit an earlier fill of the plan evicted. A key that recurs
+    after its fill in the plan (tokens of a prompt plan routing one expert) is served from
+    the fill; the SYCL provider does not count it as a use, the Vulkan provider, whose
     host-mapped slabs make the fill valid at once, does (fill_uses). Returns (hits, inserts)."""
+    keys = list(keys)
+    budget = min(inserts_per_plan, sum(key not in uses for key in keys))
     hits = inserts = fills = 0
     pinned: set[Hashable] = set()
     filled: set[Hashable] = set()
@@ -489,7 +492,7 @@ def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable],
             uses.move_to_end(key)
             pinned.add(key)
             continue
-        if units <= 0 or fills >= inserts_per_plan:
+        if units <= 0 or fills >= budget:
             continue
         fills += 1  # the provider spends the budget before it looks for a victim
         if len(uses) >= units:

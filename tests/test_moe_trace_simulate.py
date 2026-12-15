@@ -361,6 +361,13 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(simulate.plan(uses, 4, [1, 1], 4, 8), (2, 0))
         self.assertEqual(uses[1], 2)
 
+    def test_plan_fills_at_most_its_initial_misses(self) -> None:
+        # a full pool of 0..3 in LRU order: [4, 0] misses only 4, so both providers fill one unit.
+        # Filling 4 evicts 0 (oldest, not pinned yet), which then runs on the CPU, not filled again
+        uses: OrderedDict[Hashable, int] = OrderedDict((k, 0) for k in range(4))
+        self.assertEqual(simulate.plan(uses, 4, [4, 0], 4, 8), (0, 1))
+        self.assertEqual(list(uses), [1, 2, 3, 4])
+
     def test_dynamic_scores_only_marked_steps(self) -> None:
         # a warm step fills expert 1: the scored decode step hits it and inserts nothing
         events = [[(0, [1])], [(0, [1])]]
