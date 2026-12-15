@@ -8,7 +8,7 @@
 #
 # Usage:
 #   bash scripts/turbo-quality-gate.sh
-#   TURBO_QUALITY_STRICT=1 bash scripts/turbo-quality-gate.sh  # nonzero on any FAIL/SKIP/XFAIL/XPASS
+#   TURBO_QUALITY_STRICT=1 bash scripts/turbo-quality-gate.sh  # require inputs and run both correctness passes
 #
 # Env vars (sensible script-relative defaults; override to redirect):
 #   LLAMA            path to llama.cpp bin dir    (default: $SCRIPT_DIR/../build-port/bin)
@@ -19,9 +19,11 @@
 #   TURBO_QUALITY_STRICT=1   reject non-`1` truthy values - only `1` enables strict
 #                            (anything else is treated as `0` / non-strict)
 #
-# Exit codes:
-#   non-strict mode:  0 = green (SKIP allowed), 1 = FAIL/XPASS detected
-#   strict mode:      0 = all PASS, 1 = any FAIL, 2 = forbidden SKIP, 124 = timeout
+# Exit codes in priority order for both modes (first match wins):
+#   124 = any timeout, even if another stage failed
+#     1 = failure (including harness XPASS) without a timeout
+#     2 = strict mode with a nonzero SKIP_COUNT and no failure or timeout
+#     0 = success (SKIP allowed in non-strict mode)
 #
 
 set +e  # per-stage functions capture and classify; no implicit abort
@@ -320,11 +322,7 @@ echo "    timeouts:      $TIMEOUT_COUNT"
 [ -n "$FAIL_MESSAGES" ] && printf '  issues:%b\n' "$FAIL_MESSAGES"
 echo "========================================"
 
-# Exit code policy:
-#   FAIL_COUNT > 0      -> 1   (and PRESERVE_LOGS=1 so logs survive)
-#   TIMEOUT_COUNT > 0   -> 124 (timeout sentinel; PRESERVE_LOGS=1)
-#   STRICT=1, SKIP > 0  -> 2   (forbidden-skip sentinel; PRESERVE_LOGS=1)
-#   otherwise           -> 0
+# Preserve logs on every nonzero exit. Timeouts take precedence over failures.
 PRESERVE_LOGS=0
 if [ "$FAIL_COUNT" -gt 0 ]; then
   PRESERVE_LOGS=1
