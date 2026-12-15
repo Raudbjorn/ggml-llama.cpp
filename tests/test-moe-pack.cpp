@@ -61,6 +61,19 @@ static int g_failures = 0;
     } \
 } while (0)
 
+// setenv and unsetenv are POSIX; MSVC and MinGW have _putenv_s (as in test-moe-cache.cpp)
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
 static bool write_text(const std::string & path, const std::string & text) {
     FILE * f = fopen(path.c_str(), "w");
     if (!f) {
@@ -555,7 +568,7 @@ int main(int argc, char ** argv) {
         return 2;
     }
     const std::string work = argv[2];
-    setenv("LLAMA_MOE_PACK_TEST_CPU", "1", 1);
+    set_env("LLAMA_MOE_PACK_TEST_CPU", "1");
 
     llama_log_set(capture_log, nullptr);
     llama_backend_init();
@@ -861,10 +874,10 @@ int main(int argc, char ** argv) {
                     dev_map);
             // a provider MoE cache session keeps every split off the worker (as llama-bench's
             // default --moe-cache auto may): the context must report the worker off
-            setenv("GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB", "1", 1); // the fixture's experts are small
+            set_env("GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB", "1"); // the fixture's experts are small
             const run_result sasync = qbase.ok ? run_model(q40, nullptr, 0, PLACE_DEVICE, true, false, 0, nullptr, nullptr,
                     LLAMA_MOE_CACHE_MODE_ON) : run_result();
-            unsetenv("GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB");
+            set_env("GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB", nullptr);
             // the provider caches quantized experts only
             if (contains(sasync.log, "MoE cache requested=on resolved=on") && !contains(sasync.log, "session creation failed")) {
                 expect_async_off("device async CPU splits beside a MoE cache session", nullptr, sasync,
