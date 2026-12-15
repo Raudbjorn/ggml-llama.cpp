@@ -490,6 +490,8 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q8_CR:  return GGML_TYPE_Q8_0;
         case GGML_TYPE_Q5_CR:  return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q6_CR:  return GGML_TYPE_Q6_K;
+        // Rows that cannot fit a 128-value super-block can use independent 32-value scales.
+        case GGML_TYPE_TQ3_4S: return GGML_TYPE_TQ3_1S;
         default:
             if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
             throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
@@ -823,9 +825,11 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
         // per_layer_token_embd follows --token-embedding-type by default, but it is a large
         // separate table, so let an explicit --tensor-type name it
         const bool named = std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        if (!named) { return params->token_embedding_type; }
+        if (!named) { return tensor_type_fallback(qs, tensor, params->token_embedding_type); }
     }
-    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return params->output_tensor_type; }
+    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) {
+        return tensor_type_fallback(qs, tensor, params->output_tensor_type);
+    }
 
     ggml_type new_type = default_type;
 
@@ -3218,6 +3222,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         // TurboQuant weights
         case LLAMA_FTYPE_MOSTLY_TQ3_1S:  return GGML_TYPE_TQ3_1S;
         case LLAMA_FTYPE_MOSTLY_TQ4_1S:  return GGML_TYPE_TQ4_1S;
+        case LLAMA_FTYPE_MOSTLY_TQ3_4S:  return GGML_TYPE_TQ3_4S;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;

@@ -8514,6 +8514,13 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
+    // These formats have CPU codecs only. In particular, SET_ROWS writes through a view.
+    const auto cpu_only = [](ggml_type type) {
+        return type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0 || type == GGML_TYPE_TQ3_4S;
+    };
+    if (cpu_only(op->type) || (op->src[0] && cpu_only(op->src[0]->type))) {
+        return false;
+    }
     switch (op->op) {
         case GGML_OP_CONV_TRANSPOSE_1D:
             {

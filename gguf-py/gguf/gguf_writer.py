@@ -270,7 +270,7 @@ class GGUFWriter:
                 ti_data += self._pack("I", n_dims)
                 for j in range(n_dims):
                     ti_data += self._pack("Q", ti.shape[n_dims - 1 - j])
-                ti_data += self._pack("I", ti.dtype.swap_gguf_id())
+                ti_data += self._pack("I", ti.dtype.to_gguf_id())
                 ti_data += self._pack("Q", offset_tensor)
                 offset_tensor += GGUFWriter.ggml_pad(ti.nbytes, self.data_alignment)
 

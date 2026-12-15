@@ -330,13 +330,24 @@ static int test_vec_dot_q(bool verbose) {
             continue;
         }
 
-        // TurboQuant KV-cache types (TURBO2_0/TURBO3_0/TURBO4_0) intentionally keep
-        // their dequantized output in the WHT-rotated domain; the inverse WHT is
-        // applied separately via GGML_OP_TURBO_WHT in the attention graph. They do
-        // not round-trip through float space, so the total/reference/dot-product
-        // error tests in this harness are not applicable.
+        // Compare the CPU dot decoder with scalar rotated-domain values, including a chunk tail.
         if (ggml_type_is_turbo(type)) {
-            printf("Testing %s (skipped: rotated-domain KV quant)\n", ggml_type_name(type));
+            constexpr int n = 384;
+            std::vector<uint8_t> packed(ggml_row_size(type, n));
+            float decoded[n], basis[n] = {};
+            qfns->from_float_ref(test_data.data(), packed.data(), n);
+            qfns->to_float(packed.data(), decoded, n);
+            for (int lane = 0; lane < n; ++lane) {
+                basis[lane] = 1.0f;
+                float dot = INFINITY;
+                qfns_cpu->vec_dot(n, &dot, 0, packed.data(), 0, basis, 0, 1);
+                basis[lane] = 0.0f;
+                if (dot != decoded[lane]) {
+                    printf("%s CPU dot mismatch at lane %d: %g vs %g\n", ggml_type_name(type), lane, dot, decoded[lane]);
+                    ++num_failed;
+                    break;
+                }
+            }
             continue;
         }
 
@@ -358,6 +369,7 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
                 type == GGML_TYPE_TQ3_1S  ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+                type == GGML_TYPE_TQ3_4S  ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
             bool failed = !(total_error < max_quantization_error);
             num_failed += failed;
@@ -375,7 +387,7 @@ static int test_vec_dot_q(bool verbose) {
             const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, test_data.data(), test_data2.data(), nullptr, nullptr, 1);
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
                 type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S ||
-                type == GGML_TYPE_TQ3_1S
+                type == GGML_TYPE_TQ3_1S || type == GGML_TYPE_TQ3_4S
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY

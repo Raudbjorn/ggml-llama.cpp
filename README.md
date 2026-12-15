@@ -36,9 +36,12 @@ This is a single-maintainer fork. No production deployments are tracked here -- 
 |---|---|---|---|---|
 | `TQ3_1S` | weights | 4.0 | smaller VRAM than `q8_0`; CPU `vec_dot` and Vulkan kernels; SYCL single-token matvec only (see backend table) | [weight-compression-tq4](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/weight-compression-tq4.md) |
 | `TQ4_1S` | weights | 5.0 | smaller VRAM than `q8_0`; CPU `vec_dot` and Vulkan kernels; SYCL single-token matvec only (see backend table) | [weight-compression-tq4](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/weight-compression-tq4.md) |
+| `TQ3_4S` | weights | 3.5 | CPU only; eight 6-bit scales per 128 weights | [format](docs/turboquant/KV-cache-quantization.md#weight-quantization-and-validation) |
 | `turbo2` | KV cache | 2.125 | aggressive; pair with Boundary V | [block-size-experiment](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/block-size-experiment.md) |
 | `turbo3` | KV cache | 3.125 | 5.12x analytic compression vs f16; +5.11% PPL vs q8_0 with turbo3 K and V on Llama-3.1-8B-Instruct Q4_K_M at ctx 512 on this fork (see [turbo3 gate note](docs/research/turbo/turbo3-quality-gate-llama31-8b-2026-09.md)) | [attn-rotation-and-ppl-artifact](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/attn-rotation-and-ppl-artifact.md) |
 | `turbo4` | KV cache | 4.25 | rehabilitated to beat `q4_0` on fidelity | [turbo4-resurrection](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/turbo4-resurrection.md) |
+| `turbo5` | KV cache | 5.125 | CPU only; 32 centroids | [format](docs/turboquant/KV-cache-quantization.md) |
+| `turbo6` | KV cache | 6.125 | CPU only; 64 centroids | [format](docs/turboquant/KV-cache-quantization.md) |
 
 Bits per value include the stored scales (block sizes in `ggml/src/ggml-common.h`, table in [docs/turboquant/KV-cache-quantization.md](docs/turboquant/KV-cache-quantization.md)). The KV types use Walsh-Hadamard rotation followed by polar codebook quantization on 128-element blocks; `TQ3_1S` / `TQ4_1S` use WHT-rotated Lloyd-Max codebooks on 32-element blocks. Why this works where MSE-driven codecs fail: [why-mse-fails-for-kv-quantization](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/why-mse-fails-for-kv-quantization.md).
 
@@ -122,7 +125,7 @@ KV-cache types are selected per-side via the standard `--cache-type-k` / `--cach
 
 The core finding from the asymmetric-kv-compression paper -- [**Asymmetric K/V Cache Compression: Why V is Free and K is Everything**](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/asymmetric-kv-compression.md) -- drives all the configs below: **V tolerates aggressive compression, K does not**. Always keep K at higher precision than V; never start symmetric. That paper documents the specific failure modes you'll hit if you ignore this and compress K aggressively (PPL blow-up on certain model families, attention-rotation interaction with low-bit K, etc.) -- read it before considering step 6.
 
-Higher turbo number = more bits per element = less aggressive compression. The V-side compression ladder is `turbo4` (lightest) -> `turbo3` -> `turbo2` (heaviest). On the K side, prefer `f16` or `q8_0`; never lead with a turbo K.
+Higher turbo numbers use more bits per element. For GPU-resident caches the V-side compression ladder is `turbo4` (lightest) -> `turbo3` -> `turbo2` (heaviest). CPU caches also support `turbo5` and `turbo6`. On the K side, prefer `f16` or `q8_0`; never lead with a turbo K.
 
 Recommendations, ordered from most conservative to most aggressive:
 

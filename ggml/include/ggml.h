@@ -259,7 +259,7 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        // Preserve serialized fork type IDs across source integrations.
+        // Runtime and KV state IDs. GGUF maps FP8, turbo2 and turbo5 separately.
         GGML_TYPE_TURBO2_0 = 43, // TurboQuant 2-bit KV cache: WHT + 2-bit PolarQuant
         GGML_TYPE_TURBO3_0 = 44, // TurboQuant 3-bit KV cache: WHT + 3-bit PolarQuant
         GGML_TYPE_TURBO4_0 = 45, // TurboQuant 4-bit KV cache: WHT + 4-bit PolarQuant
@@ -268,8 +268,11 @@ extern "C" {
         GGML_TYPE_Q8_CR   = 48, // Q8_0 blocks of a ConvRot-rotated tensor
         GGML_TYPE_Q5_CR   = 49, // Q5_0 blocks of a ConvRot-rotated tensor
         GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
-        GGML_TYPE_F8_E4M3 = 51,
-        GGML_TYPE_COUNT   = 52,
+        GGML_TYPE_TURBO5_0 = 51, // TurboQuant 5-bit KV cache: WHT + 5-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_TURBO6_0 = 52, // TurboQuant 6-bit KV cache: WHT + 6-bit PolarQuant (runtime-only KV type)
+        GGML_TYPE_TQ3_4S  = 53, // TQ3_1S indices, 6-bit half-block scales under one fp16 scale, block_size=128
+        GGML_TYPE_F8_E4M3 = 54,
+        GGML_TYPE_COUNT   = 55,
     };
 
     // [TAG_GGML_PREC]

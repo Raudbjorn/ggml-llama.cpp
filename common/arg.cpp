@@ -306,6 +306,8 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_TURBO2_0,
     GGML_TYPE_TURBO3_0,
     GGML_TYPE_TURBO4_0,
+    GGML_TYPE_TURBO5_0,
+    GGML_TYPE_TURBO6_0,
     GGML_TYPE_TQ3_1S,
     GGML_TYPE_TQ4_1S,
 };
@@ -2533,7 +2535,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"-kvo", "--kv-offload"},
         {"-nkvo", "--no-kv-offload"},
-        string_format("whether to enable KV cache offloading (default: %s)", params.no_kv_offload ? "disabled" : "enabled"),
+        string_format("whether to enable KV cache offloading (default: %s)\n"
+                      "use -nkvo for CPU-only turbo5 and turbo6 caches with GPU layers",
+                      params.no_kv_offload ? "disabled" : "enabled"),
         [](common_params & params, bool value) {
             params.no_kv_offload = !value;
         }

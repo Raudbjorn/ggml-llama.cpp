@@ -38,6 +38,6 @@
 #define GGML_TYPE_Q8_CR    48u
 #define GGML_TYPE_Q5_CR    49u
 #define GGML_TYPE_Q6_CR    50u
-#define GGML_TYPE_F8_E4M3  51u
+#define GGML_TYPE_F8_E4M3  54u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

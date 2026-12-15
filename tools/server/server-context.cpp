@@ -1939,7 +1939,7 @@ private:
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
-                    SRV_TRC("%s", "idle slots will be saved to prompt cache and cleared upon starting a new task\n");
+                    SRV_TRC("%s", "idle slots will be cleared after a successful save to the prompt cache\n");
                 } else {
                     // without a unified KV cache, clearing a slot frees no reusable room, so we only
                     // publish a RAM-cache copy of idle slots (their KV stays in VRAM) [TAG_IDLE_SLOT_CLEAR]
@@ -2077,7 +2077,7 @@ private:
         return res;
     }
 
-    // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
+    // keep unsaved prompts in the unified KV cache until another slot needs the space
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
             return;
@@ -2087,10 +2087,12 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
-                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
+                if (!slot.prompt_save(*prompt_cache)) {
+                    continue;
                 }
+
+                SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
+                prompt_cache->update();
 
                 if (params_base.kv_unified) {
                     // [TAG_IDLE_SLOT_CLEAR]
@@ -2110,6 +2112,7 @@ private:
 
         const auto lora = get_task_lora(task);
 
+        // A miss succeeds without changing the slot. A failed restore can leave partial state.
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
@@ -3059,6 +3062,13 @@ private:
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+
+        // Without target data, a restore would advance the token counters without loading KV.
+        if (cur.empty()) {
+            SLT_WRN(slot, "dropping empty context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ") - context cannot serialize KV state\n",
+                    cur.pos_min, cur.pos_max, cur.n_tokens);
+            return;
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -5021,7 +5031,7 @@ private:
         return true;
     }
 
-    // returns true = success ; false = retry with smaller batch size
+    // returns true = success ; false = retry the same offset, possibly with a smaller batch
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
@@ -5070,53 +5080,34 @@ private:
         });
 
         if (ret != 0) {
-            {
-                std::string err;
-
-                if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
-                    err = "Context size has been exceeded.";
+            std::string err;
+            if (ret == 1) {
+                if (try_clear_idle_slots()) {
+                    return false; // retry the same batch, even when n_batch == 1
                 }
 
-                if (ret == -1) {
-                    err = "Invalid input batch.";
+                if (n_batch > 1) {
+                    n_batch /= 2;
+                    SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
+                    return false;
                 }
 
-                if (ret < -1) {
-                    // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
-                    err = "Compute error.";
-                }
-
-                // TODO: handle ret == 2 (abort) when we start aborting
-
-                if (!err.empty()) {
-                    SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
-
-                    for (auto & slot : slots) {
-                        if (slot.is_processing()) {
-                            send_error(slot, err);
-                            slot.release();
-
-                            // note: it's complicated to keep track of how much of the current batch has been
-                            //       processed before the error occurred, so we simply clear the entire context
-                            slot.prompt_clear();
-                        }
-                    }
-
-                    // stop, do not retry with smaller batch size
-                    throw std::runtime_error(err);
-                }
+                // TODO: try to terminate only the largest active slot/sequence and continue with the rest
+                //       need to remove the tokens from the current batch too
+                err = "Context size has been exceeded.";
+            } else if (ret == -1) {
+                err = "Invalid input batch.";
+            } else if (ret == 2) {
+                // An aborted batch can have already committed some ubatches.
+                err = "Decode aborted.";
+            } else {
+                // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
+                err = "Compute error.";
             }
 
-            // retry with half the batch size to try to find a free slot in the KV cache
-            if (!try_clear_idle_slots()) {
-                n_batch /= 2;
-            }
-
-            SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
-
-            return false; // retry with the updated n_batch
+            SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+            abort_all_slots(err);
+            throw std::runtime_error(err);
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);

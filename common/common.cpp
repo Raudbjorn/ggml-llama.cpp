@@ -1711,28 +1711,27 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     llama_memory_clear(mem, true);
 
     // eval 2 tokens to check if the context is compatible
-    std::vector<llama_token> tmp;
-    tmp.push_back(0);
-    tmp.push_back(0);
+    const llama_token tmp[] = { 0, 0 };
 
-    int ret;
     {
-        common_batch batch = common_batch_get_one(ctx, tmp);
-        if (batch.size() == 0) {
+        common_batch batch = common_batch_get_one(ctx, tmp, 2);
+        const int32_t n_batch = llama_n_batch(ctx);
+        if (batch.size() != 2 || n_batch < 1) {
             COM_ERR("%s", "could not build the probe batch\n");
-            ret = -1;
-        } else {
-            std::vector<float> zeros;
-            common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
-            ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+            goto done;
+        }
+        std::vector<float> zeros;
+        common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+        for (int32_t off = 0; off < batch.size(); off += n_batch) {
+            auto * part = batch.get_sub_batch(off, std::min(n_batch, batch.size() - off));
+            const int ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, part);
             if (ret != 0) {
                 COM_ERR("llama_process() failed: %d\n", ret);
+                res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+                goto done;
             }
         }
-    }
-    if (ret != 0) {
-        res = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
-        goto done;
     }
 
     // try to remove the last tokens

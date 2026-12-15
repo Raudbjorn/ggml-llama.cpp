@@ -272,7 +272,7 @@ legend and table cells; all other text remains subject to the ASCII rule.
 Trust the code over these lines until they are fixed:
 
 - Fork type slots are TURBO2/3/4 = 43/44/45, TQ3_1S/TQ4_1S = 46/47 and Q8_CR/Q5_CR/Q6_CR = 48/49/50,
-  with `GGML_TYPE_COUNT` = 51. Docs that say "43-47" or "new types after 47" are stale. Re-read
+  followed by TURBO5/6, TQ3_4S and F8_E4M3 at 51/52/53/54 with `GGML_TYPE_COUNT` = 55. Re-read
   `ggml/include/ggml.h` before relying on any number.
 - AGENTS.md: the `sudo systemctl stop/start llama-sycl.cpp.service` steps, the CI workflow,
   `GGML_SYCL_DISABLE_GRAPHS`, "SYCL graph replay killed" (superseded by PR 62), MMQ "disabled",

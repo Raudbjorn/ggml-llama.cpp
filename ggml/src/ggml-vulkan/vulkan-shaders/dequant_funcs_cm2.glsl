@@ -1426,7 +1426,7 @@ float16_t dequantFuncF8_E4M3(const in decodeBufF8_E4M3 bl, const in uint blockCo
 }
 #endif
 
-#if defined(DATA_A_TURBO3_0)
+// FA selects K/V via specialization constants, independent of DATA_A_*.
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO3_0 {
    block_turbo3_0 block;
 };
@@ -1451,7 +1451,113 @@ float16_t dequantFuncTURBO3_0(const in decodeBufTURBO3_0 bl, const in uint block
 
     return float16_t(centroids[idx] * norm);
 }
-#endif
+
+f16vec4 dequantFuncTURBO3_0_v(const in decodeBufTURBO3_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    // Vector counterpart of dequantFuncTURBO3_0 above: decodes 4 consecutive
+    // elements at once. coordInBlock[1] is expected to be vec4-aligned
+    // (j % 4 == 0), matching every caller's stride, so all 4 elements share
+    // one qs byte (4 per byte) and one signs byte (8 per byte).
+    const float centroids[8] = float[8](
+        -0.190207, -0.118786, -0.066822, -0.021663,
+         0.021663,  0.066822,  0.118786,  0.190207
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint qs_byte  = uint(bl.block.qs[j / 4]);
+    const uint sgn_byte = uint(bl.block.signs[j / 8]);
+    const uint base = j & 0x7u;
+
+    const uint i0 = ((qs_byte     ) & 0x3) | (((sgn_byte >> (base    )) & 0x1u) << 2);
+    const uint i1 = ((qs_byte >> 2) & 0x3) | (((sgn_byte >> (base + 1)) & 0x1u) << 2);
+    const uint i2 = ((qs_byte >> 4) & 0x3) | (((sgn_byte >> (base + 2)) & 0x1u) << 2);
+    const uint i3 = ((qs_byte >> 6) & 0x3) | (((sgn_byte >> (base + 3)) & 0x1u) << 2);
+
+    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
+}
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO2_0 {
+   block_turbo2_0 block;
+};
+
+float16_t dequantFuncTURBO2_0(const in decodeBufTURBO2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    // 2-bit centroid index, 4 per byte
+    const uint idx = (uint(bl.block.qs[j / 4]) >> ((j % 4) * 2)) & 0x3;
+
+    return float16_t(centroids[idx] * norm);
+}
+
+f16vec4 dequantFuncTURBO2_0_v(const in decodeBufTURBO2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    // Vector counterpart of dequantFuncTURBO2_0 above: decodes 4 consecutive
+    // elements at once. coordInBlock[1] is expected to be vec4-aligned
+    // (j % 4 == 0), matching every caller's stride, so all 4 elements share
+    // one qs byte (4 per byte).
+    const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint qs_byte = uint(bl.block.qs[j / 4]);
+    const uint i0 = (qs_byte     ) & 0x3;
+    const uint i1 = (qs_byte >> 2) & 0x3;
+    const uint i2 = (qs_byte >> 4) & 0x3;
+    const uint i3 = (qs_byte >> 6) & 0x3;
+
+    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
+}
+
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTURBO4_0 {
+   block_turbo4_0 block;
+};
+
+float16_t dequantFuncTURBO4_0(const in decodeBufTURBO4_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const float centroids[16] = float[16](
+        -0.241529, -0.182877, -0.143016, -0.111036,
+        -0.083292, -0.058050, -0.034299, -0.011349,
+         0.011349,  0.034299,  0.058050,  0.083292,
+         0.111036,  0.143016,  0.182877,  0.241529
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    // 4-bit centroid index, nibble-packed (2 per byte)
+    const uint idx = (uint(bl.block.qs[j / 2]) >> ((j % 2) * 4)) & 0xF;
+
+    return float16_t(centroids[idx] * norm);
+}
+
+f16vec4 dequantFuncTURBO4_0_v(const in decodeBufTURBO4_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    // Vector counterpart of dequantFuncTURBO4_0 above: decodes 4 consecutive
+    // elements at once. coordInBlock[1] is expected to be vec4-aligned
+    // (j % 4 == 0), matching every caller's stride, so the 4 elements span
+    // exactly 2 consecutive qs bytes (2 nibbles per byte).
+    const float centroids[16] = float[16](
+        -0.241529, -0.182877, -0.143016, -0.111036,
+        -0.083292, -0.058050, -0.034299, -0.011349,
+         0.011349,  0.034299,  0.058050,  0.083292,
+         0.111036,  0.143016,  0.182877,  0.241529
+    );
+    const float norm = float(bl.block.norm);
+    const uint j = coordInBlock[1];
+
+    const uint b0 = uint(bl.block.qs[j / 2    ]);
+    const uint b1 = uint(bl.block.qs[j / 2 + 1]);
+
+    const uint i0 = (b0     ) & 0xF;
+    const uint i1 = (b0 >> 4) & 0xF;
+    const uint i2 = (b1     ) & 0xF;
+    const uint i3 = (b1 >> 4) & 0xF;
+
+    return f16vec4(norm * vec4(centroids[i0], centroids[i1], centroids[i2], centroids[i3]));
+}
 
 #if defined(DATA_A_Q1_0)
 #define dequantFuncA dequantFuncQ1_0

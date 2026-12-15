@@ -167,9 +167,7 @@ bool llama_kv_cache_auto_asymmetric_turbo_k(
 ggml_type llama_kv_cache_resolve_stream_type_k(
         const llama_model & model, const llama_hparams & hparams,
         ggml_type type_k, ggml_type type_v) {
-    // Must track the constructor's own auto-asymmetric decision exactly (see
-    // llama_kv_cache_auto_asymmetric_turbo_k()), or the streaming pre-scan's
-    // bootstrap allocation ends up sized for a K type the cache doesn't use.
+    // Context validation must use the same effective K type as the cache.
     if (!ggml_type_is_turbo(type_k) || hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4) {
         return type_k;
     }
@@ -187,9 +185,6 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
     return type_k;
 }
 
-// Thin wrappers kept for llama-context.cpp's streaming pre-scan, so its
-// prediction never diverges from the constructor's own decision below
-// (which uses llama_kv_cache_adaptive_mode() directly).
 int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer) {
     return llama_kv_cache_adaptive_mode(getenv("TURBO_LAYER_ADAPTIVE"), type_v, n_layer);
 }
@@ -283,6 +278,15 @@ llama_kv_cache::llama_kv_cache(
 
     // Include nextn-only layers even for an MTP draft with n_layer() == 0.
     const uint32_t n_layer = hparams.n_layer_all;
+
+    // SET_ROWS writes through a view of the cache. A CPU fallback cannot write a device allocation.
+    auto check_cache_type = [](ggml_type type, const char * kv, const char * dev_name) {
+        if (type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0) {
+            throw std::runtime_error(format("%s cache type %s is CPU-only, but the cache is on %s; "
+                                            "keep the KV cache in host memory (-nkvo)",
+                                            kv, ggml_type_name(type), dev_name));
+        }
+    };
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -450,8 +454,8 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
+        ggml_backend_dev_t dev = offload ? model.dev_layer(il) : nullptr;
         if (offload) {
-            auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -474,8 +478,17 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(adaptive_mode, type_k, type_v, il, hparams.n_layer());
-        const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(adaptive_mode, type_k, type_v, il, hparams.n_layer());
+        const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
+                adaptive_mode, type_k, type_v, il, hparams.n_layer());
+        const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
+                adaptive_mode, type_k, type_v, il, hparams.n_layer());
+        if (il == 0 && ggml_type_is_turbo(type_v) && hparams.n_layer() >= 8) {
+            switch (adaptive_mode) {
+                case 5: LLAMA_LOG_INFO("llama_kv_cache: Boundary V mode 5: first2+last2 V=turbo4, rest V=turbo2\n"); break;
+                case 6: LLAMA_LOG_INFO("llama_kv_cache: V-only LA mode 6: last8 V=turbo4, rest V=turbo2\n"); break;
+                case 7: LLAMA_LOG_INFO("llama_kv_cache: Boundary V mode 7: first2+last2 V=q8_0, rest V=turbo2\n"); break;
+            }
+        }
 
         // For turbo types, pad K head_dim to next multiple of 128 for full WHT groups
         uint32_t n_embd_k_gqa_eff = n_embd_k_gqa;
@@ -501,6 +514,13 @@ llama_kv_cache::llama_kv_cache(
             if (il == 0) {
                 LLAMA_LOG_INFO("%s: turbo zero-padding V head_dim %u -> %u (cache %u -> %u)\n",
                                __func__, n_embd_head_v, padded_head_v, n_embd_v_gqa, n_embd_v_gqa_eff);
+            }
+        }
+
+        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            check_cache_type(layer_type_k, "K", dev_name);
+            if (has_v) {
+                check_cache_type(layer_type_v, "V", dev_name);
             }
         }
 
@@ -1906,7 +1926,6 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     // store the current K values into the cache
     ggml_tensor * result = ggml_set_rows(ctx, k, k_cur, k_idxs);
 
-    // For turbo: store WHT group size in op_params so the CUDA kernel knows.
     // With zero-padding, all groups are always full 128-element WHT groups.
     if (k_is_turbo) {
         int32_t wht_group = 128;  // always 128 with padding

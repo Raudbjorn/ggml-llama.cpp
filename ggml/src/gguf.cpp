@@ -28,12 +28,22 @@
 #    define gguf_fseek fseeko
 #endif
 
-// GGUF uses 43 for FP8. Keep the fork's runtime and KV state IDs unchanged.
-static ggml_type gguf_swap_type_id(ggml_type type) {
+// Preserve the GGUF IDs for FP8 and turbo2 independently of the runtime ABI.
+static ggml_type gguf_type_from_id(int32_t id) {
+    switch (id) {
+        case 43: return GGML_TYPE_F8_E4M3;
+        case 51: return GGML_TYPE_TURBO2_0;
+        case 54: return GGML_TYPE_TURBO5_0;
+        default: return ggml_type(id);
+    }
+}
+
+static int32_t gguf_type_to_id(ggml_type type) {
     switch (type) {
-        case GGML_TYPE_TURBO2_0: return GGML_TYPE_F8_E4M3;
-        case GGML_TYPE_F8_E4M3:  return GGML_TYPE_TURBO2_0;
-        default:                 return type;
+        case GGML_TYPE_F8_E4M3:  return 43;
+        case GGML_TYPE_TURBO2_0: return 51;
+        case GGML_TYPE_TURBO5_0: return 54;
+        default:                 return int32_t(type);
     }
 }
 
@@ -734,7 +744,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 ok = false;
                 break;
             }
-            info.t.type = gguf_swap_type_id(ggml_type(type));
+            info.t.type = gguf_type_from_id(type);
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 
@@ -1495,7 +1505,7 @@ struct gguf_writer_base {
     }
 
     void write(const enum ggml_type & val) {
-        write(int32_t(gguf_swap_type_id(val)));
+        write(gguf_type_to_id(val));
     }
 
     void write(const enum gguf_type & val) {

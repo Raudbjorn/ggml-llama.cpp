@@ -7664,7 +7664,7 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     # Stable fork type IDs; see ggml.h
-    # TURBO2_0/3_0/4_0 are runtime KV cache types, they never appear in a GGUF file
+    # TURBO*_0 are runtime KV cache types, never stored in a GGUF file
     TURBO2_0 = 43
     TURBO3_0 = 44
     TURBO4_0 = 45
@@ -7673,15 +7673,26 @@ class GGMLQuantizationType(IntEnum):
     Q8_CR   = 48
     Q5_CR   = 49
     Q6_CR   = 50
-    F8_E4M3 = 51
+    TURBO5_0 = 51
+    TURBO6_0 = 52
+    TQ3_4S  = 53
+    F8_E4M3 = 54
 
-    def swap_gguf_id(self) -> GGMLQuantizationType:
-        # GGUF uses 43 for FP8, but the fork's in-memory ABI already uses it for turbo2.
-        if self == GGMLQuantizationType.F8_E4M3:
-            return GGMLQuantizationType.TURBO2_0
-        if self == GGMLQuantizationType.TURBO2_0:
-            return GGMLQuantizationType.F8_E4M3
-        return self
+    def to_gguf_id(self) -> int:
+        return _GGUF_TYPE_IDS.get(self, self.value)
+
+    @classmethod
+    def from_gguf_id(cls, wire_id: int) -> GGMLQuantizationType:
+        return cls(_GGML_TYPE_IDS.get(wire_id, wire_id))
+
+
+# The runtime IDs are also used by KV state. GGUF has its own assignments.
+_GGUF_TYPE_IDS = {
+    GGMLQuantizationType.F8_E4M3: 43,
+    GGMLQuantizationType.TURBO2_0: 51,
+    GGMLQuantizationType.TURBO5_0: 54,
+}
+_GGML_TYPE_IDS = {wire_id: dtype for dtype, wire_id in _GGUF_TYPE_IDS.items()}
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7743,6 +7754,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q8_CR         = 512  # except 1d tensors, ConvRot-rotated Q8_0
     MOSTLY_TQ3_1S        = 43  # except 1d tensors
     MOSTLY_TQ4_1S        = 44  # except 1d tensors
+    MOSTLY_TQ3_4S        = 47  # except 1d tensors
     MOSTLY_Q5_CR         = 513  # except 1d tensors, ConvRot-rotated Q5_0
     MOSTLY_Q6_CR         = 514  # except 1d tensors, ConvRot-rotated Q6_K
 
@@ -7945,8 +7957,11 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.TURBO2_0: (128, 2 + 32),
     GGMLQuantizationType.TURBO3_0: (128, 2 + 32 + 16),
     GGMLQuantizationType.TURBO4_0: (128, 2 + 2 + 64),
+    GGMLQuantizationType.TURBO5_0: (128, 2 + 64 + 16),
+    GGMLQuantizationType.TURBO6_0: (128, 2 + 64 + 32),
     GGMLQuantizationType.TQ3_1S:  (32, 2 + 2 + 12),
     GGMLQuantizationType.TQ4_1S:  (32, 2 + 2 + 16),
+    GGMLQuantizationType.TQ3_4S:  (128, 2 + 6 + 48),
     # same layout as Q8_0, but the rows are rotated in groups of 256 (ConvRot)
     GGMLQuantizationType.Q8_CR:   (256, 8 * (2 + 32)),
     # same layout as Q5_0, but the rows are rotated in groups of 256 (ConvRot)

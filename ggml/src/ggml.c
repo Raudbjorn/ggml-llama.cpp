@@ -822,6 +822,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_turbo4_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_turbo4_0_ref,
     },
+    [GGML_TYPE_TURBO6_0] = {
+        .type_name                = "turbo6",
+        .blck_size                = QK_TURBO6,
+        .type_size                = sizeof(block_turbo6_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_turbo6_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_turbo6_0_ref,
+    },
+    [GGML_TYPE_TURBO5_0] = {
+        .type_name                = "turbo5",
+        .blck_size                = QK_TURBO5,
+        .type_size                = sizeof(block_turbo5_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_turbo5_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_turbo5_0_ref,
+    },
     [GGML_TYPE_TURBO2_0] = {
         .type_name                = "turbo2",
         .blck_size                = QK_TURBO2,
@@ -845,6 +861,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .is_quantized             = true,
         .to_float                 = (ggml_to_float_t) dequantize_row_tq4_1s,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq4_1s_ref,
+    },
+    [GGML_TYPE_TQ3_4S] = {
+        .type_name                = "tq3_4s",
+        .blck_size                = QK_TQ3_4S,
+        .type_size                = sizeof(block_tq3_4s),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tq3_4s,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_tq3_4s_ref,
     },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
@@ -1457,7 +1481,9 @@ bool ggml_needs_scale(enum ggml_type type) {
 bool ggml_type_is_turbo(enum ggml_type type) {
     return type == GGML_TYPE_TURBO2_0 ||
            type == GGML_TYPE_TURBO3_0 ||
-           type == GGML_TYPE_TURBO4_0;
+           type == GGML_TYPE_TURBO4_0 ||
+           type == GGML_TYPE_TURBO5_0 ||
+           type == GGML_TYPE_TURBO6_0;
 }
 
 const char * ggml_op_name(enum ggml_op op) {
@@ -8512,8 +8538,11 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_TURBO3_0: result = quantize_turbo3_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TURBO4_0: result = quantize_turbo4_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TURBO2_0: result = quantize_turbo2_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_TURBO6_0:   result = quantize_turbo6_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_TURBO5_0:   result = quantize_turbo5_0  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ3_1S:  result = quantize_tq3_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_TQ4_1S:  result = quantize_tq4_1s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_TQ3_4S:  result = quantize_tq3_4s(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_F16:
             {
                 size_t elemsize = sizeof(ggml_fp16_t);

@@ -590,7 +590,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 #else
         // Only VEC and the opt-in XMX kernel decode Turbo KV. Never stage it for a library or TILE.
         const auto supported = [](ggml_type type) {
-            return ggml_type_is_turbo(type) || type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0;
+            // Match the compiled VEC pairs, not the full CPU turbo family.
+            return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
+                   type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0;
         };
         const int64_t d = Q->ne[0];
         if (!supported(K->type) || !supported(V->type) || K_quants_first || V_quants_first ||

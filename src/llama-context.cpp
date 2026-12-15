@@ -705,7 +705,7 @@ llama_context::llama_context(
 
         // graph outputs buffer
         {
-            if (output_reserve(params.n_seq_max) < params.n_seq_max) {
+            if (output_reserve(1) == 0) {
                 throw std::runtime_error("failed to reserve initial output buffer");
             }
 
@@ -3281,7 +3281,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
-    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    // A small batch can serve more sequences than it can output at once.
+    const uint32_t initial = std::min(n_seq_max(), cparams.n_outputs_max);
+    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, initial);
 
     const auto n_batch    = cparams.n_batch;
     const auto n_vocab    = vocab.n_tokens();
@@ -5185,6 +5187,11 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     if (params.n_ctx == 0 && model->hparams.n_ctx_train == 0) {
         LLAMA_LOG_ERROR("%s: n_ctx and model->hparams.n_ctx_train cannot both be zero\n", __func__);
+        return nullptr;
+    }
+
+    if (params.type_k == GGML_TYPE_TQ3_4S || params.type_v == GGML_TYPE_TQ3_4S) {
+        LLAMA_LOG_ERROR("%s: TQ3_4S is a weight format, not a KV cache type\n", __func__);
         return nullptr;
     }
 

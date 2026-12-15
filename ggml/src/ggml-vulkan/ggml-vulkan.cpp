@@ -1480,8 +1480,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
     FaCodePath path = device->coopmat2 ? FA_COOPMAT2 :
                       device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
 
-    // flash_attn_cm2.comp has no turbo decode (unknown K/V types read as zero), so turbo K/V takes
-    // the coopmat1 or scalar shaders, which fuse the turbo dequant; the checks below still apply
+    // Keep turbo K/V on the scalar or coopmat1 paths even with cm2 decoders compiled.
     if (path == FA_COOPMAT2 && (ggml_type_is_turbo(k_type) || ggml_type_is_turbo(v_type))) {
         path = device->coopmat1_fa_support ? FA_COOPMAT1 : FA_SCALAR;
     }
@@ -1514,7 +1513,7 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         }
     }
 
-    // scalar is faster than coopmat when N==1
+    // Scalar is faster at N == 1, but only coopmat2 can read Q1_0.
     if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2) &&
         k_type != GGML_TYPE_Q1_0 && v_type != GGML_TYPE_Q1_0) {
         path = FA_SCALAR;
@@ -17943,6 +17942,33 @@ VkQueue ggml_backend_vk_get_queue_handle(ggml_backend_t backend) {
     return (VkQueue)ctx->device->compute_queue->handle->queue;
 }
 
+void ggml_backend_vk_lock_queue(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    GGML_ASSERT(ctx->device && ctx->device->compute_queue &&
+                ctx->device->compute_queue->handle);
+    // Match submit()'s lock order, including the NVIDIA cross-queue workaround.
+    auto & queue = *ctx->device->compute_queue->handle;
+    std::unique_lock<std::mutex> device_guard;
+    if (queue.device_submit_mutex) {
+        device_guard = std::unique_lock<std::mutex>(*queue.device_submit_mutex);
+    }
+    queue.lock();
+    device_guard.release();
+}
+
+void ggml_backend_vk_unlock_queue(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_is_vk(backend));
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    GGML_ASSERT(ctx->device && ctx->device->compute_queue &&
+                ctx->device->compute_queue->handle);
+    auto & queue = *ctx->device->compute_queue->handle;
+    queue.unlock();
+    if (queue.device_submit_mutex) {
+        queue.device_submit_mutex->unlock();
+    }
+}
+
 VkPhysicalDevice ggml_backend_vk_get_physical_device(ggml_backend_t backend) {
     if (!ggml_backend_is_vk(backend)) {
         return VK_NULL_HANDLE;
@@ -18122,7 +18148,17 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     const bool uses_bda = (op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) &&
                           device->shader_int64 && device->buffer_device_address;
 
-    auto const & tensor_size_supported = [&](size_t tensor_size) {
+    const bool non_compute = ggml_op_is_empty(op->op);
+    auto const & tensor_supported = [&](const ggml_tensor * tensor) {
+        // CPU-only codecs must not enter generic paths such as contiguous copies.
+        if (tensor->type == GGML_TYPE_TURBO5_0 || tensor->type == GGML_TYPE_TURBO6_0 || tensor->type == GGML_TYPE_TQ3_4S) {
+            return false;
+        }
+        // Non-compute ops are bounded by the allocation, not shader buffer limits.
+        if (non_compute) {
+            return true;
+        }
+        const size_t tensor_size = ggml_nbytes(tensor);
         if (tensor_size > device->max_buffer_size) {
             return false;
         }
@@ -18135,14 +18171,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         }
         return true;
     };
-    // non-compute ops are never executed here; their size is bounded by the buffer allocation limit
-    const bool non_compute = ggml_op_is_empty(op->op);
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && !non_compute && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
+        if (op->src[i] && !tensor_supported(op->src[i])) {
             return false;
         }
     }
-    if (!non_compute && !tensor_size_supported(ggml_nbytes(op))) {
+    if (!tensor_supported(op)) {
         return false;
     }
 
@@ -18377,7 +18411,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 // turbo K/V never takes the coopmat2 path (see get_fa_tuning_params)
                 const bool turbo_kv = ggml_type_is_turbo(op->src[1]->type) || ggml_type_is_turbo(op->src[2]->type);
-                // Q1_0 decodes only on the coopmat2 path, turbo only on scalar/coopmat1: no path serves a mix
+                // Q1_0 requires coopmat2, which is excluded for turbo K/V.
                 if (turbo_kv && (op->src[1]->type == GGML_TYPE_Q1_0 || op->src[2]->type == GGML_TYPE_Q1_0)) {
                     return false;
                 }
