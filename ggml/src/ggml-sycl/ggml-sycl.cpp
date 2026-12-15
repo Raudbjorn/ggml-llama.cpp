@@ -3164,7 +3164,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1]) {
+        row_diff == src0->ne[1] && ggml_sycl_mul_mat_src1_allows(dst, GGML_PREC_BF16)) {
         using bf16_t = sycl::ext::oneapi::bfloat16;
         ggml_sycl_pool_alloc<bf16_t> src1_as_bf16(ctx.pool(), src1_ncols*ne10);
         if (src1->type != GGML_TYPE_BF16) {
@@ -3186,7 +3186,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #endif
 
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
-        row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_DEFAULT) {
+        row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_DEFAULT &&
+        ggml_sycl_mul_mat_src1_allows(dst, GGML_PREC_F16)) {
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
         if (src1->type != GGML_TYPE_F16) {
             scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -4319,7 +4320,7 @@ static bool ggml_sycl_supports_reorder_esimd(enum ggml_type type) {
 #endif
 }
 
-static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
+static bool ggml_sycl_supports_dmmv(enum ggml_type type, const ggml_tensor * dst) {
     switch (type) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q4_0:
@@ -4327,6 +4328,15 @@ static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+#ifdef GGML_SYCL_F16
+            // The scalar DMMV fallback converts src1 to half for these types.
+            return ggml_sycl_mul_mat_src1_allows(dst, GGML_PREC_F16);
+#else
+            GGML_UNUSED(dst);
+            return true;
+#endif
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
@@ -4334,8 +4344,6 @@ static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
-        case GGML_TYPE_F16:
-        case GGML_TYPE_BF16:
             return true;
         default:
             return false;
@@ -4979,14 +4987,15 @@ static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_
     // need ne[0] % DMMV_X == 0.
     const int64_t dmmv_x_required = (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) ?
                                     2*GGML_SYCL_DMMV_X : GGML_SYCL_DMMV_X;
-    return ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    return ggml_sycl_supports_dmmv(src0->type, dst) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1 &&
            !ggml_type_is_turbo(src0->type);
 }
 
 static bool can_use_mul_mat_vec_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && !ggml_type_is_turbo(src0->type);
+           src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && !ggml_type_is_turbo(src0->type) &&
+           ggml_sycl_mul_mat_src1_allows(dst, GGML_PREC_Q8);
 }
 
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -5323,6 +5332,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const int64_t ne11 = src1->ne[1];
     const int64_t ne12 = src1->ne[2];
     if (ne12 != 1) return false;
+    if (!ggml_sycl_mul_mat_src1_allows(dst, GGML_PREC_Q8)) return false;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
     if (!ggml_is_contiguous(src1)) return false;
@@ -5539,6 +5549,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         bool grouped = false;
         if (ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && dst->op_params[0] == GGML_PREC_DEFAULT &&
+            ggml_sycl_mul_mat_src1_allows(dst, GGML_PREC_F16) &&
             nb11 == sizeof(float)*ne10 && nb1 == sizeof(float)*ne0) {
             grouped = ggml_sycl_grouped_dequant_gemm_f16(src0->type, src0_original, nb02,
                                                          (const float *) src1_contiguous.get(), (float *) dst_contiguous.get(),
@@ -6900,6 +6911,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                 // anyway.
                 const bool fused_dispatchable =
                     ggml_sycl_mul_mat_vec_q_id_supports_type(mmid_src0->type) &&
+                    ggml_sycl_mul_mat_src1_allows(mmid_dst, GGML_PREC_Q8) &&
                     mmid_src0->ne[2] > 1 &&
                     mmid_src1->ne[2] == 1 &&
                     mmid_src1->type == GGML_TYPE_F32 && mmid_dst->type == GGML_TYPE_F32 &&

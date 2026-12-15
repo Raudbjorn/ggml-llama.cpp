@@ -1,4 +1,5 @@
 #include "../ggml/src/ggml-sycl/fusion.hpp"
+#include "../ggml/src/ggml-sycl/fused-gemm.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -89,6 +90,17 @@ bool expect_eligibility(multiplier_layout layout, bool rms_is_src1, bool expecte
 
 int main() {
     g_ggml_sycl_enable_fusion = 1;
+
+    ggml_tensor dst = {};
+    dst.op = GGML_OP_MUL_MAT_ID;
+    // Grouped packing and the per-expert fallback must both respect the src[1] limit.
+    for (auto prec : { GGML_PREC_UNDEFINED, GGML_PREC_F32, GGML_PREC_BF16, GGML_PREC_F16, GGML_PREC_Q8, GGML_PREC_Q4 }) {
+        GGML_ASSERT(ggml_prec_set_src(&dst, prec, 1));
+        const bool allow_f16 = prec != GGML_PREC_F32 && prec != GGML_PREC_BF16;
+        GGML_ASSERT(ggml_sycl_mul_mat_src1_allows(&dst, GGML_PREC_BF16) == (prec != GGML_PREC_F32));
+        GGML_ASSERT(ggml_sycl_mul_mat_src1_allows(&dst, GGML_PREC_F16) == allow_f16);
+        GGML_ASSERT(ggml_sycl_mul_mat_src1_allows(&dst, GGML_PREC_Q8) == (allow_f16 && prec != GGML_PREC_F16));
+    }
 
     bool ok = true;
     for (const bool rms_is_src1 : { false, true }) {

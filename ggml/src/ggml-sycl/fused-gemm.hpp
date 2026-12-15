@@ -7,6 +7,12 @@
 // Shape and type gates for the kernels below. Device capability is separate: it needs a queue to ask.
 static constexpr int GGML_SYCL_FG_MAX_N = 64; // 2 * FG_BN
 
+// ggml_prec_set_src stores src[1]'s minimum precision separately from the accumulator.
+inline bool ggml_sycl_mul_mat_src1_allows(const ggml_tensor * dst, ggml_prec prec) {
+    const int32_t limit = ggml_get_op_params_i32(dst, 3);
+    return limit == GGML_PREC_UNDEFINED || limit >= prec;
+}
+
 // weight formats the fused A stage decodes; K must cover whole stored blocks
 constexpr bool ggml_sycl_fused_dequant_gemm_f16_type_ok(ggml_type src0_type, int64_t K) {
     // iq4_nl stores 32 values per block; every other format here is a 256-value superblock that
