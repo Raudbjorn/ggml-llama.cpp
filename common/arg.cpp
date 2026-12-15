@@ -995,8 +995,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     parse_cli_args();
 
     if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
-        if (std::getenv("HUGGINGFACE_HUB_TOKEN") != nullptr && common_models_handler_get_hf_token(params).empty()) {
-            LOG_WRN("HUGGINGFACE_HUB_TOKEN is ignored by llama-server; use HF_TOKEN or --hf-token\n");
+        const char * ignored_token = std::getenv("HUGGINGFACE_HUB_TOKEN");
+        if (ignored_token && ignored_token[0] != '\0' && common_models_handler_get_hf_token(params).empty()) {
+            LOG_WRN("HUGGINGFACE_HUB_TOKEN is ignored by llama-server; use --hf-token, HF_TOKEN, or HUGGING_FACE_HUB_TOKEN\n");
         }
     }
 
