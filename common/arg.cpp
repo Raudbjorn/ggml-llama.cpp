@@ -1289,7 +1289,6 @@ static const char * common_memory_status_name(enum ggml_backend_memory_status st
 }
 
 std::string common_available_devices_report() {
-    constexpr size_t MiB = 1024 * 1024;
     json report = {
         {"schema_version", 1},
         {"version", llama_version()},
