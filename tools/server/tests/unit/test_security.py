@@ -22,10 +22,10 @@ def create_server():
 
 @pytest.mark.parametrize("warn_unknown_env", [False, True])
 @pytest.mark.parametrize("fallback_token", [None, ""])
-def test_startup_warns_about_ignored_credential_environment_variables(monkeypatch, tmp_path, warn_unknown_env, fallback_token):
+@pytest.mark.parametrize("ignored_hf_token", ["ignored-hf-token-sentinel", ""])
+def test_startup_warns_about_ignored_credential_environment_variables(monkeypatch, tmp_path, warn_unknown_env, fallback_token, ignored_hf_token):
     global server
     ignored_api_key = "ignored-api-key-sentinel"
-    ignored_hf_token = "ignored-hf-token-sentinel"
     monkeypatch.setenv("LLAMA_ARG_API_KEY", ignored_api_key)
     monkeypatch.setenv("HUGGINGFACE_HUB_TOKEN", ignored_hf_token)
     monkeypatch.delenv("LLAMA_API_KEY", raising=False)
@@ -50,10 +50,11 @@ def test_startup_warns_about_ignored_credential_environment_variables(monkeypatc
     assert startup_log.count("LLAMA_ARG_API_KEY is ignored") == int(warn_unknown_env)
     assert ("LLAMA_API_KEY, LLAMA_ARG_API_KEY_FILE, --api-key, or --api-key-file" in startup_log) == warn_unknown_env
     assert "unknown environment variable: LLAMA_ARG_API_KEY" not in startup_log
-    assert "HUGGINGFACE_HUB_TOKEN is ignored" in startup_log
-    assert "HF_TOKEN or --hf-token" in startup_log
+    assert ("HUGGINGFACE_HUB_TOKEN is ignored" in startup_log) == bool(ignored_hf_token)
+    if ignored_hf_token:
+        assert "--hf-token, HF_TOKEN, or HUGGING_FACE_HUB_TOKEN" in startup_log
+        assert ignored_hf_token not in startup_log
     assert ignored_api_key not in startup_log
-    assert ignored_hf_token not in startup_log
 
 
 @pytest.mark.parametrize("token_env", ["HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"])

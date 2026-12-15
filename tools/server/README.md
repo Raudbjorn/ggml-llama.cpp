@@ -502,7 +502,7 @@ docker run -p 8080:8080 -v /path/to/models:/models ghcr.io/ggml-org/llama.cpp:se
 | Model endpoint | None | `MODEL_ENDPOINT`, then `HF_ENDPOINT`, then `https://huggingface.co/` |
 | CORS allowlist | `--cors-origins` | `LLAMA_ARG_CORS_ORIGINS` |
 
-`LLAMA_ARG_API_KEY` and `HUGGINGFACE_HUB_TOKEN` are not accepted by `llama-server`. Unknown `LLAMA_ARG_*` diagnostics require `--warn-unknown-env` (or `LLAMA_ARG_WARN_UNKNOWN_ENV=1`); when no API key resolves, the diagnostic for `LLAMA_ARG_API_KEY` names the supported sources. The server warns about `HUGGINGFACE_HUB_TOKEN` when no supported Hugging Face token resolves.
+`LLAMA_ARG_API_KEY` and `HUGGINGFACE_HUB_TOKEN` are not accepted by `llama-server`. Unknown `LLAMA_ARG_*` diagnostics require `--warn-unknown-env` (or `LLAMA_ARG_WARN_UNKNOWN_ENV=1`); when no API key resolves, the diagnostic for `LLAMA_ARG_API_KEY` names the supported sources. The server warns about `HUGGINGFACE_HUB_TOKEN` only when it is nonempty and no supported Hugging Face token resolves.
 
 For non-loopback deployments, require API authentication and configure an explicit CORS origin. Keep `--ui-mcp-proxy`, `--tools`, and `--agent` disabled in untrusted environments. The [MCP proxy](#mcp-servers) is not a general-purpose reverse proxy.
 
