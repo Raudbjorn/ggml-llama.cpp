@@ -151,6 +151,22 @@ for arch in qwen3moe qwen35moe; do
     printf 'ok: %s diagnostics (%s spec rows in layer 0)\n' "$arch" "$n_spec0"
 done
 
+# at a tie on the k-th logit the oracle accepts only the tied experts: [10, 5, 5, -100] with k = 2
+# takes {0, 1} or {0, 2}, never {2, 3}, {1, 2}, a duplicate or an id out of range
+if [ -n "$python_bin" ] && "$python_bin" -c 'import numpy' > /dev/null 2>&1; then
+    "$python_bin" - "$(dirname "$0")" <<'PY' || fail "the oracle accepts a wrong top-k set at a tie"
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from moe_trace_oracle import same_top
+logits = np.array([10.0, 5.0, 5.0, -100.0])
+good = [[0, 1], [2, 0]]
+bad = [[2, 3], [1, 2], [0, 0], [0, 4], [0, -1]]
+sys.exit(0 if all(same_top(logits, g) for g in good) and not any(same_top(logits, b) for b in bad) else 1)
+PY
+    printf 'ok: the oracle accepts only the tied experts at the top-k boundary\n'
+fi
+
 # a LoRA adapter on the router wraps its matmul: --hidden-out must stop instead of dropping router_input
 if [ -n "$python_bin" ] && "$python_bin" -c 'import numpy' > /dev/null 2>&1; then
     "$python_bin" - "$(dirname "$0")/../gguf-py" "$work_dir/qwen3moe-moe.gguf" "$work_dir/router-lora.gguf" <<'PY' \

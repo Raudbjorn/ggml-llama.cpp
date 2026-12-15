@@ -5,8 +5,8 @@ Recomputes on the host, from the dumped hidden states and the model's weights:
 - every decode step's routed experts from the router input (tag 2), against -o;
 - the pre-attention router of layer L >= 1 from layer L-1's output (tag 0), against
   --spec-out (layer 0's input is the token embedding, which is not dumped).
-A set mismatch is accepted only when the k-th and (k+1)-th logits tie within 1e-4
-relative. Needs numpy and the repository's gguf-py.
+Another set than the exact top-k is accepted only when its lowest logit ties the highest
+one left out within 1e-4 relative. Needs numpy and the repository's gguf-py.
 
 usage: moe_trace_oracle.py MODEL.gguf TRACE.csv SPEC.csv HIDDEN K
 """
@@ -41,14 +41,16 @@ def decode_rows(path: str) -> dict[tuple[int, int], list[int]]:
 
 
 def same_top(logits: np.ndarray, got: list[int]) -> bool:
-    k = len(got)
-    order = np.argsort(-logits, kind="stable")
-    if set(order[:k].tolist()) == set(got):
-        return True
-    if k >= len(logits):
+    """got is a top-k set of logits: distinct ids in range, none below an expert left out,
+    except within the tie tolerance."""
+    n = len(logits)
+    if not got or len(set(got)) != len(got) or any(e < 0 or e >= n for e in got):
         return False
-    a, b = logits[order[k - 1]], logits[order[k]]
-    return abs(a - b) <= 1e-4 * max(abs(a), abs(b), 1e-6)
+    rest = np.delete(logits, got)
+    if rest.size == 0:
+        return True
+    lo, hi = logits[got].min(), rest.max()
+    return bool(lo >= hi or abs(lo - hi) <= 1e-4 * max(abs(lo), abs(hi), 1e-6))
 
 
 def main() -> int:
