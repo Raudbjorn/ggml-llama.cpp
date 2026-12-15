@@ -1844,6 +1844,13 @@ std::string common_cpu_tp_prepare(common_params & params) {
     if (params.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
         return "--cpu-tp needs --split-mode tensor";
     }
+    // -ts values are shares: NaN passes both < 0 and == 0, and an infinite share makes every
+    // normalized share NaN, which the split converts to row counts
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (!std::isfinite(params.tensor_split[i]) || params.tensor_split[i] < 0.0f) {
+            return "--cpu-tp: -ts values must be finite and not negative";
+        }
+    }
     ggml_backend_load_all(); // with GGML_BACKEND_DL the CPU is a plugin too
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu == nullptr) {
@@ -1871,9 +1878,6 @@ std::string common_cpu_tp_prepare(common_params & params) {
     // from free memory with --cpu-tp-margin; never both, so neither silently wins
     bool any = false;
     for (size_t i = 0; i < llama_max_devices(); ++i) {
-        if (params.tensor_split[i] < 0.0f) {
-            return "--cpu-tp: -ts values must not be negative";
-        }
         any = any || params.tensor_split[i] > 0.0f;
     }
     if (any && params.cpu_tp_margin >= 0) {

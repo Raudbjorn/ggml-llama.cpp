@@ -400,6 +400,16 @@ static void test(void) {
             common_params tp_params;
             assert(false == common_params_parse(argv_case.size(), list_str_to_char(argv_case).data(), tp_params, LLAMA_EXAMPLE_COMMON));
         }
+        // -ts shares are refused unless finite and not negative, before any device is looked at: NaN
+        // passes both < 0 and == 0, and an infinite share makes every normalized share NaN
+        for (const float bad : { NAN, INFINITY, -1.0f }) {
+            common_params ts_params;
+            ts_params.cpu_tp          = true;
+            ts_params.split_mode      = LLAMA_SPLIT_MODE_TENSOR;
+            ts_params.tensor_split[0] = 1.0f;
+            ts_params.tensor_split[1] = bad;
+            assert(common_cpu_tp_prepare(ts_params).find("finite and not negative") != std::string::npos);
+        }
 
         ggml_backend_load_all();
         size_t n_acc = 0;
