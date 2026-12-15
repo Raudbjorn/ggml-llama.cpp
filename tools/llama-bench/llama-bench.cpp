@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cinttypes>
 #include <clocale>
@@ -26,6 +27,8 @@
 #include "fit.h"
 #include "ggml.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // llama_model_n_moe_pack_layers
+#include "log.h"
 
 #ifdef _WIN32
 #    define WIN32_LEAN_AND_MEAN
@@ -172,28 +175,6 @@ static std::vector<ggml_backend_dev_t> parse_devices_arg(const std::string & val
     return devices;
 }
 
-static void register_rpc_server_list(const std::string & servers) {
-    auto rpc_servers = string_split<std::string>(servers, ',');
-    if (rpc_servers.empty()) {
-        throw std::invalid_argument("no RPC servers specified");
-    }
-
-    auto * rpc_reg = ggml_backend_reg_by_name("RPC");
-    if (!rpc_reg) {
-        throw std::invalid_argument("failed to find RPC backend");
-    }
-
-    using add_rpc_server_fn = ggml_backend_reg_t (*)(const char * endpoint);
-    auto * ggml_backend_rpc_add_server_fn = (add_rpc_server_fn) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_add_server");
-    if (!ggml_backend_rpc_add_server_fn) {
-        throw std::invalid_argument("failed to find RPC add server function");
-    }
-    for (const auto & server : rpc_servers) {
-        auto reg = ggml_backend_rpc_add_server_fn(server.c_str());
-        ggml_backend_register(reg);
-    }
-}
-
 static std::string devices_to_string(const std::vector<ggml_backend_dev_t> & devices) {
     if (devices.empty()) {
         return "auto";
@@ -270,10 +251,122 @@ static const char * split_mode_str(llama_split_mode mode) {
     }
 }
 
+static const char * lazy_mode_str(llama_lazy_mode mode) {
+    switch (mode) {
+        case LLAMA_LAZY_MODE_OFF:
+            return "off";
+        case LLAMA_LAZY_MODE_AUTO:
+            return "auto";
+        case LLAMA_LAZY_MODE_ON:
+            return "on";
+        default:
+            GGML_ABORT("invalid lazy mode");
+    }
+}
+
 static std::string pair_str(const std::pair<int, int> & p) {
     static char buf[32];
     snprintf(buf, sizeof(buf), "%d,%d", p.first, p.second);
     return buf;
+}
+
+static std::string parse_moe_cache_mode(const std::string & value) {
+    if (value == "off" || value == "0") {
+        return "off";
+    }
+    if (value == "auto" || value == "on" || value == "soft") {
+        return value;
+    }
+
+    char * end = nullptr;
+    errno = 0;
+    const long long budget_mb = strtoll(value.c_str(), &end, 10);
+    if (errno != 0 || end == value.c_str() || *end != '\0' ||
+        budget_mb <= 0 || budget_mb > 1024 * 1024) {
+        throw std::invalid_argument("expected auto, on, soft, off, 0, or a positive MiB budget");
+    }
+    return std::to_string(budget_mb);
+}
+
+// "off" or "PROFILE:SLOTS" (static expert pack, see docs/backend/MOE-PACK.md)
+static std::string parse_moe_pack(const std::string & value) {
+    if (value == "off") {
+        return value;
+    }
+    const size_t colon = value.rfind(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == value.size()) {
+        throw std::invalid_argument("expected off or PROFILE:SLOTS");
+    }
+    const std::string slots = value.substr(colon + 1);
+    char * end = nullptr;
+    errno = 0;
+    const long long n = strtoll(slots.c_str(), &end, 10);
+    if (errno != 0 || *end != '\0' || n < 1 || n > 4096) {
+        throw std::invalid_argument("pack slots must be an integer in 1..4096");
+    }
+    return value;
+}
+
+static bool moe_cache_mode_forces_canonical_weights(const std::string & mode) {
+    return mode == "on" || (mode != "auto" && mode != "off" && mode != "soft");
+}
+
+static common_moe_cache_params common_moe_cache_from_bench_mode(const std::string & mode) {
+    common_moe_cache_params result;
+    result.mode_explicit = true;
+    if (mode == "off") {
+        result.mode = COMMON_MOE_CACHE_MODE_OFF;
+    } else if (mode == "auto") {
+        result.mode = COMMON_MOE_CACHE_MODE_AUTO;
+    } else if (mode == "soft") {
+        result.mode = COMMON_MOE_CACHE_MODE_SOFT;
+    } else {
+        result.mode = COMMON_MOE_CACHE_MODE_ON;
+        if (mode != "on") {
+            result.budget_mib = std::stoull(mode);
+        }
+    }
+    return result;
+}
+
+static std::string parse_repack_mode(const std::string & value) {
+    if (value == "auto" || value == "on" || value == "off") {
+        return value;
+    }
+    throw std::invalid_argument("expected auto, on, or off");
+}
+
+static bool get_effective_repack(const std::string & cache_mode, const std::string & repack_mode) {
+    if (moe_cache_mode_forces_canonical_weights(cache_mode)) {
+        if (repack_mode == "on") {
+            throw std::invalid_argument("repack=on is incompatible with MoE cache on or a fixed cache budget");
+        }
+        return false;
+    }
+    return repack_mode != "off";
+}
+
+static void apply_moe_cache_mode(llama_context_params & cparams, const std::string & mode) {
+    if (mode == "off") {
+        cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
+        cparams.moe_cache_budget_mib = 0;
+    } else if (mode == "auto") {
+        cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_AUTO;
+        cparams.moe_cache_budget_mib = 0;
+    } else if (mode == "on" || mode == "soft") {
+        cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_ON;
+        cparams.moe_cache_budget_mib = 0;
+    } else {
+        cparams.moe_cache_mode = LLAMA_MOE_CACHE_MODE_ON;
+        cparams.moe_cache_budget_mib = std::stoull(mode);
+    }
+}
+
+static std::string get_moe_cache_mode_from_env() {
+    if (const char * mode = getenv("LLAMA_ARG_MOE_CACHE")) {
+        return parse_moe_cache_mode(mode);
+    }
+    return "auto";
 }
 
 static std::vector<int> parse_int_range(const std::string & s, bool allow_negative = false) {
@@ -323,8 +416,10 @@ struct cmd_params {
     std::vector<std::string>         hf_repo;
     std::vector<std::string>         hf_file;
     std::string                      hf_token;
+    bool                             offline;
     std::vector<int>                 n_prompt;
     std::vector<int>                 n_gen;
+    int                              n_gen_warmup;
     std::vector<std::pair<int, int>> n_pg;
     std::vector<int>                 n_depth;
     std::vector<int>                 n_batch;
@@ -337,17 +432,21 @@ struct cmd_params {
     std::vector<int>                 poll;
     std::vector<int>                 n_gpu_layers;
     std::vector<int>                 n_cpu_moe;
+    std::vector<std::string>         moe_cache;
+    std::vector<std::string>         moe_pack;
+    std::string                      repack;
     std::vector<llama_split_mode>    split_mode;
+    std::vector<llama_load_mode>     load_mode;
+    std::vector<llama_lazy_mode>     lazy_mode;
     std::vector<int>                 main_gpu;
     std::vector<bool>                no_kv_offload;
     std::vector<llama_flash_attn_type> flash_attn;
     std::vector<std::vector<ggml_backend_dev_t>> devices;
     std::vector<std::vector<float>>  tensor_split;
     std::vector<std::vector<llama_model_tensor_buft_override>> tensor_buft_overrides;
-    std::vector<bool>                use_mmap;
-    std::vector<bool>                use_direct_io;
     std::vector<bool>                embeddings;
     std::vector<bool>                no_op_offload;
+    std::vector<bool>                sched_async_cpu;
     std::vector<bool>                no_host;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
@@ -358,6 +457,9 @@ struct cmd_params {
     bool                             verbose;
     bool                             progress;
     bool                             no_warmup;
+    bool                             moe_cache_explicit;
+    bool                             n_gen_warmup_explicit;
+    bool                             repack_explicit;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
 };
@@ -367,8 +469,10 @@ static const cmd_params cmd_params_defaults = {
     /* hf_repo              */ {},
     /* hf_file              */ {},
     /* hf_token             */ "",
+    /* offline              */ false,
     /* n_prompt             */ { 512 },
     /* n_gen                */ { 128 },
+    /* n_gen_warmup         */ 1,
     /* n_pg                 */ {},
     /* n_depth              */ { 0 },
     /* n_batch              */ { 2048 },
@@ -381,17 +485,21 @@ static const cmd_params cmd_params_defaults = {
     /* poll                 */ { 50 },
     /* n_gpu_layers         */ { -1 },
     /* n_cpu_moe            */ { 0 },
+    /* moe_cache            */ { "auto" },
+    /* moe_pack             */ { "off" },
+    /* repack               */ "auto",
     /* split_mode           */ { LLAMA_SPLIT_MODE_LAYER },
+    /* load_mode            */ { LLAMA_LOAD_MODE_AUTO },
+    /* lazy_mode            */ { LLAMA_LAZY_MODE_AUTO },
     /* main_gpu             */ { 0 },
     /* no_kv_offload        */ { false },
     /* flash_attn           */ { LLAMA_FLASH_ATTN_TYPE_AUTO },
     /* devices              */ { {} },
     /* tensor_split         */ { std::vector<float>(llama_max_devices(), 0.0f) },
     /* tensor_buft_overrides*/ { std::vector<llama_model_tensor_buft_override>{ { nullptr, nullptr } } },
-    /* use_mmap             */ { true },
-    /* use_direct_io        */ { false },
     /* embeddings           */ { false },
     /* no_op_offload        */ { false },
+    /* sched_async_cpu      */ { false },
     /* no_host              */ { false },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
@@ -402,6 +510,9 @@ static const cmd_params cmd_params_defaults = {
     /* verbose              */ false,
     /* progress             */ false,
     /* no_warmup            */ false,
+    /* moe_cache_explicit   */ false,
+    /* n_gen_warmup_explicit*/ false,
+    /* repack_explicit      */ false,
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
 };
@@ -411,6 +522,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("\n");
     printf("options:\n");
     printf("  -h, --help\n");
+    printf("  --version                                   show version and build info\n");
     printf("  --numa <distribute|isolate|numactl>         numa mode (default: disabled)\n");
     printf("  -r, --repetitions <n>                       number of times to repeat each test (default: %d)\n", cmd_params_defaults.reps);
     printf("  --prio <-1|0|1|2|3>                         process/thread priority (default: %d)\n", cmd_params_defaults.prio);
@@ -421,92 +533,63 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --n-gen-warmup <n>                         generation tokens to run before timing (default: %d)\n", cmd_params_defaults.n_gen_warmup);
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
-    printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 4096)\n");
-    if (llama_supports_rpc()) {
-        printf("  -rpc, --rpc <rpc_servers>                   register RPC devices (comma separated)\n");
-    }
+    printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     printf("\n");
     printf("test parameters:\n");
-    printf("  -m, --model <filename>                      (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
-    printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant] Hugging Face model repository; quant is optional, case-insensitive\n");
-    printf("                                              default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
-    printf("                                              example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
-    printf("                                              (default: unused)\n");
-    printf("  -hff, --hf-file <file>                      Hugging Face model file. If specified, it will override the quant in --hf-repo\n");
-    printf("                                              (default: unused)\n");
-    printf("  -hft, --hf-token <token>                    Hugging Face access token\n");
-    printf("                                              (default: value from HF_TOKEN environment variable)\n");
-    printf("  -p, --n-prompt <n>                          (default: %s)\n", join(cmd_params_defaults.n_prompt, ",").c_str());
-    printf("  -n, --n-gen <n>                             (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
-    printf("  -pg <pp,tg>                                 (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
-    printf("  -d, --n-depth <n>                           (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
-    printf("  -b, --batch-size <n>                        (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
-    printf("  -ub, --ubatch-size <n>                      (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
-    printf("  -ctk, --cache-type-k <t>                    (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
-    printf("  -ctv, --cache-type-v <t>                    (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
-    printf("  -t, --threads <n>                           (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
-    printf("  -C, --cpu-mask <hex,hex>                    (default: %s)\n", join(cmd_params_defaults.cpu_mask, ",").c_str());
-    printf("  --cpu-strict <0|1>                          (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
-    printf("  --poll <0...100>                            (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
-    printf("  -ngl, --n-gpu-layers <n>                    (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
-    printf("  -ncmoe, --n-cpu-moe <n>                     (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
-    printf("  -sm, --split-mode <none|layer|row|tensor>   (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
-    printf("  -mg, --main-gpu <i>                         (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
-    printf("  -nkvo, --no-kv-offload <0|1>                (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
-    printf("  -fa, --flash-attn <on|off|auto>             (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
-    printf("  -dev, --device <dev0/dev1/...>              (default: auto)\n");
-    printf("  -mmp, --mmap <0|1>                          (default: %s)\n", join(cmd_params_defaults.use_mmap, ",").c_str());
-    printf("  -dio, --direct-io <0|1>                     (default: %s)\n", join(cmd_params_defaults.use_direct_io, ",").c_str());
-    printf("  -embd, --embeddings <0|1>                   (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
-    printf("  -ts, --tensor-split <ts0/ts1/..>            (default: 0)\n");
+    printf("  -m, --model <filename>                            (default: %s)\n", join(cmd_params_defaults.model, ",").c_str());
+    printf("  -hf, -hfr, --hf-repo <user>/<model>[:quant]       Hugging Face model repository; quant is optional, case-insensitive\n");
+    printf("                                                    default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.\n");
+    printf("                                                    example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M\n");
+    printf("                                                    (default: unused)\n");
+    printf("  -hff, --hf-file <file>                            Hugging Face model file. If specified, it will override the quant in --hf-repo\n");
+    printf("                                                    (default: unused)\n");
+    printf("  -hft, --hf-token <token>                          Hugging Face access token\n");
+    printf("                                                    (default: value from HF_TOKEN environment variable)\n");
+    printf("  --offline                                         Offline mode: forces use of cache, prevents network access\n");
+    printf("                                                    (default: disabled)\n");
+    printf("  -p, --n-prompt <n>                                (default: %s)\n", join(cmd_params_defaults.n_prompt, ",").c_str());
+    printf("  -n, --n-gen <n>                                   (default: %s)\n", join(cmd_params_defaults.n_gen, ",").c_str());
+    printf("  -pg <pp,tg>                                       (default: %s)\n", join(transform_to_str(cmd_params_defaults.n_pg, pair_str), ",").c_str());
+    printf("  -d, --n-depth <n>                                 (default: %s)\n", join(cmd_params_defaults.n_depth, ",").c_str());
+    printf("  -b, --batch-size <n>                              (default: %s)\n", join(cmd_params_defaults.n_batch, ",").c_str());
+    printf("  -ub, --ubatch-size <n>                            (default: %s)\n", join(cmd_params_defaults.n_ubatch, ",").c_str());
+    printf("  -ctk, --cache-type-k <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_k, ggml_type_name), ",").c_str());
+    printf("  -ctv, --cache-type-v <t>                          (default: %s)\n", join(transform_to_str(cmd_params_defaults.type_v, ggml_type_name), ",").c_str());
+    printf("  -t, --threads <n>                                 (default: %s)\n", join(cmd_params_defaults.n_threads, ",").c_str());
+    printf("  -C, --cpu-mask <hex,hex>                          (default: %s)\n", join(cmd_params_defaults.cpu_mask, ",").c_str());
+    printf("  --cpu-strict <0|1>                                (default: %s)\n", join(cmd_params_defaults.cpu_strict, ",").c_str());
+    printf("  --poll <0...100>                                  (default: %s)\n", join(cmd_params_defaults.poll, ",").c_str());
+    printf("  -ngl, --n-gpu-layers <n>                          (default: %s)\n", join(cmd_params_defaults.n_gpu_layers, ",").c_str());
+    printf("  -ncmoe, --n-cpu-moe <n>                           (default: %s)\n", join(cmd_params_defaults.n_cpu_moe, ",").c_str());
+    printf("  --moe-cache <auto|on|soft|off|0|MiB>                   (default: %s)\n", join(cmd_params_defaults.moe_cache, ",").c_str());
+    printf("                                                    on and fixed budgets disable weight repacking\n");
+    printf("  --moe-pack <off|PROFILE:SLOTS>                    static expert pack (default: %s); disables --moe-cache\n", join(cmd_params_defaults.moe_pack, ",").c_str());
+    printf("  --repack <auto|on|off>                            weight repacking policy (default: %s)\n", cmd_params_defaults.repack.c_str());
+    printf("  -nr, --no-repack                                  equivalent to --repack off\n");
+    printf("  -sm, --split-mode <none|layer|row|tensor>         (default: %s)\n", join(transform_to_str(cmd_params_defaults.split_mode, split_mode_str), ",").c_str());
+    printf("  -mg, --main-gpu <i>                               (default: %s)\n", join(cmd_params_defaults.main_gpu, ",").c_str());
+    printf("  -nkvo, --no-kv-offload <0|1>                      (default: %s)\n", join(cmd_params_defaults.no_kv_offload, ",").c_str());
+    printf("                                                    use -nkvo 1 for CPU-only turbo5 and turbo6 caches with GPU layers\n");
+    printf("  -fa, --flash-attn <on|off|auto>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.flash_attn, llama_flash_attn_type_name), ",").c_str());
+    printf("  -dev, --device <dev0/dev1/...>                    (default: auto)\n");
+    printf("  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio> (default: %s)\n", join(transform_to_str(cmd_params_defaults.load_mode, llama_load_mode_name), ",").c_str());
+    printf("  -lzm, --lazy-mode <on|auto|off>                   (default: %s)\n", join(transform_to_str(cmd_params_defaults.lazy_mode, lazy_mode_str), ",").c_str());
+    printf("  -mmp, --mmap <0|1>                                (DEPRECATED IN FAVOUR OF --load-mode)\n");
+    printf("  -dio, --direct-io <0|1>                           (DEPRECATED IN FAVOUR OF --load-mode)\n");
+    printf("  -embd, --embeddings <0|1>                         (default: %s)\n", join(cmd_params_defaults.embeddings, ",").c_str());
+    printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
-    printf("                                              (default: disabled)\n");
-    printf("  -nopo, --no-op-offload <0|1>                (default: 0)\n");
-    printf("  --no-host <0|1>                             (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
+    printf("                                                    (default: disabled)\n");
+    printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
+    printf("  -sac, --sched-async-cpu <0|1>                     CPU splits on a worker thread, experimental (default: 0)\n");
+    printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("\n");
     printf(
-        "Multiple values can be given for each parameter by separating them with ','\n"
-        "or by specifying the parameter multiple times. Ranges can be given as\n"
+        "Multiple values can be given for list-valued parameters by separating them with ','\n"
+        "or by specifying the parameter multiple times. Supported ranges can be given as\n"
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
-}
-
-static ggml_type ggml_type_from_name(const std::string & s) {
-    if (s == "f16") {
-        return GGML_TYPE_F16;
-    }
-    if (s == "bf16") {
-        return GGML_TYPE_BF16;
-    }
-    if (s == "q8_0") {
-        return GGML_TYPE_Q8_0;
-    }
-    if (s == "q4_0") {
-        return GGML_TYPE_Q4_0;
-    }
-    if (s == "q4_1") {
-        return GGML_TYPE_Q4_1;
-    }
-    if (s == "q5_0") {
-        return GGML_TYPE_Q5_0;
-    }
-    if (s == "q5_1") {
-        return GGML_TYPE_Q5_1;
-    }
-    if (s == "iq4_nl") {
-        return GGML_TYPE_IQ4_NL;
-    }
-    if (s == "turbo2") {
-        return GGML_TYPE_TURBO2_0;
-    }
-    if (s == "turbo3") {
-        return GGML_TYPE_TURBO3_0;
-    }
-    if (s == "turbo4") {
-        return GGML_TYPE_TURBO4_0;
-    }
-
-    return GGML_TYPE_COUNT;
 }
 
 static cmd_params parse_cmd_params(int argc, char ** argv) {
@@ -525,6 +608,12 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     params.delay                = cmd_params_defaults.delay;
     params.progress             = cmd_params_defaults.progress;
     params.no_warmup            = cmd_params_defaults.no_warmup;
+    params.offline              = cmd_params_defaults.offline;
+    params.n_gen_warmup         = cmd_params_defaults.n_gen_warmup;
+    params.repack               = cmd_params_defaults.repack;
+    params.moe_cache_explicit    = cmd_params_defaults.moe_cache_explicit;
+    params.n_gen_warmup_explicit = cmd_params_defaults.n_gen_warmup_explicit;
+    params.repack_explicit       = cmd_params_defaults.repack_explicit;
 
     if (const char * env = getenv("HF_TOKEN")) {
         params.hf_token = env;
@@ -539,6 +628,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         try {
             if (arg == "-h" || arg == "--help") {
                 print_usage(argc, argv);
+                exit(0);
+            } else if (arg == "--version") {
+                llama_print_build_info(llama_version());
                 exit(0);
             } else if (arg == "-m" || arg == "--model") {
                 if (++i >= argc) {
@@ -567,6 +659,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.hf_token = argv[i];
+            } else if (arg == "--offline") {
+                params.offline = true;
             } else if (arg == "-p" || arg == "--n-prompt") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -581,6 +675,18 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i]);
                 params.n_gen.insert(params.n_gen.end(), p.begin(), p.end());
+            } else if (arg == "--n-gen-warmup") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = parse_int_range(argv[i]);
+                if (p.size() != 1) {
+                    invalid_param = true;
+                    break;
+                }
+                params.n_gen_warmup = p[0];
+                params.n_gen_warmup_explicit = true;
             } else if (arg == "-pg") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -622,7 +728,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<ggml_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = ggml_type_from_name(t);
+                    ggml_type gt = common_parse_kv_cache_type(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
@@ -642,7 +748,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<ggml_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = ggml_type_from_name(t);
+                    ggml_type gt = common_parse_kv_cache_type(t);
                     if (gt == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
@@ -672,22 +778,7 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
             } else if (arg == "--list-devices") {
-                std::vector<ggml_backend_dev_t> devices;
-                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                    auto * dev = ggml_backend_dev_get(i);
-                    if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-                        devices.push_back(dev);
-                    }
-                }
-                printf("Available devices:\n");
-                if (devices.empty()) {
-                    printf("  (none)\n");
-                }
-                for (auto * dev : devices) {
-                    size_t free, total;
-                    ggml_backend_dev_memory(dev, &free, &total);
-                    printf("  %s: %s (%zu MiB, %zu MiB free)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), total / 1024 / 1024, free / 1024 / 1024);
-                }
+                common_print_available_devices();
                 exit(0);
             } else if (arg == "-t" || arg == "--threads") {
                 if (++i >= argc) {
@@ -731,18 +822,40 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = parse_int_range(argv[i]);
                 params.n_cpu_moe.insert(params.n_cpu_moe.end(), p.begin(), p.end());
-            } else if (llama_supports_rpc() && (arg == "-rpc" || arg == "--rpc")) {
+            } else if (arg == "--moe-cache") {
                 if (++i >= argc) {
                     invalid_param = true;
                     break;
                 }
-                try {
-                    register_rpc_server_list(argv[i]);
-                } catch (const std::exception & e) {
-                    fprintf(stderr, "error: %s\n", e.what());
+                auto p = string_split<std::string>(argv[i], split_delim);
+                for (const auto & value : p) {
+                    params.moe_cache.push_back(parse_moe_cache_mode(value));
+                }
+                params.moe_cache_explicit = true;
+            } else if (arg == "--moe-pack") {
+                if (++i >= argc) {
                     invalid_param = true;
                     break;
                 }
+                for (const auto & value : string_split<std::string>(argv[i], split_delim)) {
+                    try {
+                        params.moe_pack.push_back(parse_moe_pack(value));
+                    } catch (const std::invalid_argument & e) {
+                        fprintf(stderr, "error: --moe-pack %s: %s\n", value.c_str(), e.what());
+                        invalid_param = true;
+                        break;
+                    }
+                }
+            } else if (arg == "--repack") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                params.repack = parse_repack_mode(argv[i]);
+                params.repack_explicit = true;
+            } else if (arg == "-nr" || arg == "--no-repack") {
+                params.repack = "off";
+                params.repack_explicit = true;
             } else if (arg == "-sm" || arg == "--split-mode") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -771,6 +884,64 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     break;
                 }
                 params.split_mode.insert(params.split_mode.end(), modes.begin(), modes.end());
+            } else if (arg == "-lm" || arg == "--load-mode") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+
+                std::vector<llama_load_mode> modes;
+                for (const auto & m : p) {
+                    llama_load_mode mode;
+                    if (m == "auto") {
+                        mode = LLAMA_LOAD_MODE_AUTO;
+                    } else if (m == "none") {
+                        mode = LLAMA_LOAD_MODE_NONE;
+                    } else if (m == "mmap") {
+                        mode = LLAMA_LOAD_MODE_MMAP;
+                    } else if (m == "mlock") {
+                        mode = LLAMA_LOAD_MODE_MLOCK;
+                    } else if (m == "mmap+mlock") {
+                        mode = LLAMA_LOAD_MODE_MMAP_MLOCK;
+                    } else if (m == "dio") {
+                        mode = LLAMA_LOAD_MODE_DIRECT_IO;
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                    modes.push_back(mode);
+                }
+                if (invalid_param) {
+                    break;
+                }
+                params.load_mode.insert(params.load_mode.end(), modes.begin(), modes.end());
+            } else if (arg == "-lzm" || arg == "--lazy-mode") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<std::string>(argv[i], split_delim);
+
+                std::vector<llama_lazy_mode> modes;
+                for (const auto & m : p) {
+                    llama_lazy_mode mode;
+                    if (m == "on") {
+                        mode = LLAMA_LAZY_MODE_ON;
+                    } else if (m == "auto") {
+                        mode = LLAMA_LAZY_MODE_AUTO;
+                    } else if (m == "off") {
+                        mode = LLAMA_LAZY_MODE_OFF;
+                    } else {
+                        invalid_param = true;
+                        break;
+                    }
+                    modes.push_back(mode);
+                }
+                if (invalid_param) {
+                    break;
+                }
+                params.lazy_mode.insert(params.lazy_mode.end(), modes.begin(), modes.end());
             } else if (arg == "-mg" || arg == "--main-gpu") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -831,15 +1002,39 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     invalid_param = true;
                     break;
                 }
+                LOG_WRN("DEPRECATED: -mmp and --mmap are deprecated in favour of --load-mode. Please use --load-mode mmap instead.\n");
                 auto p = string_split<bool>(argv[i], split_delim);
-                params.use_mmap.insert(params.use_mmap.end(), p.begin(), p.end());
+
+                std::vector<llama_load_mode> modes;
+                for (const auto & m : p) {
+                    llama_load_mode mode;
+                    if (m) {
+                        mode = LLAMA_LOAD_MODE_MMAP;
+                    } else {
+                        mode = LLAMA_LOAD_MODE_NONE;
+                    }
+                    modes.push_back(mode);
+                }
+                params.load_mode.insert(params.load_mode.end(), modes.begin(), modes.end());
             } else if (arg == "-dio" || arg == "--direct-io") {
                 if (++i >= argc) {
                     invalid_param = true;
                     break;
                 }
+                LOG_WRN("DEPRECATED: -dio and --direct-io are deprecated in favour of --load-mode. Please use --load-mode dio instead.\n");
                 auto p = string_split<bool>(argv[i], split_delim);
-                params.use_direct_io.insert(params.use_direct_io.end(), p.begin(), p.end());
+
+                std::vector<llama_load_mode> modes;
+                for (const auto & m : p) {
+                    llama_load_mode mode;
+                    if (m) {
+                        mode = LLAMA_LOAD_MODE_DIRECT_IO;
+                    } else {
+                        mode = LLAMA_LOAD_MODE_NONE;
+                    }
+                    modes.push_back(mode);
+                }
+                params.load_mode.insert(params.load_mode.end(), modes.begin(), modes.end());
             } else if (arg == "-embd" || arg == "--embeddings") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -854,6 +1049,13 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<bool>(argv[i], split_delim);
                 params.no_op_offload.insert(params.no_op_offload.end(), p.begin(), p.end());
+            } else if (arg == "-sac" || arg == "--sched-async-cpu") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<bool>(argv[i], split_delim);
+                params.sched_async_cpu.insert(params.sched_async_cpu.end(), p.begin(), p.end());
             } else if (arg == "--no-host") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1038,24 +1240,23 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
     if (!params.hf_repo.empty()) {
         for (size_t i = 0; i < params.hf_repo.size(); i++) {
-            common_params_model model;
-
-            if (params.hf_file.empty() || params.hf_file[i].empty()) {
-                model.hf_repo = params.hf_repo[i];
-            } else {
-                model.hf_repo = params.hf_repo[i];
-                model.hf_file = params.hf_file[i];
+            common_params p;
+            p.hf_token      = params.hf_token;
+            p.offline       = params.offline;
+            p.model.hf_repo = params.hf_repo[i];
+            if (i < params.hf_file.size() && !params.hf_file[i].empty()) {
+                p.model.hf_file = params.hf_file[i];
             }
 
-            common_download_opts opts;
-            opts.bearer_token = params.hf_token;
-            auto download_result = common_download_model(model, opts);
-            if (download_result.model_path.empty()) {
+            // only the text model file is needed
+            common_models_handler models_handler = common_models_handler_init(p, LLAMA_EXAMPLE_BENCH);
+            common_models_handler_apply(models_handler, p);
+            if (p.model.path.empty()) {
                 fprintf(stderr, "error: failed to download model from HuggingFace\n");
                 exit(1);
             }
 
-            params.model.push_back(download_result.model_path);
+            params.model.push_back(p.model.path);
         }
     }
 
@@ -1093,8 +1294,25 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.n_cpu_moe.empty()) {
         params.n_cpu_moe = cmd_params_defaults.n_cpu_moe;
     }
+    if (params.moe_pack.empty()) {
+        params.moe_pack = cmd_params_defaults.moe_pack;
+    }
+    if (params.moe_cache.empty()) {
+        try {
+            params.moe_cache = { get_moe_cache_mode_from_env() };
+        } catch (const std::invalid_argument & e) {
+            fprintf(stderr, "error: invalid LLAMA_ARG_MOE_CACHE: %s\n", e.what());
+            exit(1);
+        }
+    }
     if (params.split_mode.empty()) {
         params.split_mode = cmd_params_defaults.split_mode;
+    }
+    if (params.load_mode.empty()) {
+        params.load_mode = cmd_params_defaults.load_mode;
+    }
+    if (params.lazy_mode.empty()) {
+        params.lazy_mode = cmd_params_defaults.lazy_mode;
     }
     if (params.main_gpu.empty()) {
         params.main_gpu = cmd_params_defaults.main_gpu;
@@ -1114,20 +1332,20 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.tensor_buft_overrides.empty()) {
         params.tensor_buft_overrides = cmd_params_defaults.tensor_buft_overrides;
     }
-    if (params.use_mmap.empty()) {
-        params.use_mmap = cmd_params_defaults.use_mmap;
-    }
-    if (params.use_direct_io.empty()) {
-        params.use_direct_io = cmd_params_defaults.use_direct_io;
-    }
     if (params.embeddings.empty()) {
         params.embeddings = cmd_params_defaults.embeddings;
     }
     if (params.no_op_offload.empty()) {
         params.no_op_offload = cmd_params_defaults.no_op_offload;
     }
+    if (params.sched_async_cpu.empty()) {
+        params.sched_async_cpu = cmd_params_defaults.sched_async_cpu;
+    }
     if (params.no_host.empty()) {
         params.no_host = cmd_params_defaults.no_host;
+    }
+    if (params.repack.empty()) {
+        params.repack = cmd_params_defaults.repack;
     }
     if (params.n_threads.empty()) {
         params.n_threads = cmd_params_defaults.n_threads;
@@ -1147,6 +1365,17 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.fit_params_min_ctx.empty()) {
         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
     }
+    if (params.no_warmup) {
+        params.n_gen_warmup = 0;
+    }
+    for (const auto & cache_mode : params.moe_cache) {
+        try {
+            (void) get_effective_repack(cache_mode, params.repack);
+        } catch (const std::invalid_argument & e) {
+            fprintf(stderr, "error: %s\n", e.what());
+            exit(1);
+        }
+    }
 
     return params;
 }
@@ -1155,6 +1384,7 @@ struct cmd_params_instance {
     std::string        model;
     int                n_prompt;
     int                n_gen;
+    int                n_gen_warmup;
     int                n_depth;
     int                n_batch;
     int                n_ubatch;
@@ -1166,17 +1396,21 @@ struct cmd_params_instance {
     int                poll;
     int                n_gpu_layers;
     int                n_cpu_moe;
+    std::string        moe_cache;
+    std::string        moe_pack;
+    bool               repack;
     llama_split_mode   split_mode;
+    llama_load_mode    load_mode;
+    llama_lazy_mode    lazy_mode;
     int                main_gpu;
     bool               no_kv_offload;
     llama_flash_attn_type flash_attn;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float> tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
-    bool               use_mmap;
-    bool               use_direct_io;
     bool               embeddings;
     bool               no_op_offload;
+    bool               sched_async_cpu;
     bool               no_host;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
@@ -1189,11 +1423,21 @@ struct cmd_params_instance {
             mparams.devices = const_cast<ggml_backend_dev_t *>(devices.data());
         }
         mparams.split_mode    = split_mode;
+        mparams.load_mode     = load_mode;
+        mparams.lazy_mode     = lazy_mode;
         mparams.main_gpu      = main_gpu;
         mparams.tensor_split  = tensor_split.data();
-        mparams.use_mmap      = use_mmap;
-        mparams.use_direct_io = use_direct_io;
+        mparams.use_extra_bufts = repack;
         mparams.no_host       = no_host;
+        mparams.use_extra_bufts = repack;
+
+        if (moe_pack != "off") {
+            static std::string pack_profile;
+            const size_t colon = moe_pack.rfind(':');
+            pack_profile           = moe_pack.substr(0, colon);
+            mparams.moe_pack_profile = pack_profile.c_str();
+            mparams.moe_pack_slots   = std::stoi(moe_pack.substr(colon + 1));
+        }
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1221,7 +1465,7 @@ struct cmd_params_instance {
             merged.reserve(merged.size() + (size_t) n_cpu_moe + 1);
 
             for (int i = 0; i < n_cpu_moe; ++i) {
-                patterns.push_back(llm_ffn_exps_block_regex(i));
+                patterns.push_back(llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX));
                 merged.push_back({ patterns.back().c_str(),
                                 ggml_backend_cpu_buffer_type() });
             }
@@ -1236,18 +1480,18 @@ struct cmd_params_instance {
 
     bool equal_mparams(const cmd_params_instance & other) const {
         return model == other.model && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
+               repack == other.repack && moe_pack == other.moe_pack &&
                split_mode == other.split_mode &&
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
-               use_mmap == other.use_mmap && use_direct_io == other.use_direct_io &&
-               devices == other.devices &&
-               no_host == other.no_host &&
+               load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
+               devices == other.devices && no_host == other.no_host &&
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
     llama_context_params to_llama_cparams() const {
         llama_context_params cparams = llama_context_default_params();
 
-        cparams.n_ctx           = n_prompt + n_gen + n_depth;
+        cparams.n_ctx           = n_prompt + std::max(n_gen + n_depth, n_gen_warmup);
         cparams.n_batch         = n_batch;
         cparams.n_ubatch        = n_ubatch;
         cparams.type_k          = type_k;
@@ -1256,6 +1500,7 @@ struct cmd_params_instance {
         cparams.flash_attn_type = flash_attn;
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
+        cparams.sched_async_cpu = sched_async_cpu;
         cparams.swa_full        = false;
 
         return cparams;
@@ -1272,16 +1517,19 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & fpc : params.fit_params_min_ctx)
     for (const auto & nl : params.n_gpu_layers)
     for (const auto & ncmoe : params.n_cpu_moe)
+    for (const auto & mc : params.moe_cache)
+    for (const auto & mpk : params.moe_pack)
     for (const auto & sm : params.split_mode)
+    for (const auto & lm : params.load_mode)
+    for (const auto & lzm : params.lazy_mode)
     for (const auto & mg : params.main_gpu)
     for (const auto & devs : params.devices)
     for (const auto & ts : params.tensor_split)
     for (const auto & ot : params.tensor_buft_overrides)
-    for (const auto & mmp : params.use_mmap)
-    for (const auto & dio : params.use_direct_io)
     for (const auto & noh : params.no_host)
     for (const auto & embd : params.embeddings)
     for (const auto & nopo : params.no_op_offload)
+    for (const auto & sac : params.sched_async_cpu)
     for (const auto & nb : params.n_batch)
     for (const auto & nub : params.n_ubatch)
     for (const auto & tk : params.type_k)
@@ -1293,39 +1541,48 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & cs : params.cpu_strict)
     for (const auto & nd : params.n_depth)
     for (const auto & pl : params.poll) {
+        // a pack turns the dynamic cache off: one instance per pack, not one per cache mode
+        if (mpk != "off" && &mc != &params.moe_cache.front()) {
+            continue;
+        }
         for (const auto & n_prompt : params.n_prompt) {
             if (n_prompt == 0) {
                 continue;
             }
             cmd_params_instance instance = {
-                /* .model        = */ m,
-                /* .n_prompt     = */ n_prompt,
-                /* .n_gen        = */ 0,
-                /* .n_depth      = */ nd,
-                /* .n_batch      = */ nb,
-                /* .n_ubatch     = */ nub,
-                /* .type_k       = */ tk,
-                /* .type_v       = */ tv,
-                /* .n_threads    = */ nt,
-                /* .cpu_mask     = */ cm,
-                /* .cpu_strict   = */ cs,
-                /* .poll         = */ pl,
-                /* .n_gpu_layers = */ nl,
-                /* .n_cpu_moe    = */ ncmoe,
-                /* .split_mode   = */ sm,
-                /* .main_gpu     = */ mg,
-                /* .no_kv_offload= */ nkvo,
-                /* .flash_attn   = */ fa,
-                /* .devices      = */ devs,
-                /* .tensor_split = */ ts,
+                /* .model                 = */ m,
+                /* .n_prompt              = */ n_prompt,
+                /* .n_gen                 = */ 0,
+                /* .n_gen_warmup          = */ 0,
+                /* .n_depth               = */ nd,
+                /* .n_batch               = */ nb,
+                /* .n_ubatch              = */ nub,
+                /* .type_k                = */ tk,
+                /* .type_v                = */ tv,
+                /* .n_threads             = */ nt,
+                /* .cpu_mask              = */ cm,
+                /* .cpu_strict            = */ cs,
+                /* .poll                  = */ pl,
+                /* .n_gpu_layers          = */ nl,
+                /* .n_cpu_moe             = */ ncmoe,
+                /* .moe_cache             = */ mpk == "off" ? mc : std::string("off"),
+                /* .moe_pack              = */ mpk,
+                /* .repack                = */ get_effective_repack(mpk == "off" ? mc : std::string("off"), params.repack),
+                /* .split_mode            = */ sm,
+                /* .load_mode             = */ lm,
+                /* .lazy_mode             = */ lzm,
+                /* .main_gpu              = */ mg,
+                /* .no_kv_offload         = */ nkvo,
+                /* .flash_attn            = */ fa,
+                /* .devices               = */ devs,
+                /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
-                /* .use_mmap     = */ mmp,
-                /* .use_direct_io= */ dio,
-                /* .embeddings   = */ embd,
-                /* .no_op_offload= */ nopo,
-                /* .no_host      = */ noh,
-                /* .fit_target   = */ fpt,
-                /* .fit_min_ctx  = */ fpc,
+                /* .embeddings            = */ embd,
+                /* .no_op_offload         = */ nopo,
+                /* .sched_async_cpu       = */ sac,
+                /* .no_host               = */ noh,
+                /* .fit_target            = */ fpt,
+                /* .fit_min_ctx           = */ fpc,
             };
             instances.push_back(instance);
         }
@@ -1335,34 +1592,39 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 continue;
             }
             cmd_params_instance instance = {
-                /* .model        = */ m,
-                /* .n_prompt     = */ 0,
-                /* .n_gen        = */ n_gen,
-                /* .n_depth      = */ nd,
-                /* .n_batch      = */ nb,
-                /* .n_ubatch     = */ nub,
-                /* .type_k       = */ tk,
-                /* .type_v       = */ tv,
-                /* .n_threads    = */ nt,
-                /* .cpu_mask     = */ cm,
-                /* .cpu_strict   = */ cs,
-                /* .poll         = */ pl,
-                /* .n_gpu_layers = */ nl,
-                /* .n_cpu_moe    = */ ncmoe,
-                /* .split_mode   = */ sm,
-                /* .main_gpu     = */ mg,
-                /* .no_kv_offload= */ nkvo,
-                /* .flash_attn   = */ fa,
-                /* .devices      = */ devs,
-                /* .tensor_split = */ ts,
+                /* .model                 = */ m,
+                /* .n_prompt              = */ 0,
+                /* .n_gen                 = */ n_gen,
+                /* .n_gen_warmup          = */ params.n_gen_warmup,
+                /* .n_depth               = */ nd,
+                /* .n_batch               = */ nb,
+                /* .n_ubatch              = */ nub,
+                /* .type_k                = */ tk,
+                /* .type_v                = */ tv,
+                /* .n_threads             = */ nt,
+                /* .cpu_mask              = */ cm,
+                /* .cpu_strict            = */ cs,
+                /* .poll                  = */ pl,
+                /* .n_gpu_layers          = */ nl,
+                /* .n_cpu_moe             = */ ncmoe,
+                /* .moe_cache             = */ mpk == "off" ? mc : std::string("off"),
+                /* .moe_pack              = */ mpk,
+                /* .repack                = */ get_effective_repack(mpk == "off" ? mc : std::string("off"), params.repack),
+                /* .split_mode            = */ sm,
+                /* .load_mode             = */ lm,
+                /* .lazy_mode             = */ lzm,
+                /* .main_gpu              = */ mg,
+                /* .no_kv_offload         = */ nkvo,
+                /* .flash_attn            = */ fa,
+                /* .devices               = */ devs,
+                /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
-                /* .use_mmap     = */ mmp,
-                /* .use_direct_io= */ dio,
-                /* .embeddings   = */ embd,
-                /* .no_op_offload= */ nopo,
-                /* .no_host      = */ noh,
-                /* .fit_target   = */ fpt,
-                /* .fit_min_ctx  = */ fpc,
+                /* .embeddings            = */ embd,
+                /* .no_op_offload         = */ nopo,
+                /* .sched_async_cpu       = */ sac,
+                /* .no_host               = */ noh,
+                /* .fit_target            = */ fpt,
+                /* .fit_min_ctx           = */ fpc,
             };
             instances.push_back(instance);
         }
@@ -1372,34 +1634,39 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 continue;
             }
             cmd_params_instance instance = {
-                /* .model        = */ m,
-                /* .n_prompt     = */ n_pg.first,
-                /* .n_gen        = */ n_pg.second,
-                /* .n_depth      = */ nd,
-                /* .n_batch      = */ nb,
-                /* .n_ubatch     = */ nub,
-                /* .type_k       = */ tk,
-                /* .type_v       = */ tv,
-                /* .n_threads    = */ nt,
-                /* .cpu_mask     = */ cm,
-                /* .cpu_strict   = */ cs,
-                /* .poll         = */ pl,
-                /* .n_gpu_layers = */ nl,
-                /* .n_cpu_moe    = */ ncmoe,
-                /* .split_mode   = */ sm,
-                /* .main_gpu     = */ mg,
-                /* .no_kv_offload= */ nkvo,
-                /* .flash_attn   = */ fa,
-                /* .devices      = */ devs,
-                /* .tensor_split = */ ts,
+                /* .model                 = */ m,
+                /* .n_prompt              = */ n_pg.first,
+                /* .n_gen                 = */ n_pg.second,
+                /* .n_gen_warmup          = */ n_pg.second > 0 ? params.n_gen_warmup : 0,
+                /* .n_depth               = */ nd,
+                /* .n_batch               = */ nb,
+                /* .n_ubatch              = */ nub,
+                /* .type_k                = */ tk,
+                /* .type_v                = */ tv,
+                /* .n_threads             = */ nt,
+                /* .cpu_mask              = */ cm,
+                /* .cpu_strict            = */ cs,
+                /* .poll                  = */ pl,
+                /* .n_gpu_layers          = */ nl,
+                /* .n_cpu_moe             = */ ncmoe,
+                /* .moe_cache             = */ mpk == "off" ? mc : std::string("off"),
+                /* .moe_pack              = */ mpk,
+                /* .repack                = */ get_effective_repack(mpk == "off" ? mc : std::string("off"), params.repack),
+                /* .split_mode            = */ sm,
+                /* .load_mode             = */ lm,
+                /* .lazy_mode             = */ lzm,
+                /* .main_gpu              = */ mg,
+                /* .no_kv_offload         = */ nkvo,
+                /* .flash_attn            = */ fa,
+                /* .devices               = */ devs,
+                /* .tensor_split          = */ ts,
                 /* .tensor_buft_overrides = */ ot,
-                /* .use_mmap     = */ mmp,
-                /* .use_direct_io= */ dio,
-                /* .embeddings   = */ embd,
-                /* .no_op_offload= */ nopo,
-                /* .no_host      = */ noh,
-                /* .fit_target   = */ fpt,
-                /* .fit_min_ctx  = */ fpc,
+                /* .embeddings            = */ embd,
+                /* .no_op_offload         = */ nopo,
+                /* .sched_async_cpu       = */ sac,
+                /* .no_host               = */ noh,
+                /* .fit_target            = */ fpt,
+                /* .fit_min_ctx           = */ fpc,
             };
             instances.push_back(instance);
         }
@@ -1428,27 +1695,34 @@ struct test {
     ggml_type                type_v;
     int                      n_gpu_layers;
     int                      n_cpu_moe;
+    std::string              moe_cache;
+    std::string              moe_pack;
+    bool                     moe_cache_fit;
+    bool                     repack;
     llama_split_mode         split_mode;
+    llama_load_mode          load_mode;
+    llama_lazy_mode          lazy_mode;
     int                      main_gpu;
     bool                     no_kv_offload;
     llama_flash_attn_type    flash_attn;
     std::vector<ggml_backend_dev_t> devices;
     std::vector<float>       tensor_split;
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
-    bool                     use_mmap;
-    bool                     use_direct_io;
     bool                     embeddings;
     bool                     no_op_offload;
+    bool                     sched_async_cpu;
     bool                     no_host;
     size_t                   fit_target;
     uint32_t                 fit_min_ctx;
     int                      n_prompt;
     int                      n_gen;
+    int                      n_gen_warmup;
     int                      n_depth;
     std::string              test_time;
     std::vector<uint64_t>    samples_ns;
 
-    test(const cmd_params_instance & inst, const llama_model * lmodel, const llama_context * ctx) :
+    test(const cmd_params_instance & inst, const llama_model_params & mparams,
+            bool cache_fit_selected, const llama_model * lmodel, const llama_context * ctx) :
         cpu_info(get_cpu_info()),
         gpu_info(get_gpu_info()) {
 
@@ -1464,26 +1738,59 @@ struct test {
         cpu_mask       = inst.cpu_mask;
         cpu_strict     = inst.cpu_strict;
         poll           = inst.poll;
-        type_k         = inst.type_k;
-        type_v         = inst.type_v;
-        n_gpu_layers   = inst.n_gpu_layers;
+        // report the *effective* cache types, not just what was requested: some memory
+        // implementations silently rewrite the requested type at context-creation time
+        // (e.g. TurboQuant auto-asymmetric upgrading K to q8_0 for high-GQA-ratio models
+        // - see llama_kv_cache's ctor). fall back to the requested type when the memory
+        // object has no single meaningful K/V type (llama_get_kv_cache_type_k/v returns
+        // GGML_TYPE_COUNT in that case, e.g. recurrent-only or composite DSV4 memory).
+        const ggml_type eff_type_k = llama_get_kv_cache_type_k(ctx);
+        const ggml_type eff_type_v = llama_get_kv_cache_type_v(ctx);
+        type_k         = eff_type_k != GGML_TYPE_COUNT ? eff_type_k : inst.type_k;
+        type_v         = eff_type_v != GGML_TYPE_COUNT ? eff_type_v : inst.type_v;
+        n_gpu_layers   = mparams.n_gpu_layers;
         n_cpu_moe      = inst.n_cpu_moe;
-        split_mode     = inst.split_mode;
-        main_gpu       = inst.main_gpu;
+        moe_cache      = inst.moe_cache;
+        // report the pack that was built: a profile that selects no layer, or a failed
+        // allocation, leaves the model unpacked
+        moe_pack       = inst.moe_pack;
+        if (moe_pack != "off" && llama_model_n_moe_pack_layers(lmodel) == 0) {
+            fprintf(stderr, "warning: --moe-pack %s built no pack (see the load log), reported as off\n", moe_pack.c_str());
+            moe_pack = "off";
+        }
+        moe_cache_fit  = cache_fit_selected;
+        repack         = mparams.use_extra_bufts;
+        split_mode     = mparams.split_mode;
+        load_mode      = mparams.load_mode;
+        main_gpu       = mparams.main_gpu;
+        lazy_mode      = inst.lazy_mode;
         no_kv_offload  = inst.no_kv_offload;
         flash_attn     = inst.flash_attn;
         devices        = inst.devices;
-        tensor_split   = inst.tensor_split;
-        tensor_buft_overrides = inst.tensor_buft_overrides;
-        use_mmap       = inst.use_mmap;
-        use_direct_io  = inst.use_direct_io;
+        if (mparams.tensor_split) {
+            tensor_split.assign(mparams.tensor_split, mparams.tensor_split + llama_max_devices());
+        } else {
+            tensor_split.assign(llama_max_devices(), 0.0f);
+        }
+        if (mparams.tensor_buft_overrides) {
+            for (size_t i = 0; i < llama_max_tensor_buft_overrides(); ++i) {
+                tensor_buft_overrides.push_back(mparams.tensor_buft_overrides[i]);
+                if (!mparams.tensor_buft_overrides[i].pattern) {
+                    break;
+                }
+            }
+        } else {
+            tensor_buft_overrides.push_back({nullptr, nullptr});
+        }
         embeddings     = inst.embeddings;
         no_op_offload  = inst.no_op_offload;
+        sched_async_cpu = llama_get_sched_async_cpu(ctx); // effective: off beside a MoE cache session
         no_host        = inst.no_host;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
         n_prompt       = inst.n_prompt;
         n_gen          = inst.n_gen;
+        n_gen_warmup   = inst.n_gen_warmup;
         n_depth        = inst.n_depth;
         // RFC 3339 date-time format
         time_t t       = time(NULL);
@@ -1511,22 +1818,11 @@ struct test {
 
     static std::string get_backend() {
         std::vector<std::string> backends;
-        bool                     rpc_used = false;
         for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
-            auto *      reg  = ggml_backend_reg_get(i);
-            std::string name = ggml_backend_reg_name(reg);
-            if (string_starts_with(name, "RPC")) {
-                if (ggml_backend_reg_dev_count(reg) > 0) {
-                    rpc_used = true;
-                }
-            } else {
-                if (name != "CPU") {
-                    backends.push_back(ggml_backend_reg_name(reg));
-                }
+            const std::string name = ggml_backend_reg_name(ggml_backend_reg_get(i));
+            if (name != "CPU") {
+                backends.push_back(name);
             }
-        }
-        if (rpc_used) {
-            backends.push_back("RPC");
         }
         return backends.empty() ? "CPU" : join(backends, ",");
     }
@@ -1536,11 +1832,13 @@ struct test {
             "build_commit",   "build_number",   "cpu_info",      "gpu_info",       "backends",
             "model_filename", "model_type",     "model_size",    "model_n_params", "n_batch",
             "n_ubatch",       "n_threads",      "cpu_mask",      "cpu_strict",     "poll",
-            "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "split_mode",
+            "type_k",         "type_v",         "n_gpu_layers",  "n_cpu_moe",      "moe_cache",
+            "moe_pack",       "moe_cache_fit",  "repack",         "split_mode",
             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
-            "tensor_buft_overrides",            "use_mmap",      "use_direct_io",  "embeddings",
-            "no_op_offload",  "no_host",        "fit_target",     "fit_min_ctx",
-            "n_prompt",       "n_gen",          "n_depth",
+            "tensor_buft_overrides",            "load_mode",     "lazy_mode",
+            "embeddings",
+            "no_op_offload",  "sched_async_cpu", "no_host",      "fit_target",    "fit_min_ctx",
+            "n_prompt",       "n_gen",          "n_gen_warmup",  "n_depth",
             "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
         };
         return fields;
@@ -1551,17 +1849,21 @@ struct test {
     static field_type get_field_type(const std::string & field) {
         if (field == "build_number" || field == "n_batch" || field == "n_ubatch" || field == "n_threads" ||
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
-            field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
-            field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
+            field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_gen_warmup" ||
+            field == "n_depth" || field == "avg_ns" ||
+            field == "stddev_ns" || field == "no_op_offload" || field == "sched_async_cpu" || field == "n_cpu_moe" ||
             field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
             return INT;
         }
         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
-            field == "use_mmap" || field == "use_direct_io" || field == "embeddings" || field == "no_host") {
+            field == "embeddings" || field == "no_host" || field == "moe_cache_fit" || field == "repack") {
             return BOOL;
         }
         if (field == "avg_ts" || field == "stddev_ts") {
             return FLOAT;
+        }
+        if (field == "load_mode" || field == "lazy_mode") {
+            return STRING;
         }
         return STRING;
     }
@@ -1622,6 +1924,10 @@ struct test {
                                             ggml_type_name(type_v),
                                             std::to_string(n_gpu_layers),
                                             std::to_string(n_cpu_moe),
+                                            moe_cache,
+                                            moe_pack,
+                                            std::to_string(moe_cache_fit),
+                                            std::to_string(repack),
                                             split_mode_str(split_mode),
                                             std::to_string(main_gpu),
                                             std::to_string(no_kv_offload),
@@ -1629,15 +1935,17 @@ struct test {
                                             devices_to_string(devices),
                                             tensor_split_str,
                                             tensor_buft_overrides_str,
-                                            std::to_string(use_mmap),
-                                            std::to_string(use_direct_io),
+                                            llama_load_mode_name(load_mode),
+                                            lazy_mode_str(lazy_mode),
                                             std::to_string(embeddings),
                                             std::to_string(no_op_offload),
+                                            std::to_string(sched_async_cpu),
                                             std::to_string(no_host),
                                             std::to_string(fit_target),
                                             std::to_string(fit_min_ctx),
                                             std::to_string(n_prompt),
                                             std::to_string(n_gen),
+                                            std::to_string(n_gen_warmup),
                                             std::to_string(n_depth),
                                             test_time,
                                             std::to_string(avg_ns()),
@@ -1651,6 +1959,7 @@ struct test {
         std::map<std::string, std::string> map;
         auto                               fields = get_fields();
         auto                               values = get_values();
+        GGML_ASSERT(fields.size() == values.size());
         std::transform(fields.begin(), fields.end(), values.begin(), std::inserter(map, map.end()),
                        std::make_pair<const std::string &, const std::string &>);
         return map;
@@ -1794,6 +2103,21 @@ struct markdown_printer : public printer {
         if (field == "n_gpu_layers") {
             return 3;
         }
+        if (field == "moe_cache") {
+            return -9;
+        }
+        if (field == "moe_pack") {
+            return -12;
+        }
+        if (field == "moe_cache_fit") {
+            return 5;
+        }
+        if (field == "repack") {
+            return -6;
+        }
+        if (field == "n_gen_warmup") {
+            return 9;
+        }
         if (field == "n_threads") {
             return 7;
         }
@@ -1809,23 +2133,23 @@ struct markdown_printer : public printer {
         if (field == "split_mode") {
             return 6;
         }
+        if (field == "load_mode") {
+            return 10;
+        }
         if (field == "flash_attn") {
             return 3;
         }
         if (field == "devices") {
             return -12;
         }
-        if (field == "use_mmap") {
-            return 4;
-        }
-        if (field == "use_direct_io") {
-            return 3;
-        }
         if (field == "test") {
             return 15;
         }
         if (field == "no_op_offload") {
             return 4;
+        }
+        if (field == "sched_async_cpu") {
+            return 3;
         }
         if (field == "no_host") {
             return 4;
@@ -1846,6 +2170,18 @@ struct markdown_printer : public printer {
         if (field == "split_mode") {
             return "sm";
         }
+        if (field == "moe_cache") {
+            return "moe-cache";
+        }
+        if (field == "moe_pack") {
+            return "moe-pack";
+        }
+        if (field == "moe_cache_fit") {
+            return "fit";
+        }
+        if (field == "n_gen_warmup") {
+            return "warmup";
+        }
         if (field == "n_threads") {
             return "threads";
         }
@@ -1855,11 +2191,8 @@ struct markdown_printer : public printer {
         if (field == "flash_attn") {
             return "fa";
         }
-        if (field == "use_mmap") {
-            return "mmap";
-        }
-        if (field == "use_direct_io") {
-            return "dio";
+        if (field == "load_mode") {
+            return "lm";
         }
         if (field == "embeddings") {
             return "embd";
@@ -1867,8 +2200,14 @@ struct markdown_printer : public printer {
         if (field == "no_op_offload") {
             return "nopo";
         }
+        if (field == "sched_async_cpu") {
+            return "sac";
+        }
         if (field == "no_host") {
             return "noh";
+        }
+        if (field == "repack") {
+            return "rpk";
         }
         if (field == "devices") {
             return "dev";
@@ -1902,6 +2241,30 @@ struct markdown_printer : public printer {
         }
         if (params.n_cpu_moe.size() > 1 || params.n_cpu_moe != cmd_params_defaults.n_cpu_moe) {
             fields.emplace_back("n_cpu_moe");
+        }
+        if (params.moe_cache_explicit || params.moe_cache.size() > 1 ||
+            params.moe_cache != cmd_params_defaults.moe_cache) {
+            fields.emplace_back("moe_cache");
+        }
+        if (params.moe_pack.size() > 1 || params.moe_pack != cmd_params_defaults.moe_pack) {
+            fields.emplace_back("moe_pack");
+        }
+        const bool fitting =
+            params.fit_params_target.size() > 1 ||
+            params.fit_params_target != cmd_params_defaults.fit_params_target ||
+            params.fit_params_min_ctx.size() > 1 ||
+            params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx;
+        if (fitting && std::any_of(
+                params.moe_cache.begin(), params.moe_cache.end(),
+                [](const std::string & mode) { return mode != "off"; })) {
+            fields.emplace_back("moe_cache_fit");
+        }
+        const bool cache_forces_canonical_weights =
+            std::any_of(params.moe_cache.begin(), params.moe_cache.end(),
+                moe_cache_mode_forces_canonical_weights);
+        if (params.repack_explicit || params.repack != cmd_params_defaults.repack ||
+            cache_forces_canonical_weights) {
+            fields.emplace_back("repack");
         }
         if (params.n_threads.size() > 1 || params.n_threads != cmd_params_defaults.n_threads || is_cpu_backend) {
             fields.emplace_back("n_threads");
@@ -1948,17 +2311,20 @@ struct markdown_printer : public printer {
         if (params.tensor_buft_overrides.size() > 1 || !vec_vec_tensor_buft_override_equal(params.tensor_buft_overrides, cmd_params_defaults.tensor_buft_overrides)) {
             fields.emplace_back("tensor_buft_overrides");
         }
-        if (params.use_mmap.size() > 1 || params.use_mmap != cmd_params_defaults.use_mmap) {
-            fields.emplace_back("use_mmap");
+        if (params.load_mode.size() > 1 || params.load_mode != cmd_params_defaults.load_mode) {
+            fields.emplace_back("load_mode");
         }
-        if (params.use_direct_io.size() > 1 || params.use_direct_io != cmd_params_defaults.use_direct_io) {
-            fields.emplace_back("use_direct_io");
+        if (params.lazy_mode.size() > 1 || params.lazy_mode != cmd_params_defaults.lazy_mode) {
+            fields.emplace_back("lazy_mode");
         }
         if (params.embeddings.size() > 1 || params.embeddings != cmd_params_defaults.embeddings) {
             fields.emplace_back("embeddings");
         }
         if (params.no_op_offload.size() > 1 || params.no_op_offload != cmd_params_defaults.no_op_offload) {
             fields.emplace_back("no_op_offload");
+        }
+        if (params.sched_async_cpu.size() > 1 || params.sched_async_cpu != cmd_params_defaults.sched_async_cpu) {
+            fields.emplace_back("sched_async_cpu");
         }
         if (params.no_host.size() > 1 || params.no_host != cmd_params_defaults.no_host) {
             fields.emplace_back("no_host");
@@ -1968,6 +2334,10 @@ struct markdown_printer : public printer {
         }
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
+        }
+        if (params.n_gen_warmup_explicit ||
+            params.n_gen_warmup != cmd_params_defaults.n_gen_warmup) {
+            fields.emplace_back("n_gen_warmup");
         }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
@@ -1994,6 +2364,8 @@ struct markdown_printer : public printer {
             char        buf[128];
             if (field == "model") {
                 value = t.model_type;
+            } else if (field == "repack") {
+                value = t.repack ? "on" : "off";
             } else if (field == "size") {
                 if (t.model_size < 1024 * 1024 * 1024) {
                     snprintf(buf, sizeof(buf), "%.2f MiB", t.model_size / 1024.0 / 1024.0);
@@ -2089,11 +2461,23 @@ struct sql_printer : public printer {
 
 struct ctx_state {
     int depth = 0; // in tokens
+    const cmd_params_instance * instance = nullptr;
+    std::string moe_cache;
+    bool repack = false;
 
     std::vector<uint8_t> buf; // the llama_context state buffer
 };
 
-static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
+static llama_token bench_random_token(uint64_t & state, int32_t n_vocab) {
+    state += 0x9e3779b97f4a7c15ULL;
+    uint64_t value = state;
+    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+    value ^= value >> 31;
+    return (llama_token) (value % (uint32_t) n_vocab);
+}
+
+static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads, uint64_t seed) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
@@ -2106,11 +2490,12 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
 
     while (n_processed < n_prompt) {
         int n_tokens = std::min(n_prompt - n_processed, n_batch);
-        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : bench_random_token(seed, n_vocab);
         for (int i = 1; i < n_tokens; i++) {
-            tokens[i] = std::rand() % n_vocab;
+            tokens[i] = bench_random_token(seed, n_vocab);
         }
-        int res = llama_decode(ctx, llama_batch_get_one(tokens.data(), n_tokens));
+        common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
+        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (res != 0) {
             fprintf(stderr, "%s: failed to decode prompt batch, res = %d\n", __func__, res);
             return false;
@@ -2122,30 +2507,37 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     return true;
 }
 
-static bool test_gen(llama_context * ctx, int n_gen, int n_threads) {
+static bool test_gen(llama_context * ctx, int n_gen, int n_threads, uint64_t seed) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
     const llama_vocab * vocab   = llama_model_get_vocab(model);
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
 
-    llama_token token = llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
+    llama_token token = llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : bench_random_token(seed, n_vocab);
+
+    common_batch batch(ctx);
+    llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
 
     for (int i = 0; i < n_gen; i++) {
-        int res = llama_decode(ctx, llama_batch_get_one(&token, 1));
+        batch.clear();
+        batch.add(token, pos++, 0, true);
+        int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (res != 0) {
             fprintf(stderr, "%s: failed to decode generation batch, res = %d\n", __func__, res);
             return false;
         }
         llama_synchronize(ctx);
-        token = std::rand() % n_vocab;
+        token = bench_random_token(seed, n_vocab);
     }
     return true;
 }
 
 static void llama_null_log_callback(enum ggml_log_level level, const char * text, void * user_data) {
-    (void) level;
-    (void) text;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fprintf(stderr, "%s", text);
+        return;
+    }
     (void) user_data;
 }
 
@@ -2232,7 +2624,7 @@ int llama_bench(int argc, char ** argv) {
     llama_model *               lmodel    = nullptr;
     const cmd_params_instance * prev_inst = nullptr;
 
-    // store the llama_context state at the previous depth that we performed a test
+    // store context state for repeated benchmarks with matching cache and repack settings
     // ref: https://github.com/ggml-org/llama.cpp/pull/16944#issuecomment-3478151721
     ctx_state cstate;
 
@@ -2245,9 +2637,11 @@ int llama_bench(int argc, char ** argv) {
         }
         auto mparams = inst.to_llama_mparams();
         auto cparams = inst.to_llama_cparams();
+        apply_moe_cache_mode(cparams, inst.moe_cache);
 
         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];
+        bool cache_fit_selected = false;
 
         std::vector<float> fit_tensor_split(llama_max_devices(), 0.0f);
         std::vector<llama_model_tensor_buft_override> fit_overrides(llama_max_tensor_buft_overrides(), {nullptr, nullptr});
@@ -2268,15 +2662,28 @@ int llama_bench(int argc, char ** argv) {
 
             std::vector<size_t> margins(llama_max_devices(), inst.fit_target * 1024 * 1024);
 
-            uint32_t n_ctx_needed = inst.n_prompt + inst.n_gen + inst.n_depth;
+            // Fit the requested context and the generation warmup.
+            uint32_t n_ctx_needed = std::max<uint32_t>(inst.n_prompt + std::max(inst.n_gen + inst.n_depth, inst.n_gen_warmup), inst.fit_min_ctx);
             cparams.n_ctx = std::max(cparams.n_ctx, n_ctx_needed);
+            common_moe_cache_params fit_moe_cache = common_moe_cache_from_bench_mode(inst.moe_cache);
 
-            common_fit_params(inst.model.c_str(), &mparams, &cparams,
+            const common_params_fit_status fit_status = common_fit_params({ inst.model }, &mparams, &cparams,
                 fit_tensor_split.data(),
                 fit_overrides.data(),
                 margins.data(),
                 inst.fit_min_ctx,
-                params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+                nullptr,
+                params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+                &fit_moe_cache);
+            if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                // Never report PP/TG numbers for a failed fit. The logger is
+                // suppressed by default, so print an unconditional diagnostic.
+                fprintf(stderr,
+                    "%s: error: failed to fit parameters for benchmark %d/%zu (status=%d); skipping this case\n",
+                    __func__, params_idx, params_count, (int) fit_status);
+                continue;
+            }
+            cache_fit_selected = fit_moe_cache.fit_selected;
        }
 
         // keep the same model between tests when possible
@@ -2294,13 +2701,29 @@ int llama_bench(int argc, char ** argv) {
         }
 
         llama_context * ctx = llama_init_from_model(lmodel, cparams);
+
+        // a model without memory reads a prompt in one ubatch
+        const int n_tokens_max = std::max(inst.n_prompt, inst.n_depth);
+        const bool resize = ctx != NULL && !llama_get_memory(ctx) && (int) llama_n_ubatch(ctx) < n_tokens_max;
+        if (resize) {
+            fprintf(stderr, "%s: the model has no memory, setting n_batch = n_ubatch = %d\n", __func__, n_tokens_max);
+            llama_free(ctx);
+            cparams.n_batch  = n_tokens_max;
+            cparams.n_ubatch = n_tokens_max;
+            ctx = llama_init_from_model(lmodel, cparams);
+        }
+
         if (ctx == NULL) {
             fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, inst.model.c_str());
             llama_model_free(lmodel);
             return 1;
         }
 
-        test t(inst, lmodel, ctx);
+        test t(inst, mparams, cache_fit_selected, lmodel, ctx);
+        if (resize) {
+            t.n_batch  = n_tokens_max;
+            t.n_ubatch = n_tokens_max;
+        }
 
         llama_memory_clear(llama_get_memory(ctx), false);
 
@@ -2336,8 +2759,8 @@ int llama_bench(int argc, char ** argv) {
                 if (params.progress) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup prompt run\n", params_idx, params_count);
                 }
-                //test_prompt(ctx, std::min(t.n_batch, std::min(t.n_prompt, 32)), 0, t.n_batch, t.n_threads);
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads,
+                                       0x6a09e667f3bcc909ULL ^ (uint64_t) t.n_prompt);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt warmup\n", __func__);
                     llama_free(ctx);
@@ -2345,11 +2768,13 @@ int llama_bench(int argc, char ** argv) {
                     exit(1);
                 }
             }
-            if (t.n_gen > 0) {
+            if (t.n_gen_warmup > 0) {
                 if (params.progress) {
-                    fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup generation run\n", params_idx, params_count);
+                    fprintf(stderr, "llama-bench: benchmark %d/%zu: warmup generation run (%d tokens)\n",
+                            params_idx, params_count, t.n_gen_warmup);
                 }
-                bool res = test_gen(ctx, 1, t.n_threads);
+                bool res = test_gen(ctx, t.n_gen_warmup, t.n_threads,
+                                    0xbb67ae8584caa73bULL ^ (uint64_t) t.n_gen_warmup);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run gen warmup\n", __func__);
                     llama_free(ctx);
@@ -2359,14 +2784,18 @@ int llama_bench(int argc, char ** argv) {
             }
         }
 
+        int32_t n_pack_used = -1; // the fewest packs a timed graph used
         for (int i = 0; i < params.reps; i++) {
             llama_memory_clear(llama_get_memory(ctx), false);
 
             if (t.n_depth > 0) {
-                bool is_cached = t.n_depth == cstate.depth;
+                bool is_cached = cstate.instance == &inst &&
+                                 t.n_depth == cstate.depth &&
+                                 t.moe_cache == cstate.moe_cache &&
+                                 t.repack == cstate.repack;
 
                 if (is_cached) {
-                    // if previously we have computed at this depth, just restore the state
+                    // restore state from the same cache and repack configuration
                     const size_t ret = llama_state_seq_set_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
                     if (ret == 0) {
                         // if the old state is incompatible with the current context - reprocess from scratch
@@ -2379,7 +2808,8 @@ int llama_bench(int argc, char ** argv) {
                         fprintf(stderr, "llama-bench: benchmark %d/%zu: depth run %d/%d\n", params_idx, params_count,
                                 i + 1, params.reps);
                     }
-                    bool res = test_prompt(ctx, t.n_depth, t.n_batch, t.n_threads);
+                    bool res = test_prompt(ctx, t.n_depth, t.n_batch, t.n_threads,
+                                           0x3c6ef372fe94f82bULL ^ (uint64_t) t.n_depth);
                     if (!res) {
                         fprintf(stderr, "%s: error: failed to run depth\n", __func__);
                         llama_free(ctx);
@@ -2387,8 +2817,11 @@ int llama_bench(int argc, char ** argv) {
                         exit(1);
                     }
 
-                    // store the context state for reuse in later runs
-                    cstate.depth = t.n_depth;
+                    // store the context state for reuse by matching later runs
+                    cstate.instance  = &inst;
+                    cstate.depth     = t.n_depth;
+                    cstate.moe_cache = t.moe_cache;
+                    cstate.repack    = t.repack;
                     cstate.buf.resize(llama_state_seq_get_size(ctx, 0));
                     llama_state_seq_get_data(ctx, cstate.buf.data(), cstate.buf.size(), 0);
                 } else {
@@ -2399,6 +2832,7 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
+            llama_take_n_moe_pack_used(ctx); // the warmup and depth graphs are not the workload
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
@@ -2406,7 +2840,8 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: prompt run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads);
+                bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads,
+                                       0xa54ff53a5f1d36f1ULL ^ (uint64_t) i);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run prompt\n", __func__);
                     llama_free(ctx);
@@ -2419,7 +2854,8 @@ int llama_bench(int argc, char ** argv) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: generation run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
-                bool res = test_gen(ctx, t.n_gen, t.n_threads);
+                bool res = test_gen(ctx, t.n_gen, t.n_threads,
+                                    0x510e527fade682d1ULL ^ (uint64_t) i);
                 if (!res) {
                     fprintf(stderr, "%s: error: failed to run gen\n", __func__);
                     llama_free(ctx);
@@ -2430,6 +2866,18 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+            const int32_t n_used = llama_take_n_moe_pack_used(ctx);
+            if (n_used >= 0) {
+                n_pack_used = n_pack_used < 0 ? n_used : std::min(n_pack_used, n_used);
+            }
+        }
+
+        // a graph leaves a built pack out where its device refuses the batch: report what ran
+        const int32_t n_pack_built = llama_model_n_moe_pack_layers(lmodel);
+        if (t.moe_pack != "off" && n_pack_used >= 0 && n_pack_used < n_pack_built) {
+            fprintf(stderr, "warning: --moe-pack %s: the test's graphs used %d of %d packs (-v logs why)\n",
+                    t.moe_pack.c_str(), n_pack_used, n_pack_built);
+            t.moe_pack += " (" + std::to_string(n_pack_used) + "/" + std::to_string(n_pack_built) + " layers)";
         }
 
         if (p) {

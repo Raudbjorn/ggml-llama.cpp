@@ -2,8 +2,8 @@
  * TurboQuant: KV cache compression via PolarQuant + QJL
  * Based on: arXiv 2504.19874 (ICLR 2026)
  *
- * Implements GGML_TYPE_TURBO2_0 (2-bit), GGML_TYPE_TURBO3_0 (3-bit) and
- * GGML_TYPE_TURBO4_0 (4-bit) for use as --cache-type-k turboN in llama-server.
+ * Implements 2- through 6-bit TurboQuant KV caches and TQ3_1S, TQ4_1S and
+ * TQ3_4S weight quantization.
  */
 
 #include "ggml-quants.h"
@@ -26,7 +26,11 @@
 GGML_API void turbo_cpu_fwht_inverse(float * x, int group_size);
 
 /* Global: WHT group size for CPU quantize path (set by CPU SET_ROWS handler) */
-GGML_API int turbo3_cpu_wht_group_size = 0;
+/* Declared with GGML_API so the symbol carries dllexport/visibility, then
+ * defined plainly: `GGML_API` now expands with `extern` on every path, and
+ * `extern int x = 0;` is rejected under -Werror (-Wextern-initializer). */
+GGML_API int turbo3_cpu_wht_group_size;
+int turbo3_cpu_wht_group_size = 0;
 
 /* ---------- constants ---------- */
 
@@ -41,8 +45,8 @@ static const float CENTROIDS_2BIT[4] = { -0.133462f, -0.039994f, 0.039994f, 0.13
 
 /* 3-bit: Lloyd-Max for N(0, 1/128), pre-computed */
 static const float CENTROIDS_3BIT[8] = {
-    -0.190685f, -0.117832f, -0.065717f, -0.021460f,
-     0.021460f,  0.065717f,  0.117832f,  0.190685f
+    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
+     0.021663f,  0.066822f,  0.118786f,  0.190207f
 };
 
 /* ---------- rotation matrix (lazy init) ---------- */
@@ -73,16 +77,17 @@ static void turbo_init_rotation(void) {
 
     const int d = TURBO_D;
 
-    /* Generate random Gaussian matrix */
+    /* Generate random Gaussian matrix directly into turbo_rotation.
+     * Previous code used a 64KB stack-local G[] then memcpy'd - this
+     * caused stack overflow on llama.cpp worker threads with reduced
+     * stack sizes. */
     turbo_prng_seed(TURBO_SEED_ROTATION);
-    float G[TURBO_D * TURBO_D];
     for (int i = 0; i < d * d; i++) {
-        G[i] = (float)turbo_prng_normal();
+        turbo_rotation[i] = (float)turbo_prng_normal();
     }
 
     /* QR decomposition via modified Gram-Schmidt */
     /* Q stored column-major in turbo_rotation */
-    memcpy(turbo_rotation, G, d * d * sizeof(float));
 
     for (int j = 0; j < d; j++) {
         /* Normalize column j */
@@ -170,13 +175,13 @@ static int nearest_centroid_2bit(float val) {
 
 static int nearest_centroid_3bit(float val) {
     /* 8 centroids, find nearest via midpoints */
-    if (val < -0.154259f) return 0;
-    if (val < -0.091775f) return 1;
-    if (val < -0.043589f) return 2;
+    if (val < -0.154496f) return 0;
+    if (val < -0.092804f) return 1;
+    if (val < -0.044243f) return 2;
     if (val <  0.000000f) return 3;
-    if (val <  0.043589f) return 4;
-    if (val <  0.091775f) return 5;
-    if (val <  0.154259f) return 6;
+    if (val <  0.044243f) return 4;
+    if (val <  0.092804f) return 5;
+    if (val <  0.154496f) return 6;
     return 7;
 }
 
@@ -198,6 +203,110 @@ static int nearest_centroid_4bit(float val) {
     if (val <  0.162947f) return 13;
     if (val <  0.212203f) return 14;
     return 15;
+}
+
+/* ---------- TURBO6: 64 Lloyd-Max centroids for N(0, 1/128) ----------
+ *
+ * Same generator as the shipped 3-bit and 4-bit tables. Per-coordinate rmse 0.0254 sigma,
+ * vs 0.0975 sigma for the 16-level 4-bit table.
+ */
+static const float TURBO6_CENTROIDS[64] = {
+    -0.330935f, -0.286417f, -0.257865f, -0.236198f,
+    -0.218435f, -0.203203f, -0.189753f, -0.177626f,
+    -0.166522f, -0.156230f, -0.146600f, -0.137517f,
+    -0.128895f, -0.120663f, -0.112765f, -0.105157f,
+    -0.097801f, -0.090663f, -0.083717f, -0.076940f,
+    -0.070310f, -0.063809f, -0.057422f, -0.051133f,
+    -0.044929f, -0.038798f, -0.032729f, -0.026710f,
+    -0.020733f, -0.014787f, -0.008863f, -0.002953f,
+     0.002953f,  0.008863f,  0.014787f,  0.020733f,
+     0.026710f,  0.032729f,  0.038798f,  0.044929f,
+     0.051133f,  0.057422f,  0.063809f,  0.070310f,
+     0.076940f,  0.083717f,  0.090663f,  0.097801f,
+     0.105157f,  0.112765f,  0.120663f,  0.128895f,
+     0.137517f,  0.146600f,  0.156230f,  0.166522f,
+     0.177626f,  0.189753f,  0.203203f,  0.218435f,
+     0.236198f,  0.257865f,  0.286417f,  0.330935f
+};
+
+/* Midpoints between consecutive centroids: code i is chosen when
+ * TURBO6_MID[i-1] <= val < TURBO6_MID[i]. */
+static const float TURBO6_MID[63] = {
+    -0.308676f, -0.272141f, -0.247031f, -0.227316f,
+    -0.210819f, -0.196478f, -0.183690f, -0.172074f,
+    -0.161376f, -0.151415f, -0.142059f, -0.133206f,
+    -0.124779f, -0.116714f, -0.108961f, -0.101479f,
+    -0.094232f, -0.087190f, -0.080329f, -0.073625f,
+    -0.067060f, -0.060616f, -0.054277f, -0.048031f,
+    -0.041864f, -0.035763f, -0.029719f, -0.023722f,
+    -0.017760f, -0.011825f, -0.005908f,  0.000000f,
+     0.005908f,  0.011825f,  0.017760f,  0.023722f,
+     0.029719f,  0.035763f,  0.041864f,  0.048031f,
+     0.054277f,  0.060616f,  0.067060f,  0.073625f,
+     0.080329f,  0.087190f,  0.094232f,  0.101479f,
+     0.108961f,  0.116714f,  0.124779f,  0.133206f,
+     0.142059f,  0.151415f,  0.161376f,  0.172074f,
+     0.183690f,  0.196478f,  0.210819f,  0.227316f,
+     0.247031f,  0.272141f,  0.308676f
+};
+
+/* 64 centroids: binary search over the 63 midpoints (6 steps), not an if/else ladder. */
+static int nearest_centroid_6bit(float val) {
+    int lo = 0;          /* candidate code range [lo, hi] */
+    int hi = 63;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;   /* compare against the lo/hi split at TURBO6_MID[mid] */
+        if (val < TURBO6_MID[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+/* ---------- TURBO5: 32 Lloyd-Max centroids for N(0, 1/128) ----------
+ *
+ * Same generator as the turbo6 table. Per-coordinate rmse 0.0501 sigma (turbo6: 0.0254, turbo4:
+ * 0.0975). Antisymmetric (c[31-i] == -c[i]).
+ */
+static const float TURBO5_CENTROIDS[32] = {
+    -0.288236f, -0.237892f, -0.204892f, -0.179348f,
+    -0.158003f, -0.139353f, -0.122569f, -0.107141f,
+    -0.092730f, -0.079097f, -0.066064f, -0.053491f,
+    -0.041269f, -0.029304f, -0.017515f, -0.005827f,
+     0.005827f,  0.017515f,  0.029304f,  0.041269f,
+     0.053491f,  0.066064f,  0.079097f,  0.092730f,
+     0.107141f,  0.122569f,  0.139353f,  0.158003f,
+     0.179348f,  0.204892f,  0.237892f,  0.288236f
+};
+
+/* Midpoints between consecutive centroids: code i is chosen when
+ * TURBO5_MID[i-1] <= val < TURBO5_MID[i]. */
+static const float TURBO5_MID[31] = {
+    -0.263064f, -0.221392f, -0.192120f, -0.168675f,
+    -0.148678f, -0.130961f, -0.114855f, -0.099935f,
+    -0.085914f, -0.072580f, -0.059778f, -0.047380f,
+    -0.035287f, -0.023410f, -0.011671f,  0.000000f,
+     0.011671f,  0.023410f,  0.035287f,  0.047380f,
+     0.059778f,  0.072580f,  0.085914f,  0.099935f,
+     0.114855f,  0.130961f,  0.148678f,  0.168675f,
+     0.192120f,  0.221392f,  0.263064f
+};
+
+/* 32 centroids: binary search over the 31 midpoints (5 steps). */
+static int nearest_centroid_5bit(float val) {
+    int lo = 0;
+    int hi = 31;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (val < TURBO5_MID[mid]) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return lo;
 }
 
 /* ---------- CPU forward WHT (in-place, group_size elements) ---------- */
@@ -644,6 +753,193 @@ size_t quantize_turbo4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
     return nrows * row_size;
 }
 
+/* ---------- TURBO6_0: 6-bit PolarQuant with WHT rotation ----------
+ *
+ * Same five-step pipeline as quantize_row_turbo4_0_ref, only the codebook and packing differ.
+ */
+void quantize_row_turbo6_0_ref(const float * GGML_RESTRICT x, block_turbo6_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TURBO6 == 0);
+    const int nb = k / QK_TURBO6;
+    const int d  = QK_TURBO6;
+
+    for (int block = 0; block < nb; block++) {
+        const float * src = x + block * d;
+
+        /* Step 1: Extract norm */
+        float norm_sq = 0.0f;
+        for (int i = 0; i < d; i++) norm_sq += src[i] * src[i];
+        float norm = sqrtf(norm_sq);
+
+        /* Normalize */
+        float rotated[TURBO_D];
+        if (norm > 1e-10f) {
+            const float inv = 1.0f / norm;
+            for (int i = 0; i < d; i++) rotated[i] = src[i] * inv;
+        } else {
+            memset(rotated, 0, d * sizeof(float));
+        }
+
+        /* Step 2: Forward WHT rotation */
+        turbo_cpu_fwht(rotated, d);
+
+        /* Step 3: 6-bit quantization (64 centroids) */
+        uint8_t indices[TURBO_D];
+        for (int i = 0; i < d; i++) {
+            indices[i] = (uint8_t)nearest_centroid_6bit(rotated[i]);
+        }
+
+        /* Step 4: Norm correction */
+        float recon_norm_sq = 0.0f;
+        for (int i = 0; i < d; i++) {
+            recon_norm_sq += TURBO6_CENTROIDS[indices[i]] * TURBO6_CENTROIDS[indices[i]];
+        }
+        float recon_norm = sqrtf(recon_norm_sq);
+        float corrected_norm = (recon_norm > 1e-10f) ? norm / recon_norm : norm;
+        y[block].norm = GGML_FP32_TO_FP16(corrected_norm);
+
+        /* Step 5: Pack. Low nibble plane uses the same element order as block_turbo4_0.qs. */
+        memset(y[block].qs, 0, d / 2);
+        memset(y[block].qh, 0, d / 4);
+        for (int i = 0; i < d; i++) {
+            const uint8_t idx = indices[i] & 0x3F;
+            y[block].qs[i / 2] |= (uint8_t)(( idx       & 0xF) << ((i % 2) * 4));
+            y[block].qh[i / 4] |= (uint8_t)(((idx >> 4) & 0x3) << ((i % 4) * 2));
+        }
+    }
+}
+
+void dequantize_row_turbo6_0(const block_turbo6_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TURBO6 == 0);
+    const int nb = k / QK_TURBO6;
+    const int d  = QK_TURBO6;
+
+    for (int block = 0; block < nb; block++) {
+        float norm = GGML_FP16_TO_FP32(x[block].norm);
+        float * dst = y + block * d;
+        for (int i = 0; i < d; i++) {
+            const uint8_t lo  = (x[block].qs[i / 2] >> ((i % 2) * 4)) & 0xF;
+            const uint8_t hi  = (x[block].qh[i / 4] >> ((i % 4) * 2)) & 0x3;
+            const uint8_t idx = (uint8_t)(lo | (hi << 4));
+            dst[i] = TURBO6_CENTROIDS[idx] * norm;
+        }
+        /* No inverse WHT, dequant stays in the rotated domain, same convention as turbo4:
+         * Q is WHT-rotated by the graph, so <Q_rot, K_rot> gives correct attention scores, and
+         * the inverse WHT is applied to the attention output via GGML_OP_TURBO_WHT (direction=1).
+         */
+    }
+}
+
+size_t quantize_turbo6_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+                      int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    assert(n_per_row % QK_TURBO6 == 0);
+
+    size_t row_size = (n_per_row / QK_TURBO6) * sizeof(block_turbo6_0);
+    for (int64_t row = 0; row < nrows; row++) {
+        quantize_row_turbo6_0_ref(
+            src + row * n_per_row,
+            (block_turbo6_0 *)((char *)dst + row * row_size),
+            n_per_row
+        );
+    }
+    return nrows * row_size;
+}
+
+/* ---------- TURBO5_0: 5-bit PolarQuant with WHT rotation ----------
+ *
+ * Same pipeline as quantize_row_turbo6_0_ref with 32 centroids and a 1-bit high plane.
+ */
+void quantize_row_turbo5_0_ref(const float * GGML_RESTRICT x, block_turbo5_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TURBO5 == 0);
+    const int nb = k / QK_TURBO5;
+    const int d  = QK_TURBO5;
+
+    for (int block = 0; block < nb; block++) {
+        const float * src = x + block * d;
+
+        /* Step 1: Extract norm */
+        float norm_sq = 0.0f;
+        for (int i = 0; i < d; i++) norm_sq += src[i] * src[i];
+        float norm = sqrtf(norm_sq);
+
+        /* Normalize */
+        float rotated[TURBO_D];
+        if (norm > 1e-10f) {
+            const float inv = 1.0f / norm;
+            for (int i = 0; i < d; i++) rotated[i] = src[i] * inv;
+        } else {
+            memset(rotated, 0, d * sizeof(float));
+        }
+
+        /* Step 2: Forward WHT rotation */
+        turbo_cpu_fwht(rotated, d);
+
+        /* Step 3: 5-bit quantization (32 centroids) */
+        uint8_t indices[TURBO_D];
+        for (int i = 0; i < d; i++) {
+            indices[i] = (uint8_t)nearest_centroid_5bit(rotated[i]);
+        }
+
+        /* Step 4: Norm correction */
+        float recon_norm_sq = 0.0f;
+        for (int i = 0; i < d; i++) {
+            recon_norm_sq += TURBO5_CENTROIDS[indices[i]] * TURBO5_CENTROIDS[indices[i]];
+        }
+        float recon_norm = sqrtf(recon_norm_sq);
+        float corrected_norm = (recon_norm > 1e-10f) ? norm / recon_norm : norm;
+        y[block].norm = GGML_FP32_TO_FP16(corrected_norm);
+
+        /* Step 5: Pack sign-magnitude: qs nibble = magnitude index (0..15, |c| = c[16+m]), qh bit = 1 if
+         * negative. Nibble plane uses the same element order as block_turbo4_0.qs. */
+        memset(y[block].qs, 0, d / 2);
+        memset(y[block].qh, 0, d / 8);
+        for (int i = 0; i < d; i++) {
+            const uint8_t idx = indices[i] & 0x1F;
+            const uint8_t neg = idx < 16;
+            const uint8_t mag = neg ? (uint8_t)(15 - idx) : (uint8_t)(idx - 16);
+            y[block].qs[i / 2] |= (uint8_t)(mag << ((i % 2) * 4));
+            y[block].qh[i / 8] |= (uint8_t)(neg << (i % 8));
+        }
+    }
+}
+
+void dequantize_row_turbo5_0(const block_turbo5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TURBO5 == 0);
+    const int nb = k / QK_TURBO5;
+    const int d  = QK_TURBO5;
+
+    for (int block = 0; block < nb; block++) {
+        float norm = GGML_FP16_TO_FP32(x[block].norm);
+        float * dst = y + block * d;
+        for (int i = 0; i < d; i++) {
+            const uint8_t mag = (x[block].qs[i / 2] >> ((i % 2) * 4)) & 0xF;
+            const uint8_t neg = (x[block].qh[i / 8] >> (i % 8)) & 0x1;
+            const uint8_t idx = neg ? (uint8_t)(15 - mag) : (uint8_t)(16 + mag);
+            dst[i] = TURBO5_CENTROIDS[idx] * norm;
+        }
+        /* No inverse WHT, dequant stays in the rotated domain, same convention as turbo6:
+         * Q is WHT-rotated by the graph, so <Q_rot, K_rot> gives correct attention scores, and
+         * the inverse WHT is applied to the attention output via GGML_OP_TURBO_WHT (direction=1).
+         */
+    }
+}
+
+size_t quantize_turbo5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+                      int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    assert(n_per_row % QK_TURBO5 == 0);
+
+    size_t row_size = (n_per_row / QK_TURBO5) * sizeof(block_turbo5_0);
+    for (int64_t row = 0; row < nrows; row++) {
+        quantize_row_turbo5_0_ref(
+            src + row * n_per_row,
+            (block_turbo5_0 *)((char *)dst + row * row_size),
+            n_per_row
+        );
+    }
+    return nrows * row_size;
+}
+
 /* ================================================================== */
 /* TQ3_1S / TQ4_1S: WHT-rotated weight quantization                  */
 /* ================================================================== */
@@ -881,6 +1177,141 @@ size_t quantize_tq3_1s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
             (block_tq3_1s *)((char *)dst + row * row_size),
             n_per_row
         );
+    }
+    return nrows * row_size;
+}
+
+/* ---------- TQ3_4S quantization ---------- */
+
+/* Scale for one 16-value half-block: the TQ3_1S search (9 grid points around the RMS, then 6
+ * least-squares refinements), run for each half on its own. TQ3_1S searches one grid multiplier
+ * for both halves of a block. */
+static float tq3_fit_half(const float * x, float rms) {
+    static const float grid[] = { 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.35f, 1.5f };
+    float best = rms, best_err = 1e30f;
+    for (int g = 0; g < 9; g++) {
+        const float d   = rms * grid[g];
+        const float inv = (d > 1e-10f) ? 1.0f / d : 0.0f;
+        float err = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            const float diff = x[j] - TQ3_0_CENTROIDS[tq3_0_choose_index(x[j] * inv)] * d;
+            err += diff * diff;
+        }
+        if (err < best_err) {
+            best_err = err;
+            best = d;
+        }
+    }
+    for (int iter = 0; iter < 6; iter++) {
+        const float inv = (best > 1e-10f) ? 1.0f / best : 0.0f;
+        float num = 0.0f, den = 0.0f;
+        for (int j = 0; j < 16; j++) {
+            const float c = TQ3_0_CENTROIDS[tq3_0_choose_index(x[j] * inv)];
+            num += x[j] * c;
+            den += c * c;
+        }
+        if (den > 1e-10f) best = num / den;
+    }
+    return best;
+}
+
+void quantize_row_tq3_4s_ref(const float * GGML_RESTRICT x, block_tq3_4s * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_4S == 0);
+    const int64_t nb = k / QK_TQ3_4S;
+
+    for (int64_t ib = 0; ib < nb; ib++) {
+        block_tq3_4s * blk = &y[ib];
+
+        /* 1. Rotate each 32-value sub-block and fit each half-block scale on its own */
+        float buf[4][TQ_BLOCK_SIZE];
+        float dh[8];
+        float dmax = 0.0f;
+        for (int b = 0; b < 4; b++) {
+            memcpy(buf[b], x + ib * QK_TQ3_4S + b * TQ_BLOCK_SIZE, TQ_BLOCK_SIZE * sizeof(float));
+            tq3_0_rht_forward(buf[b]);
+            for (int h = 0; h < 2; h++) {
+                const float * xh = buf[b] + h * 16;
+                float ss = 0.0f;
+                for (int j = 0; j < 16; j++) ss += xh[j] * xh[j];
+                dh[2*b + h] = fabsf(tq3_fit_half(xh, sqrtf(ss / 16.0f)));
+                dmax = fmaxf(dmax, dh[2*b + h]);
+            }
+        }
+
+        /* 2. Store the largest scale in fp16 and the eight scales as 6-bit fractions of it. The
+         *    fp16 holds dmax itself, not dmax / 63, so small rows keep the fp16 range. A non-zero
+         *    scale is never rounded down to 0, which would wipe out its half-block. */
+        const ggml_fp16_t d16 = GGML_FP32_TO_FP16(fminf(dmax, 65504.0f));
+        const float d = GGML_FP16_TO_FP32(d16) * (1.0f / 63.0f);
+        float ds[8];
+        uint64_t sc = 0;
+        for (int j = 0; j < 8; j++) {
+            int q = (d > 0.0f) ? (int) roundf(dh[j] / d) : 0;
+            if (q < 1 && dh[j] > 0.0f && d > 0.0f) q = 1;
+            if (q > 63) q = 63;
+            sc |= (uint64_t) q << (6 * j);
+            ds[j] = d * (float) q;
+        }
+        blk->d = d16;
+        for (int i = 0; i < 6; i++) blk->sc[i] = (uint8_t) (sc >> (8 * i));
+
+        /* 3. Choose the indices against the scales as stored, and pack them as TQ3_1S does */
+        for (int b = 0; b < 4; b++) {
+            const float inv0 = (ds[2*b + 0] > 0.0f) ? 1.0f / ds[2*b + 0] : 0.0f;
+            const float inv1 = (ds[2*b + 1] > 0.0f) ? 1.0f / ds[2*b + 1] : 0.0f;
+            for (int g = 0; g < 4; g++) {
+                uint8_t indices[8];
+                for (int i = 0; i < 8; i++) {
+                    const int j = g * 8 + i;
+                    indices[i] = (uint8_t) tq3_0_choose_index(buf[b][j] * (j < 16 ? inv0 : inv1));
+                }
+                uint8_t * qp = blk->qs + b * 12 + g * 3;
+                qp[0] = (indices[0] & 7) | ((indices[1] & 7) << 3) | ((indices[2] & 3) << 6);
+                qp[1] = ((indices[2] >> 2) & 1) | ((indices[3] & 7) << 1) | ((indices[4] & 7) << 4) | ((indices[5] & 1) << 7);
+                qp[2] = ((indices[5] >> 1) & 3) | ((indices[6] & 7) << 2) | ((indices[7] & 7) << 5);
+            }
+        }
+    }
+}
+
+void dequantize_row_tq3_4s(const block_tq3_4s * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ3_4S == 0);
+    const int64_t nb = k / QK_TQ3_4S;
+
+    for (int64_t ib = 0; ib < nb; ib++) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d) * (1.0f / 63.0f);
+        uint64_t sc = 0;
+        for (int i = 0; i < 6; i++) sc |= (uint64_t) x[ib].sc[i] << (8 * i);
+
+        for (int b = 0; b < 4; b++) {
+            const float d0 = d * (float) ((sc >> (12 * b    )) & 63);
+            const float d1 = d * (float) ((sc >> (12 * b + 6)) & 63);
+
+            float buf[32];
+            for (int g = 0; g < 4; g++) {
+                const uint8_t * qp = x[ib].qs + b * 12 + g * 3;
+                const uint32_t packed = (uint32_t) qp[0] | ((uint32_t) qp[1] << 8) | ((uint32_t) qp[2] << 16);
+                for (int i = 0; i < 8; i++) {
+                    const int j = g * 8 + i;
+                    buf[j] = TQ3_0_CENTROIDS[(packed >> (3 * i)) & 7] * (j < 16 ? d0 : d1);
+                }
+            }
+            tq3_0_rht_inverse(buf);
+            memcpy(y + ib * QK_TQ3_4S + b * TQ_BLOCK_SIZE, buf, TQ_BLOCK_SIZE * sizeof(float));
+        }
+    }
+}
+
+size_t quantize_tq3_4s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+                        int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    /* The rotation spreads every input channel over its whole 32-value block, so per-channel
+     * importance carries no information here. */
+    GGML_UNUSED(imatrix);
+    assert(n_per_row % QK_TQ3_4S == 0);
+
+    const size_t row_size = (n_per_row / QK_TQ3_4S) * sizeof(block_tq3_4s);
+    for (int64_t row = 0; row < nrows; row++) {
+        quantize_row_tq3_4s_ref(src + row * n_per_row, (block_tq3_4s *) ((char *) dst + row * row_size), n_per_row);
     }
     return nrows * row_size;
 }

@@ -3,21 +3,52 @@
 #include <sycl/sycl.hpp>
 #include "dpct/helper.hpp"
 #include "common.hpp"
+
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/oneapi/properties/properties.hpp>
+
 #include "convert.hpp"
 #include "vecdotq.hpp"
-#include "fattn-buffers.hpp"
+#include "fattn.hpp"
 
 #include "ggml.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cmath>
 #include <float.h>
+
+// 256-GRF FA instantiations (CMake GGML_SYCL_FA_LARGE_GRF; rationale in fattn.hpp).
+#ifndef GGML_SYCL_FA_LARGE_GRF_VARIANTS
+#    define GGML_SYCL_FA_LARGE_GRF_VARIANTS 0
+#endif
 
 
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         sycl::half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
+
+struct fattn_bias_indexed {
+    const float   * bias;
+    const int32_t * bias_idxs;
+    int64_t n_bins;
+    int64_t n_keys;
+    int64_t query_stride;
+
+    fattn_bias_indexed for_head(int64_t first_query, int head) const {
+        return {bias + first_query * query_stride + head * n_bins, bias_idxs + first_query * n_keys, n_bins, n_keys, query_stride};
+    }
+
+    float add(float mask, int query, int key) const {
+        const int bin = bias_idxs[int64_t(query) * n_keys + key];
+        return bin >= 0 && bin < n_bins ? mask + bias[int64_t(query) * query_stride + bin] : mask;
+    }
+};
+
+static inline float fattn_normalize(float value, float rowsum) {
+    return value == 0.0f && rowsum == 0.0f ? 0.0f : value / rowsum;
+}
 
 typedef void (*fattn_kernel_t)(
     const char* Q,
@@ -56,7 +87,41 @@ typedef void (*fattn_kernel_t)(
     const int32_t ne33,
     const int32_t nb31,
     const int32_t nb32,
-    const int64_t nb33);
+    const int64_t nb33,
+    const fattn_bias_indexed bias);
+
+bool ggml_sycl_fattn_profile_enabled();
+
+void ggml_sycl_fattn_profile_record(
+    bool tile_route,
+    bool quants_first,
+    uint64_t conversion_us,
+    uint64_t conversion_bytes,
+    uint64_t stage1_us,
+    uint64_t combine_us,
+    uint64_t gqa_ratio,
+    uint64_t repeated_packed_kv_bytes,
+    uint64_t parallel_blocks,
+    uint64_t ntiles_total,
+    uint64_t blocks_total,
+    uint64_t work_items_total,
+    uint64_t max_wg_per_cu,
+    uint64_t nsm);
+
+// Sync-free launch-geometry record. Covers every route and KV type, unlike the
+// timing profile which synchronizes the queue and stays limited to q8 decode.
+void ggml_sycl_fattn_profile_record_geometry(
+    bool tile_route,
+    bool decode,
+    const char * type_k,
+    uint64_t parallel_blocks,
+    uint64_t ntiles_total,
+    uint64_t blocks_total,
+    uint64_t work_items_total,
+    uint64_t max_wg_per_cu,  // value the launch planned with (halved for 256 GRF)
+    uint64_t nsm,
+    uint64_t stream_k,
+    uint64_t grf_size);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -290,6 +355,39 @@ static __dpct_inline__ float vec_dot_fattn_vec_KQ_q8_0(const char * __restrict__
         sum += vec_dot_q8_0_q8_1_impl<float, 1>(&v, &Q_q8[k_KQ_0/nthreads], K_q8_0[ib].d, Q_d);
     }
 
+    return sum;
+}
+
+template <int D, int nthreads, int warp_size>
+static __dpct_inline__ float vec_dot_fattn_vec_KQ_q8_0_quants_first(
+        const char * __restrict__ K_c,
+        const void * __restrict__ Q_v,
+        const int * __restrict__ Q_q8,
+        const void * __restrict__ Q_ds_v) {
+    static_assert(D == 128, "quants-first q8_0 groups span one 128-element head");
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int8_t * quants = reinterpret_cast<const int8_t *>(K_c);
+    const sycl::half * scales = reinterpret_cast<const sycl::half *>(K_c + 4 * QK8_0);
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < int(D / sizeof(int)); k_KQ_0 += nthreads) {
+        const int k_KQ =
+            k_KQ_0 + (nthreads == warp_size ? item_ct1.get_local_id(2) : item_ct1.get_local_id(2) % nthreads);
+        const int ib = k_KQ / QI8_0;
+        const int iqs = k_KQ % QI8_0;
+        int v;
+        // Quants-first groups have a 136-byte stride, and within a group the payload
+        // offset ib*QK8_0 + 4*iqs is always a multiple of 4, so the dword load is
+        // 4-byte aligned. Unlike the canonical 34-byte block_q8_0 rows, this does not
+        // need the 2-byte split copy.
+        ggml_sycl_memcpy_1<sizeof(v), 4>(&v, quants + ib * QK8_0 + 4 * iqs);
+        const sycl::float2 * Q_ds = (const sycl::float2 *) Q_ds_v;
+        const float Q_d = Q_ds[k_KQ_0 / nthreads].x();
+        sum += vec_dot_q8_0_q8_1_impl<float, 1>(
+            &v, &Q_q8[k_KQ_0 / nthreads], scales[ib], Q_d);
+    }
     return sum;
 }
 
@@ -603,7 +701,9 @@ static __dpct_inline__ void dequantize_V_q8_0(const void * __restrict__ vx, void
     const int     iqs = i0 % QK8_0;
 
     static_assert(ne % 2 == 0, "bad ne");
-    int8_t qs[ne];
+    // Same destination-alignment requirement as the quants-first path below: the
+    // 2-byte copy stores through short *, which int8_t[] does not guarantee.
+    alignas(4) int8_t qs[ne];
     ggml_sycl_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
 
 #ifdef GGML_SYCL_F16
@@ -625,6 +725,44 @@ static __dpct_inline__ void dequantize_V_q8_0(const void * __restrict__ vx, void
         }
     } else {
         static_assert(std::is_same_v<T, void>, "unsupported type");
+    }
+}
+
+template <typename T, int ne>
+static __dpct_inline__ void dequantize_V_q8_0_quants_first(
+        const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    const char * group = reinterpret_cast<const char *>(vx);
+    const int8_t * quants = reinterpret_cast<const int8_t *>(group);
+    const sycl::half * scales = reinterpret_cast<const sycl::half *>(group + 4 * QK8_0);
+    const int64_t ib = i0 / QK8_0;
+    const int iqs = i0 % QK8_0;
+    static_assert(ne % 2 == 0, "bad ne");
+    // i0 advances in multiples of V_rows_per_thread (4 for quantized V), so iqs is a
+    // multiple of 4 and the quants-first payload is dword-aligned here. The explicit 4
+    // documents that and fails to compile if ne ever stops being a multiple of it.
+    static_assert(ne % 4 == 0, "quants-first V load assumes dword-aligned runs");
+    // ggml_sycl_memcpy_1 stores through the aligned type, so the destination needs
+    // the same alignment as the source; int8_t[] is only byte-aligned by default.
+    alignas(4) int8_t qs[ne];
+    ggml_sycl_memcpy_1<ne, 4>(qs, quants + ib * QK8_0 + iqs);
+
+#ifdef GGML_SYCL_F16
+    if constexpr (std::is_same<T, sycl::half>::value) {
+        const sycl::half2 d = sycl::half2(scales[ib]);
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            ((sycl::half2 *) dst)[l0 / 2] = d * make_half2(qs[l0], qs[l0 + 1]);
+        }
+    } else
+#endif
+    if constexpr (std::is_same<T, float>::value) {
+        const float d = scales[ib];
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = d * qs[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
     }
 }
 
@@ -918,10 +1056,37 @@ static void flash_attn_combine_results(const float * __restrict__ VKQ_parts,
         VKQ_denominator += KQ_max_scale * meta[l].y();
     }
 
-    dst[tid] = VKQ_numerator / VKQ_denominator;
+    dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
-template <fattn_kernel_t fattn_kernel, int warp_size>
+// Pass the sub-group size and register-file mode as
+// kernel properties via get(properties_tag), in place of the
+// reqd_sub_group_size attribute and the deprecated parallel_for overload.
+template <typename KernelFunc, uint32_t Size, bool UseGrf, bool ForceGrf>
+struct props_kernel {
+    KernelFunc kernel;
+
+    void operator()(sycl::nd_item<3> item) const {
+        kernel(item);
+    }
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        if constexpr (ForceGrf) {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<256>,
+                sycl::ext::oneapi::experimental::sub_group_size<Size> };
+        } else if constexpr (UseGrf) {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size_automatic,
+                sycl::ext::oneapi::experimental::sub_group_size<Size> };
+        } else {
+            return sycl::ext::oneapi::experimental::properties{
+                sycl::ext::oneapi::experimental::sub_group_size<Size> };
+        }
+    }
+};
+
+template <fattn_kernel_t fattn_kernel, int warp_size, bool use_large_grf = false, bool force_large_grf = false>
 static void lauch_kernel(
     dpct::dim3 group_range,
     dpct::dim3 local_range,
@@ -963,25 +1128,31 @@ static void lauch_kernel(
     const int32_t ne33,
     const int32_t nb31,
     const int32_t nb32,
-    const int64_t nb33) {
+    const int64_t nb33,
+    const fattn_bias_indexed bias) {
     GGML_UNUSED(local_mem_size);
+
+    const auto rng = sycl::nd_range<3>(
+        static_cast<sycl::range<3>>(group_range * local_range),
+        static_cast<sycl::range<3>>(local_range));
+
+    const auto kernel = [=](sycl::nd_item<3> item_ct1) {
+        GGML_UNUSED(item_ct1);
+        fattn_kernel(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+                     max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
+                     ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
+                     ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
+                     ne31, ne32, ne33, nb31, nb32, nb33, bias);
+    };
+
     q->submit([&](sycl::handler &cgh) {
-        cgh.parallel_for(
-            sycl::nd_range<3>(
-                static_cast<sycl::range<3>>(group_range * local_range),
-                static_cast<sycl::range<3>>(local_range)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
-                GGML_UNUSED(item_ct1);
-                fattn_kernel(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
-                             max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
-                             ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
-                             ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
-                             ne31, ne32, ne33, nb31, nb32, nb33);
-            });
+        // Only the runtime-gated TILE variant requests 256 registers unconditionally.
+        cgh.parallel_for(rng, props_kernel<decltype(kernel), warp_size, use_large_grf, force_large_grf>{kernel});
     });
 }
 
-template <int DV, int ncols1, int ncols2, fattn_kernel_t fattn_kernel, int warp_size>
+// use_large_grf lets the compiler choose the large register file. Opt in where spilling limits the kernel, not thread occupancy.
+template <int DV, int ncols1, int ncols2, fattn_kernel_t fattn_kernel, int warp_size, bool tile_route, bool use_large_grf = false>
 void launch_fattn(
     ggml_backend_sycl_context & ctx, ggml_tensor * dst, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k) {
@@ -996,6 +1167,9 @@ void launch_fattn(
 
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
+    const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
 
     ggml_tensor * KQV = dst;
 
@@ -1009,13 +1183,38 @@ void launch_fattn(
     GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
 
     ggml_sycl_pool & pool = ctx.pool();
-    ggml_sycl_fattn_kv_buffers & fbuf = ctx.fattn_buffers();
     dpct::queue_ptr  main_stream = ctx.stream();
     const int id  = ggml_sycl_get_device();
     const int nsm = ggml_sycl_info().devices[id].nsm;
 
-    ggml_sycl_fattn_alloc        K_f16(fbuf.K);
-    ggml_sycl_fattn_alloc        V_f16(fbuf.V);
+    // Profiling synchronizes the queue and is intentionally limited to q8 decode.
+    // Also off while the stream is being recorded into a SYCL graph: oneAPI
+    // forbids wait()/wait_and_throw() on a queue in that state.
+    using profile_clock = std::chrono::steady_clock;
+    const bool profile =
+        ggml_sycl_fattn_profile_enabled() &&
+        !ctx.graph_recording &&
+        Q->ne[1] == 1 &&
+        K->type == GGML_TYPE_Q8_0 &&
+        V->type == GGML_TYPE_Q8_0;
+    profile_clock::time_point profile_start;
+    profile_clock::time_point profile_after_conversion;
+    profile_clock::time_point profile_after_stage1;
+    uint64_t profile_conversion_bytes = 0;
+    if (profile) {
+        main_stream->wait_and_throw();
+        profile_start = profile_clock::now();
+        if (need_f16_K) {
+            profile_conversion_bytes +=
+                ggml_nbytes(K) + ggml_nelements(K) * sizeof(sycl::half);
+        }
+        if (need_f16_V && !V_is_K_view) {
+            profile_conversion_bytes +=
+                ggml_nbytes(V) + ggml_nelements(V) * sizeof(sycl::half);
+        }
+    }
+
+    const ggml_sycl_fattn_extra  extra = ggml_sycl_fattn_get_extra(dst);
     ggml_sycl_pool_alloc<int>    KV_max(pool);
     ggml_sycl_pool_alloc<float>  dst_tmp(pool);
     ggml_sycl_pool_alloc<sycl::float2> dst_tmp_meta(pool);
@@ -1034,27 +1233,28 @@ void launch_fattn(
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
-        K_f16.alloc(ggml_nelements(K));
+        GGML_ASSERT(extra.K_buffer_ptr);
+        sycl::half * K_f16_ptr = (sycl::half *) extra.K_buffer_ptr;
         if (ggml_is_contiguously_allocated(K)) {
-            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, dst);
-            to_fp16(K_data, K_f16.ptr, ggml_nelements(K), main_stream);
+            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, K);
+            to_fp16(K_data, K_f16_ptr, ggml_nelements(K), main_stream);
 
             nb11 = nb11 * bs * sizeof(sycl::half) / ts;
             nb12 = nb12 * bs * sizeof(sycl::half) / ts;
             nb13 = nb13 * bs * sizeof(sycl::half) / ts;
         } else {
             GGML_ASSERT(K->nb[0] == ts);
-            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type);
+            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type, K);
             const int64_t s01 = nb11 / ts;
             const int64_t s02 = nb12 / ts;
             const int64_t s03 = nb13 / ts;
-            to_fp16(K_data, K_f16.ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
+            to_fp16(K_data, K_f16_ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
 
             nb11 = K->ne[0] * sizeof(sycl::half);
             nb12 = K->ne[1] * nb11;
             nb13 = K->ne[2] * nb12;
         }
-        K_data = (char *) K_f16.ptr;
+        K_data = (char *) K_f16_ptr;
     }
 
     if (need_f16_V && V->type != GGML_TYPE_F16) {
@@ -1067,29 +1267,34 @@ void launch_fattn(
             const size_t bs = ggml_blck_size(V->type);
             const size_t ts = ggml_type_size(V->type);
 
-            V_f16.alloc(ggml_nelements(V));
+            GGML_ASSERT(extra.V_buffer_ptr);
+            sycl::half * V_f16_ptr = (sycl::half *) extra.V_buffer_ptr;
             if (ggml_is_contiguously_allocated(V)) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, dst);
-                to_fp16(V_data, V_f16.ptr, ggml_nelements(V), main_stream);
-                V_data = (char *) V_f16.ptr;
+                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, V);
+                to_fp16(V_data, V_f16_ptr, ggml_nelements(V), main_stream);
+                V_data = (char *) V_f16_ptr;
 
                 nb21 = nb21 * bs * sizeof(sycl::half) / ts;
                 nb22 = nb22 * bs * sizeof(sycl::half) / ts;
                 nb23 = nb23 * bs * sizeof(sycl::half) / ts;
             } else {
                 GGML_ASSERT(V->nb[0] == ts);
-                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type);
+                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type, V);
                 const int64_t s01 = nb21 / ts;
                 const int64_t s02 = nb22 / ts;
                 const int64_t s03 = nb23 / ts;
-                to_fp16(V_data, V_f16.ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
+                to_fp16(V_data, V_f16_ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
 
                 nb21 = V->ne[0] * sizeof(sycl::half);
                 nb22 = V->ne[1] * nb21;
                 nb23 = V->ne[2] * nb22;
             }
-            V_data = (char *) V_f16.ptr;
+            V_data = (char *) V_f16_ptr;
         }
+    }
+    if (profile) {
+        main_stream->wait_and_throw();
+        profile_after_conversion = profile_clock::now();
     }
 
     const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
@@ -1100,7 +1305,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (!bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
         const int s33 = mask->nb[3] / sizeof(sycl::half2);
 
@@ -1134,8 +1339,17 @@ void launch_fattn(
 
     const dpct::dim3 block_dim(warp_size, nwarps, 1);
 
-    // Max. number of active blocks limited by occupancy.
+    // 256 GRF for tile launches with more than one query row (fattn-grf.hpp); the device
+    // check runs last so its one-time warning only fires when a launch asked for it.
+    const bool large_grf = ggml_sycl_fa_large_grf_wanted(ggml_sycl_fa_large_grf_mode(), tile_route, Q->ne[1]) &&
+                           ggml_sycl_fa_large_grf_supported(id);
+
+    // Max. number of active blocks limited by occupancy; a 256-GRF kernel gets half the
+    // thread slots per Xe-core (an explicit GGML_SYCL_MAX_WG_PER_CU is kept as set).
     int max_blocks_per_sm = ggml_sycl_info().devices[id].max_wg_per_cu;
+    if (large_grf) {
+        max_blocks_per_sm = ggml_sycl_fa_large_grf_max_wg_per_cu(max_blocks_per_sm);
+    }
     int parallel_blocks = max_blocks_per_sm;
     dpct::dim3 blocks_num;
     if (stream_k) {
@@ -1154,17 +1368,30 @@ void launch_fattn(
     } else {
         const int ntiles_KQ = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
 
+        // Split-K is a way to manufacture parallelism when the tile count alone
+        // cannot fill the device; it is not free. Every extra split multiplies the
+        // dst_tmp scratch and widens the combine reduction over every output
+        // element. So start at one split and let the efficiency search below grow
+        // it only while the machine is still underfilled, bounded by occupancy.
+        //
+        // Starting at max_blocks_per_sm instead makes it a floor rather than a
+        // cap. That is harmless while the value is 2, but once it reflects real
+        // occupancy it forces splits onto work that never needed them: prefill has
+        // ntiles_total = 4096 against a 512 blocks_per_wave and is already
+        // saturated, yet it was measured launching 4x the blocks and regressing
+        // 15.08% (f16 pp512) and 3.48% (q8_0 pp512) at depth 0.
+        parallel_blocks = 1;
+
         // parallel_blocks must not be larger than what the tensor size allows:
-        parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
-        // todo fix the hard code change
-        // parallel_blocks = ntiles_KQ;
+        const int max_parallel_blocks = std::min(max_blocks_per_sm, ntiles_KQ);
+        parallel_blocks = std::min(parallel_blocks, max_parallel_blocks);
 
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
-        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KQ; ++parallel_blocks_test) {
+        for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= max_parallel_blocks; ++parallel_blocks_test) {
             const int nblocks_total = ntiles_total * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
@@ -1191,6 +1418,26 @@ void launch_fattn(
         }
     }
 
+    // Launch geometry is a pure function of device properties and tensor shapes, so
+    // unlike the timing profile above it needs no queue synchronization and is not
+    // restricted to q8 decode. Recording it for every route is what makes the VEC and
+    // TILE grids directly comparable.
+    if (ggml_sycl_fattn_profile_enabled()) {
+        ggml_sycl_fattn_profile_record_geometry(
+            tile_route,
+            Q->ne[1] == 1,
+            ggml_type_name(K->type),
+            (uint64_t) parallel_blocks,
+            (uint64_t) ntiles_total,
+            (uint64_t) blocks_num.x * blocks_num.y * blocks_num.z,
+            (uint64_t) blocks_num.x * blocks_num.y * blocks_num.z *
+                block_dim.x * block_dim.y * block_dim.z,
+            (uint64_t) max_blocks_per_sm,  // effective: halved for 256-GRF launches
+            (uint64_t) nsm,
+            (uint64_t) stream_k,
+            (uint64_t) (large_grf ? 256 : 128));
+    }
+
     float scale         = 1.0f;
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
@@ -1214,15 +1461,35 @@ void launch_fattn(
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
-    lauch_kernel<fattn_kernel, warp_size>(
+    auto launch = lauch_kernel<fattn_kernel, warp_size, use_large_grf>;
+#if GGML_SYCL_FA_LARGE_GRF_VARIANTS
+    if constexpr (tile_route) {
+        if (large_grf) {
+            launch = lauch_kernel<fattn_kernel, warp_size, false, true>;
+        }
+    }
+#else
+    GGML_ASSERT(!large_grf);
+#endif
+    launch(
         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
         K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
-        mask ? mask->nb[3] : 0);
+        mask ? mask->nb[3] : 0,
+        fattn_bias_indexed{
+            bias_indexed ? (const float   *) bias->data : nullptr,
+            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+            bias_indexed ? bias->ne[0] : 0,
+            bias_indexed ? bias_idxs->ne[0] : 0,
+            bias_indexed ? bias->ne[0] * bias->ne[1] : 0});
     SYCL_CHECK(0);
+    if (profile) {
+        main_stream->wait_and_throw();
+        profile_after_stage1 = profile_clock::now();
+    }
 
     if (stream_k) {
         if (ntiles_total % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
@@ -1268,4 +1535,35 @@ void launch_fattn(
         });
     }
     SYCL_CHECK(0);
+    if (profile) {
+        main_stream->wait_and_throw();
+        const profile_clock::time_point profile_after_combine = profile_clock::now();
+        // Bytes beyond one packed KV read quantify GQA duplication without KV-head sharing.
+        const uint64_t packed_kv_bytes = ggml_nbytes(K) + ggml_nbytes(V);
+        const bool quants_first =
+            ggml_sycl_tensor_is_kv_q8_quants_first(K) ||
+            ggml_sycl_tensor_is_kv_q8_quants_first(V);
+        ggml_sycl_fattn_profile_record(
+            tile_route,
+            quants_first,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                profile_after_conversion - profile_start).count(),
+            profile_conversion_bytes,
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                profile_after_stage1 - profile_after_conversion).count(),
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                profile_after_combine - profile_after_stage1).count(),
+            gqa_ratio,
+            packed_kv_bytes * (gqa_ratio - 1),
+            // Launch geometry: blocks_total and work_items_total are the realized
+            // grid for both the stream-k and split-k paths, so they can be compared
+            // directly against device residency.
+            (uint64_t) parallel_blocks,
+            (uint64_t) ntiles_total,
+            (uint64_t) blocks_num.x * blocks_num.y * blocks_num.z,
+            (uint64_t) blocks_num.x * blocks_num.y * blocks_num.z *
+                block_dim.x * block_dim.y * block_dim.z,
+            (uint64_t) max_blocks_per_sm,  // effective: halved for 256-GRF launches
+            (uint64_t) nsm);
+    }
 }

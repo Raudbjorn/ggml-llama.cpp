@@ -62,9 +62,12 @@ static int set_innerq_env(const char * value) {
 #if defined(_WIN32)
     return _putenv_s("LLAMA_ENABLE_INNERQ", value != nullptr ? value : "");
 #else
-    return value != nullptr
-        ? setenv("LLAMA_ENABLE_INNERQ", value, 1)
-        : unsetenv("LLAMA_ENABLE_INNERQ");
+    if (value != nullptr) {
+        return setenv("LLAMA_ENABLE_INNERQ", value, 1);
+    }
+    // POSIX requires unsetenv() to return int; capture it explicitly so
+    // call sites that treat nonzero as failure see the real status.
+    return unsetenv("LLAMA_ENABLE_INNERQ");
 #endif
 }
 
@@ -84,6 +87,28 @@ static std::vector<char> quantize_host(ggml_type type, const std::vector<float> 
     std::vector<char> dst(ggml_row_size(type, n_per_row) * nrows);
     ggml_quantize_chunk(type, src.data(), dst.data(), 0, nrows, n_per_row, nullptr);
     return dst;
+}
+
+static void q8_kv_quants_first_host(std::vector<char> & data) {
+    constexpr size_t blocks_per_group = 4;
+    constexpr size_t quants_per_block = 32;
+    constexpr size_t block_bytes = sizeof(ggml_fp16_t) + quants_per_block;
+    constexpr size_t group_bytes = blocks_per_group * block_bytes;
+    GGML_ASSERT(data.size() % group_bytes == 0);
+    for (size_t offset = 0; offset < data.size(); offset += group_bytes) {
+        char canonical[group_bytes];
+        memcpy(canonical, data.data() + offset, group_bytes);
+        for (size_t block = 0; block < blocks_per_group; ++block) {
+            memcpy(
+                data.data() + offset + block * quants_per_block,
+                canonical + block * block_bytes + sizeof(ggml_fp16_t),
+                quants_per_block);
+            memcpy(
+                data.data() + offset + blocks_per_group * quants_per_block + block * sizeof(ggml_fp16_t),
+                canonical + block * block_bytes,
+                sizeof(ggml_fp16_t));
+        }
+    }
 }
 
 struct err_stats {
@@ -177,7 +202,7 @@ static std::vector<float> run_on_backend(
         ggml_backend_t backend,
         const std::function<ggml_tensor *(ggml_context *)> & build,
         const std::function<void(ggml_context *)> & set_inputs,
-        bool * supported) {
+        bool * supported, bool require_mkl = false) {
 
     ggml_init_params p = {
         /* .mem_size   = */ ggml_tensor_overhead() * 64 + ggml_graph_overhead() + (1u << 20),
@@ -187,6 +212,13 @@ static std::vector<float> run_on_backend(
     ggml_context * ctx = ggml_init(p);
 
     ggml_tensor * out = build(ctx);
+
+    // main() initializes SYCL device 0; check the same selector used by dispatch.
+    if (require_mkl && !ggml_backend_sycl_flash_attn_ext_uses_mkl(0, out)) {
+        printf("  [FAIL] flash attention probe required MKL but selected another route\n");
+        ggml_free(ctx);
+        return {};
+    }
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
@@ -334,6 +366,132 @@ static void probe_dequant(ggml_backend_t cpu, ggml_backend_t sycl,
     probe(label, cpu, sycl, build, set_inputs);
 }
 
+static void probe_q8_quants_first_copy_view(ggml_backend_t sycl) {
+    constexpr int64_t storage_width = 256;
+    constexpr int64_t copy_width = 128;
+    constexpr int64_t rows = 2;
+
+    auto src_f32 = gen_normal(storage_width * rows, 0xC0FFEEu);
+    auto canonical = quantize_host(GGML_TYPE_Q8_0, src_f32, storage_width, rows);
+    std::vector<float> dequantized(storage_width * rows);
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(
+        canonical.data(), dequantized.data(), dequantized.size());
+
+    std::vector<float> expected(copy_width * rows);
+    for (int64_t row = 0; row < rows; ++row) {
+        memcpy(
+            expected.data() + row * copy_width,
+            dequantized.data() + row * storage_width,
+            copy_width * sizeof(float));
+    }
+
+    auto quants_first = canonical;
+    q8_kv_quants_first_host(quants_first);
+    std::vector<char> dst_initial(quants_first.size(), 0);
+
+    auto build = [=](ggml_context * ctx) -> ggml_tensor * {
+        ggml_tensor * src_base = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, storage_width, rows);
+        src_base->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        ggml_set_name(src_base, "q8_copy_src");
+        ggml_tensor * dst_base = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, storage_width, rows);
+        dst_base->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        ggml_set_name(dst_base, "q8_copy_dst");
+
+        ggml_tensor * src = ggml_view_2d(ctx, src_base, copy_width, rows, src_base->nb[1], 0);
+        ggml_tensor * dst = ggml_view_2d(ctx, dst_base, copy_width, rows, dst_base->nb[1], 0);
+        ggml_tensor * copied = ggml_cpy(ctx, src, dst);
+        ggml_tensor * out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, copy_width, rows);
+        return ggml_cpy(ctx, copied, out);
+    };
+    auto set_inputs = [=](ggml_context * ctx) {
+        ggml_tensor * src = ggml_get_tensor(ctx, "q8_copy_src");
+        ggml_tensor * dst = ggml_get_tensor(ctx, "q8_copy_dst");
+        ggml_backend_tensor_set(src, quants_first.data(), 0, quants_first.size());
+        ggml_backend_tensor_set(dst, dst_initial.data(), 0, dst_initial.size());
+    };
+
+    bool supported = true;
+    const std::vector<float> test = run_on_backend(sycl, build, set_inputs, &supported);
+    if (!supported || test.size() != expected.size()) {
+        printf("  [FAIL] %-28s unavailable or size mismatch\n", "cpy q8_0 quants-first view");
+        g_failures++;
+        return;
+    }
+    verdict("cpy q8_0 quants-first view", compare(test, expected), Tol::STD, Exp::GATE);
+}
+// (2c) Q8_0 layout-aware CPY probes. The CPU backend deliberately rejects
+// fork-local quants-first tensors, so use canonical host dequantization as the
+// oracle and exercise each layout combination on SYCL.
+static void probe_q8_0_layout_copy(
+        ggml_backend_t sycl, bool src_quants_first, bool dst_quants_first,
+        const char * label) {
+    constexpr int64_t storage_width = 256;
+    constexpr int64_t copy_width = 128;
+    constexpr int64_t rows = 2;
+
+    auto src_f32 = gen_normal(storage_width * rows, 0xDEADC0DEU);
+    auto canonical = quantize_host(
+        GGML_TYPE_Q8_0, src_f32, storage_width, rows);
+    std::vector<float> dequantized(storage_width * rows);
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(
+        canonical.data(), dequantized.data(), dequantized.size());
+    std::vector<float> expected(copy_width * rows);
+    for (int64_t row = 0; row < rows; ++row) {
+        memcpy(
+            expected.data() + row * copy_width,
+            dequantized.data() + row * storage_width,
+            copy_width * sizeof(float));
+    }
+
+    auto source_bytes = canonical;
+    if (src_quants_first) {
+        q8_kv_quants_first_host(source_bytes);
+    }
+    std::vector<char> destination_bytes(canonical.size(), 0);
+
+    auto build = [=](ggml_context * ctx) -> ggml_tensor * {
+        ggml_tensor * src_base = ggml_new_tensor_2d(
+            ctx, GGML_TYPE_Q8_0, storage_width, rows);
+        ggml_tensor * dst_base = ggml_new_tensor_2d(
+            ctx, GGML_TYPE_Q8_0, storage_width, rows);
+        if (src_quants_first) {
+            src_base->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        }
+        if (dst_quants_first) {
+            dst_base->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        }
+        ggml_set_name(src_base, "q8_layout_copy_src");
+        ggml_set_name(dst_base, "q8_layout_copy_dst");
+
+        ggml_tensor * src = ggml_view_2d(
+            ctx, src_base, copy_width, rows, src_base->nb[1], 0);
+        ggml_tensor * dst = ggml_view_2d(
+            ctx, dst_base, copy_width, rows, dst_base->nb[1], 0);
+        ggml_tensor * copied = ggml_cpy(ctx, src, dst);
+        ggml_tensor * out = ggml_new_tensor_2d(
+            ctx, GGML_TYPE_F32, copy_width, rows);
+        return ggml_cpy(ctx, copied, out);
+    };
+    auto set_inputs = [=](ggml_context * ctx) {
+        ggml_backend_tensor_set(
+            ggml_get_tensor(ctx, "q8_layout_copy_src"),
+            source_bytes.data(), 0, source_bytes.size());
+        ggml_backend_tensor_set(
+            ggml_get_tensor(ctx, "q8_layout_copy_dst"),
+            destination_bytes.data(), 0, destination_bytes.size());
+    };
+
+    bool supported = true;
+    const std::vector<float> test = run_on_backend(
+        sycl, build, set_inputs, &supported);
+    if (!supported || test.size() != expected.size()) {
+        printf("  [FAIL] %-28s unavailable or size mismatch\n", label);
+        g_failures++;
+        return;
+    }
+    verdict(label, compare(test, expected), Tol::STD, Exp::GATE);
+}
+
 // (2b) SET_ROWS turbo quantize-store path: F32 -> turbo write, on-device.
 // probe_dequant (above) only exercises CPY reading pre-quantized bytes; it
 // never runs the GPU's own quantize kernel (k_set_rows_turbo_generic in
@@ -446,8 +604,8 @@ static void probe_mul_mat(ggml_backend_t cpu, ggml_backend_t sycl,
 // (4) The actual KV-cache path: flash attention with quantized/turbo K/V.
 //
 // `force` controls how the SYCL run treats the supports_op() check:
-//   force=true  (f16/q8_0): bypass the check and exercise the kernel directly.
-//               These KV types are genuinely supported, so forcing == running.
+//   force=true  (q8_0):     bypass the check and exercise the kernel directly.
+//               q8_0 KV is genuinely supported, so forcing == running (the f16 baseline uses probe_fa_f16).
 //   force=false (turbo):    CONSULT ggml_sycl_flash_attn_ext_supported. The
 //               chain accepts turbo KV for D=128 (routes to VEC, see fattn.cpp)
 //               but the VEC turbo kernel is fragile on the A770 -- a buggy
@@ -464,8 +622,11 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
                             ggml_type kv_type, const char * name,
                             int64_t d, int64_t n_q, const char * path,
                             Exp exp, bool force,
-                            int64_t nh_q = 1, int64_t nh_kv = 1) {
-    const int64_t n_kv = 256;   // cached tokens (multiple of FATTN_KQ_STRIDE)
+                            int64_t nh_q = 1, int64_t nh_kv = 1,
+                            int64_t n_kv = 256, int q8_layout = -1) {
+    // q8_layout: -1 follows the runtime default, 0 is canonical, 1 is quants-first.
+    // n_kv = cached tokens (multiple of FATTN_KQ_STRIDE). 256 keeps the TILE/VEC
+    // routes; n_kv >= 1024 with n_q >= 32 and GQA reaches the MKL GEMM route.
     // nh_q = number of Q heads; nh_kv = number of K/V heads (GQA: nh_kv <= nh_q, nh_q % nh_kv == 0).
     // The harness historically used nh_q == nh_kv == 1 (single-head, no GQA). Real models use
     // GQA ratios (4:1 llama/mistral, 8:1 Qwen3-Coder-30B-A3B); see probe driver for the
@@ -486,6 +647,18 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
     // Turbo copies for the kernel under test.
     auto k_q = quantize_host(kv_type, k_f32, d, n_kv * nh_kv);
     auto v_q = quantize_host(kv_type, v_f32, d, n_kv * nh_kv);
+    // Mirror the runtime default in llama_kv_cache: quants-first is on unless the
+    // env var explicitly opts out with 0. Keeping the old opt-in test here would
+    // leave the shipped default layout unexercised by the correctness gate.
+    const char * quants_first_env = getenv("GGML_SYCL_Q8_KV_QUANTS_FIRST");
+    const bool quants_first_opted_out = quants_first_env != nullptr && quants_first_env[0] == '0';
+    const bool q8_quants_first =
+        kv_type == GGML_TYPE_Q8_0 && d == 128 &&
+        (q8_layout < 0 ? !quants_first_opted_out : q8_layout != 0);
+    if (q8_quants_first) {
+        q8_kv_quants_first_host(k_q);
+        q8_kv_quants_first_host(v_q);
+    }
 
     std::vector<ggml_fp16_t> mask(n_kv * n_q_pad, ggml_fp32_to_fp16(0.0f));
     const float scale = 1.0f / std::sqrt((float) d);
@@ -497,9 +670,13 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_set_name(k, "k");
         ggml_tensor * v = ggml_new_tensor_4d(ctx, kvt, d, n_kv, nh_kv, 1);
         ggml_set_name(v, "v");
+        if (q8_quants_first && kvt == GGML_TYPE_Q8_0) {
+            k->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+            v->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        }
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q_pad, 1, 1);
         ggml_set_name(m, "m");
-        const bool turbo = (kvt == GGML_TYPE_TURBO2_0 || kvt == GGML_TYPE_TURBO3_0 || kvt == GGML_TYPE_TURBO4_0);
+        const bool turbo = ggml_type_is_turbo(kvt);
         // InnerQ scale_inv: matches llama-graph.cpp / llama-kv-cache.cpp
         // production value (1D F32, 128 floats, all-1.0 at init). Passing
         // nullptr takes a different ggml_turbo_wht kernel path ("NULL = no
@@ -521,16 +698,20 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
         return o;
     };
 
-    char label[80];
+    char label[256];
+    const char * layout = q8_quants_first ? " quants-first" : "";
+    char kvlen[32] = "";
+    if (n_kv != 256) {
+        snprintf(kvlen, sizeof(kvlen), " nkv=%d", (int) n_kv);
+    }
     if (nh_q == nh_kv) {
-        snprintf(label, sizeof(label), "flash_attn %s d=%d [%s nq=%d]", name, (int) d, path, (int) n_q);
+        snprintf(label, sizeof(label), "flash_attn %s%s d=%d [%s nq=%d%s]", name, layout, (int) d, path, (int) n_q, kvlen);
     } else {
-        snprintf(label, sizeof(label), "flash_attn %s d=%d [%s nq=%d GQA %d:%d]",
-                 name, (int) d, path, (int) n_q, (int) nh_q, (int) nh_kv);
+        snprintf(label, sizeof(label), "flash_attn %s%s d=%d [%s nq=%d GQA %d:%d%s]",
+                 name, layout, (int) d, path, (int) n_q, (int) nh_q, (int) nh_kv, kvlen);
     }
 
-    const bool turbo_kv = kv_type == GGML_TYPE_TURBO2_0 || kv_type == GGML_TYPE_TURBO3_0 ||
-                          kv_type == GGML_TYPE_TURBO4_0;
+    const bool turbo_kv = ggml_type_is_turbo(kv_type);
     if (turbo_kv && !turbo_fa_enabled()) {
         skip(label, "turbo FA gated off; set LLAMA_TEST_TURBO_FA=1 to probe");
         return;
@@ -552,7 +733,7 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
         }, &cpu_ok);
     if (!cpu_ok) { skip(label, "CPU lacks F16 FA reference"); return; }
 
-    // Test: K/V on SYCL. force=true bypasses supports_op (f16/q8_0 are
+    // Test: K/V on SYCL. force=true bypasses supports_op (q8_0 is
     // supported); for turbo (force=false) we let the chain decide and SKIP
     // if any node is unsupported -- never force past a veto on the A770.
     bool sok = true;
@@ -567,7 +748,7 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), k_q.data(), 0, k_q.size());
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), v_q.data(), 0, v_q.size());
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
-        }, force ? nullptr : &sok);
+        }, force ? nullptr : &sok, strcmp(path, "mkl") == 0);
     if (!force && !sok) { skip(label, "SYCL reports turbo FA unsupported for this D/n_q/head combo"); return; }
 
     if (test.size() != ref.size() || ref.empty()) {
@@ -630,7 +811,7 @@ static void probe_attn_noflash(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_set_name(k, "k");
         ggml_tensor * v = ggml_new_tensor_3d(ctx, kvt, d, n_kv, nh_kv);
         ggml_set_name(v, "v");
-        const bool turbo = (kvt == GGML_TYPE_TURBO2_0 || kvt == GGML_TYPE_TURBO3_0 || kvt == GGML_TYPE_TURBO4_0);
+        const bool turbo = ggml_type_is_turbo(kvt);
         // InnerQ scale_inv: matches production (1D F32, 128 floats, all-1.0 at
         // init). Passing nullptr takes a different ggml_turbo_wht kernel path
         // ("NULL = no scaling" in ggml.c); pass a matching tensor so the probe
@@ -640,7 +821,7 @@ static void probe_attn_noflash(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * qq = turbo ? ggml_turbo_wht(ctx, q, 0, 0, innerq_scale) : q;
         // mirrors build_attn_mha's non-FA branch: kq = mul_mat(k, q); softmax; kqv = mul_mat(v_transposed, kq)
         ggml_tensor * kq = ggml_mul_mat(ctx, k, qq);
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(kq, GGML_PREC_F32));
         kq = ggml_soft_max_ext(ctx, kq, nullptr, scale, 0.0f);
         // Mirror build_attn_mha's FIXED !v_trans branch: block-quantized V
         // cannot be transposed post-hoc, so quantized V is dequantized to F32
@@ -698,9 +879,11 @@ static void probe_attn_noflash(ggml_backend_t cpu, ggml_backend_t sycl,
 // (not just turbo); if it passes, only the turbo FA fusion is broken.
 static void probe_fa_f16(ggml_backend_t cpu, ggml_backend_t sycl,
                          int64_t d, int64_t n_q, const char * path,
-                         int64_t nh_q = 1, int64_t nh_kv = 1) {
+                         int64_t nh_q = 1, int64_t nh_kv = 1,
+                         int64_t n_kv = 256) {
     // GQA: see probe_flash_attn for rationale. Default (1, 1) keeps single-head baseline.
-    const int64_t n_kv = 256, pad = 64;
+    // n_kv: see probe_flash_attn; >= 1024 with n_q >= 32 and GQA reaches the MKL route.
+    const int64_t pad = 64;
     const int64_t n_q_pad = ((n_q + pad - 1) / pad) * pad;
 
     auto q_f32 = gen_normal(d * n_q * nh_q, 0xF16Au);
@@ -726,18 +909,22 @@ static void probe_fa_f16(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
     };
 
-    char label[80];
+    char label[128];
+    char kvlen[32] = "";
+    if (n_kv != 256) {
+        snprintf(kvlen, sizeof(kvlen), " nkv=%d", (int) n_kv);
+    }
     if (nh_q == nh_kv) {
-        snprintf(label, sizeof(label), "flash_attn f16 d=%d [%s nq=%d]", (int) d, path, (int) n_q);
+        snprintf(label, sizeof(label), "flash_attn f16 d=%d [%s nq=%d%s]", (int) d, path, (int) n_q, kvlen);
     } else {
-        snprintf(label, sizeof(label), "flash_attn f16 d=%d [%s nq=%d GQA %d:%d]",
-                 (int) d, path, (int) n_q, (int) nh_q, (int) nh_kv);
+        snprintf(label, sizeof(label), "flash_attn f16 d=%d [%s nq=%d GQA %d:%d%s]",
+                 (int) d, path, (int) n_q, (int) nh_q, (int) nh_kv, kvlen);
     }
 
     bool cok = true, sok = true;
     auto ref = run_on_backend(cpu, build, set, &cok);
     if (!cok) { skip(label, "CPU lacks f16 FA"); return; }
-    auto test = run_on_backend(sycl, build, set, &sok);
+    auto test = run_on_backend(sycl, build, set, &sok, strcmp(path, "mkl") == 0);
     if (!sok) { skip(label, "SYCL reports f16 FA unsupported"); return; }
     if (test.size() != ref.size() || ref.empty()) {
         printf("  [FAIL] %-28s size mismatch\n", label); g_failures++; return;
@@ -819,6 +1006,16 @@ int main() {
         probe_dequant(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", K);
     }
 
+    printf("\n[2a] non-contiguous q8_0 quants-first copy\n");
+    probe_q8_quants_first_copy_view(sycl);
+    printf("\n[2c] Q8_0 layout-aware non-contiguous CPY - GATE\n"); // GATE
+    probe_q8_0_layout_copy(
+        sycl, false, true, "cpy q8 canonical->quants-first");
+    probe_q8_0_layout_copy(
+        sycl, true, false, "cpy q8 quants-first->canonical");
+    probe_q8_0_layout_copy(
+        sycl, true, true, "cpy q8 quants-first->quants-first");
+
     printf("\n[2b] SET_ROWS quantize-store (F32 -> turbo write, on-device)\n"); // GATE
     for (int64_t K : {128, 256}) {
         probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO2_0, "turbo2_0", K, 16);
@@ -874,6 +1071,19 @@ int main() {
         const int64_t gqa_kv = 1;
         probe_fa_f16(cpu, sycl, 128, 8, "tile", gqa_q, gqa_kv);
         probe_flash_attn(cpu, sycl, GGML_TYPE_Q8_0, "q8_0", 128, 8, "tile", Exp::GATE, /*force=*/true, gqa_q, gqa_kv);
+    }
+
+    // [4c] FA MKL prefill. fattn.cpp routes to the oneMKL GEMM kernel only for
+    // n_q >= 32 with n_kv >= 1024, GQA and a mask, so [4]/[4b] (n_kv=256) never
+    // reach it. Llama-3.1-8B with q8_0/q8_0 KV went NaN past ctx 512 because
+    // that route decoded quants-first rows as canonical q8_0 (2026-09-05).
+    // Check MKL selection and both KV layouts regardless of the runtime default.
+    printf("\n[4c] flash attention MKL prefill (d=128, n_q=64, GQA 4:1, n_kv>=1024) - GATE, f16 + q8_0\n");
+    for (int64_t n_kv : {1024, 2048}) {
+        probe_fa_f16(cpu, sycl, 128, 64, "mkl", 4, 1, n_kv);
+        for (int q8_layout : {0, 1}) {
+            probe_flash_attn(cpu, sycl, GGML_TYPE_Q8_0, "q8_0", 128, 64, "mkl", Exp::GATE, /*force=*/true, 4, 1, n_kv, q8_layout);
+        }
     }
 
     // Turbo FA on SYCL is opt-in on this fork: the supports_op chain in fattn.cpp
@@ -1187,13 +1397,8 @@ int main() {
         // --- Case 5: null out_scales. Must return without writes / segfault. ---
         {
             std::vector<float> probe_one(1 * 128, 0.25f);
-            float sentinel = -42.0f;
             ggml_innerq_compute_k_squared_profile(probe_one.data(), 1, 128, nullptr);
-            if (sentinel != -42.0f) {
-                printf("   [8b] FAIL: null out_scales corrupted stack (sentinel = %f)\n",
-                       (double) sentinel);
-                ++k2_failures;
-            }
+            // Reaching here without a crash is the contract.
         }
         // --- Case 6: null probe, valid out_scales, n_probe=1. Expect all 1.0f. ---
         {
@@ -1306,13 +1511,8 @@ int main() {
             // Test 4: null out_scales on SYCL wrapper. Must not crash.
             {
                 std::vector<float> probe_one(1 * 128, 0.25f);
-                float sentinel_sycl = -42.0f;
                 ggml_innerq_compute_k_squared_profile_sycl(probe_one.data(), 1, 128, nullptr);
-                if (sentinel_sycl != -42.0f) {
-                    printf("   [8c] FAIL: sycl null out_scales corrupted stack (sentinel = %f)\n",
-                           (double) sentinel_sycl);
-                    ++k3_failures;
-                }
+                // Reaching here without a crash is the contract.
             }
             // Test 5: null probe on SYCL wrapper, valid out_scales, n_probe=1.
             {
@@ -1389,6 +1589,22 @@ int main() {
                     // not a regression catcher.
     } else {
         printf("\n[8] InnerQ FA - SKIPPED (set LLAMA_TEST_INNERQ=1 to opt in; default OFF per P3.2 section 5 default-state)\n");
+    }
+
+    // Recreate pool owners in one process so virtual ranges are released before reuse.
+    printf("\n[9] backend pool teardown and reuse\n");
+    ggml_backend_free(sycl);
+    sycl = nullptr;
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        sycl = ggml_backend_sycl_init(0);
+        if (!sycl) {
+            printf("  [FAIL] pool reuse backend initialization\n");
+            g_failures++;
+            break;
+        }
+        probe_mul_mat(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0 pool reuse", 128, 64);
+        ggml_backend_free(sycl);
+        sycl = nullptr;
     }
 
     printf("\n== summary: %d GATE-FAIL, %d XPASS (promote to GATE!), %d xfail (expected-broken), %d SKIP ==\n",

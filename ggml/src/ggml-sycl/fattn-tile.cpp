@@ -12,16 +12,10 @@ void ggml_sycl_flash_attn_ext_tile(ggml_backend_sycl_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    const int type_K = K->type;
-
     switch (K->ne[0]) {
         case  40: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
-            if (type_K != GGML_TYPE_F16) {
-                 GGML_ABORT("TurboQuant not supported for head size 40");
-            } else {
-                 ggml_sycl_flash_attn_ext_tile_case< 40,  40, GGML_TYPE_F16>(ctx, dst);
-            }
+            ggml_sycl_flash_attn_ext_tile_case< 40,  40, GGML_TYPE_F16>(ctx, dst);
         } break;
         case  64: {
             GGML_ASSERT(V->ne[0] == K->ne[0]);
@@ -61,6 +55,6 @@ void ggml_sycl_flash_attn_ext_tile(ggml_backend_sycl_context & ctx, ggml_tensor 
         } break;
         default: {
             GGML_ABORT("Unsupported head size");
-        } break;
+        }
     }
 }
