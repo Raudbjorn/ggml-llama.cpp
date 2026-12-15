@@ -481,7 +481,8 @@ class CliTests(unittest.TestCase):
 
     def test_invalid_arguments(self) -> None:
         for argv in (["--budgets", "0"], ["--budgets", "1.5"], ["--budgets", "x"], ["--reelect", "0"], ["--hot-uses", "-1"],
-                     ["--inserts-per-plan", "0"], ["--inserts-per-plan", "1025"], ["--max-batch", "0"],
+                     ["--inserts-per-plan", "0"], ["--inserts-per-plan", "1025"], ["--queue-mb", "0"],
+                     ["--queue-mb", "1048577"], ["--max-batch", "0"],
                      ["--max-batch", "9"]):
             with self.subTest(argv=argv):
                 code, _, _ = run([self.trace, *argv])
@@ -633,6 +634,20 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
         self.assertEqual(line.split("|")[1].split()[1:3], ["50.0%", "0.00"], out)
+
+    def test_dynamic_fills_at_most_the_queue_bytes(self) -> None:
+        # both providers fill at most min(inserts_per_plan, queue bytes / expert size) per plan: with
+        # 128 MiB expert tensors the 512 MiB default queue allows 4 of the 8 misses, so the second of
+        # two identical 8-expert steps hits 4 (25.0%); a 1024 MiB queue allows all 8 (50.0%)
+        head = HEADER.format(sid="q").replace("n_expert=4", "n_expert=128")
+        text = head + f"# expert_tensors=0:q8_0/{128 << 20}\n" + "".join(
+            f"{s},0," + ",".join(str(e) for e in range(8)) + "\n" for s in range(2))
+        path = write(self.tmp.name, "q.csv", text)
+        for argv, want in (([], "25.0%"), (["--queue-mb", "1024"], "50.0%")):
+            code, out, err = run([path, "--budgets", "0.0625", *argv])
+            self.assertEqual(code, 0, err)
+            line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
+            self.assertEqual(line.split("|")[1].split()[1], want, argv)
 
     def test_dynamic_bypasses_plans_over_64_ids(self) -> None:
         # both providers refuse a plan of more than 64 ids before they create or touch a pool: ten

@@ -179,9 +179,10 @@ not created (models with fewer than 64 experts get no dynamic hits), the
 order is LRU, units with more than `--hot-uses` uses are evicted only when every
 unit is hot, and like the provider each plan fills at most `--inserts-per-plan`
 misses (default 8, as `GGML_CUDA_MOE_CACHE_INSERTS`) and never evicts a unit it
-hit or filled; the other misses run on the CPU and are not inserted. The provider also caps fills
-at `GGML_CUDA_MOE_CACHE_QUEUE_MB / expert size`, which the simulator does not
-model (with the 512 MiB default it binds only above 64 MiB per expert tensor).
+hit or filled; the other misses run on the CPU and are not inserted. Like the providers, a
+plan also fills at most `--queue-mb / expert size` experts (default 512, as
+`GGML_CUDA_MOE_CACHE_QUEUE_MB`; it binds above 64 MiB per expert tensor). That needs the
+expert sizes of the `# expert_tensors=` lines; an older trace is replayed without it.
 The replay assumes the provider takes every MoE layer. It does not: expert tensors
 below its minimum (`GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`; the provider logs the value
 in use as `min-expert=`) and unsupported weight types stay on the CPU. The

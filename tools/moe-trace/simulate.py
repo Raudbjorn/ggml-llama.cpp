@@ -18,7 +18,8 @@ Per-layer policies use S slots per MoE layer (S = budget x n_expert):
 
 The dynamic policy models the --moe-cache provider: LRU order, and resident
 units with more than --hot-uses uses evicted only when every unit is hot. Each
-plan fills at most --inserts-per-plan misses and never evicts a unit it hit or
+plan fills at most --inserts-per-plan misses (and, with the '# expert_tensors='
+lines, at most --queue-mb MiB of experts) and never evicts a unit it hit or
 filled; its other misses stay on the CPU. With the trace's '# expert_tensors='
 lines, every expert tensor of a layer is its own plan on the pool of its weight
 type and expert size, so gate, up and down of one type compete for one pool;
@@ -462,6 +463,7 @@ def sim_reelect(trace: Trace, slots: int, interval: int, n_steps: int, alpha: fl
 
 
 PROVIDER_INSERTS_PER_PLAN = 8  # GGML_CUDA_MOE_CACHE_INSERTS default, ggml-moe-cache-common.h
+PROVIDER_QUEUE_MB = 512        # GGML_CUDA_MOE_CACHE_QUEUE_MB default: a plan fills at most this many MiB
 PROVIDER_POOL_SLOTS_MIN = 64   # moe_cache_pool_slots_min, ggml-moe-cache-common.h: a smaller pool is not created
 PROVIDER_MAX_BATCH = 8         # moe_cache_batch_max, ggml-moe-cache-common.h: a plan of more tokens bypasses the cache
 PROVIDER_PLAN_ROWS_MAX = 64    # moe_cache_node_rows_max and the CPU's MOE_CACHE_MAX_TOPK: ids (tokens x experts) per plan
@@ -587,10 +589,11 @@ def dynamic_pools(tensors: dict[int, list[tuple[str, int]]], layers: Iterable[in
 def sim_dynamic_tensors(events: list[list[tuple[int, Step]]], tensors: dict[int, list[tuple[str, int]]],
                         pools: dict[tuple[str, int], int], hot_uses: int,
                         inserts_per_plan: int = PROVIDER_INSERTS_PER_PLAN, scored: list[bool] | None = None,
-                        fill_uses: bool = False) -> Result:
+                        fill_uses: bool = False, queue_mb: int = PROVIDER_QUEUE_MB) -> Result:
     """The provider's keys: an entry per (expert tensor, expert), and a plan per MUL_MAT_ID,
     so each expert tensor of a layer is its own plan on the pool of its type and size, in
-    the trace's tensor order. Hits are the fraction of routed expert bytes served from the
+    the trace's tensor order. A plan fills at most min(inserts_per_plan, queue bytes / expert
+    size) experts, as both providers do. Hits are the fraction of routed expert bytes served from the
     pools; inserts are counted in (layer, expert) units of all the layer's tensors. Only the
     steps that `scored` marks (default: all) count."""
     hit_bytes = total_bytes = n_scored = 0
@@ -602,7 +605,8 @@ def sim_dynamic_tensors(events: list[list[tuple[int, Step]]], tensors: dict[int,
         for layer, ids in step:
             layer_bytes = sum(nbytes for _, nbytes in tensors[layer])
             for ti, t in enumerate(tensors[layer]):
-                h, i = plan(state[t], pools[t], [(layer, ti, e) for e in ids], hot_uses, inserts_per_plan, fill_uses)
+                fills = min(inserts_per_plan, (queue_mb << 20) // t[1])
+                h, i = plan(state[t], pools[t], [(layer, ti, e) for e in ids], hot_uses, fills, fill_uses)
                 if score:
                     hit_bytes += h * t[1]
                     total_bytes += len(ids) * t[1]
@@ -649,6 +653,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="dynamic policy: the --moe-cache provider whose pool budget to model (default: sycl)")
     ap.add_argument("--inserts-per-plan", type=int, default=PROVIDER_INSERTS_PER_PLAN,
                     help="dynamic policy fills per layer per step, 1..1024 (GGML_CUDA_MOE_CACHE_INSERTS)")
+    ap.add_argument("--queue-mb", type=int, default=PROVIDER_QUEUE_MB,
+                    help="dynamic policy: MiB of experts a plan fills at most, 1..1048576 "
+                    "(GGML_CUDA_MOE_CACHE_QUEUE_MB); needs the '# expert_tensors=' lines")
     ap.add_argument("--max-batch", type=int, default=PROVIDER_MAX_BATCH,
                     help=f"dynamic policy: tokens of the largest plan the provider takes, 1..{PROVIDER_MAX_BATCH} "
                     "(GGML_CUDA_MOE_CACHE_MAX_BATCH); prompt plans up to it warm the pools")
@@ -670,6 +677,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not 1 <= args.inserts_per_plan <= 1024:
         print("error: --inserts-per-plan must be in 1..1024", file=sys.stderr)
+        return 2
+    if not 1 <= args.queue_mb <= 1024 * 1024:
+        print("error: --queue-mb must be in 1..1048576", file=sys.stderr)
         return 2
     if not 1 <= args.max_batch <= PROVIDER_MAX_BATCH:
         print(f"error: --max-batch must be in 1..{PROVIDER_MAX_BATCH}", file=sys.stderr)
@@ -769,7 +779,7 @@ def main(argv: list[str] | None = None) -> int:
             pools = dynamic_pools(trace.tensors, decode, slots, n_expert, PROVIDER_POOL_SLOTS_MIN,
                                   shared=args.provider == "sycl", scratch=scratch, events=dyn_events)
             rows.append(("dynamic", sim_dynamic_tensors(dyn_events, trace.tensors, pools, args.hot_uses,
-                                                        args.inserts_per_plan, dyn_scored, fill_uses)))
+                                                        args.inserts_per_plan, dyn_scored, fill_uses, args.queue_mb)))
         else:
             units = min(slots * len(decode), n_expert)
             units = units if units >= PROVIDER_POOL_SLOTS_MIN else 0
