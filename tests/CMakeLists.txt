@@ -204,6 +204,10 @@ llama_build_and_test(test-log.cpp)
 llama_build(test-turbo-innerq-runtime.cpp)
 llama_test(test-turbo-innerq-runtime)
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    llama_test_cmd(bash NAME test-turbo-quality-gate ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-turbo-quality-gate.sh)
+endif()
+
 if (GGML_SYCL)
     add_executable(test-sycl-turbo test-sycl-turbo.cpp)
     target_link_libraries(test-sycl-turbo PRIVATE llama-common ggml-sycl)

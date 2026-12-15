@@ -62,11 +62,46 @@ emit_summary() {
   esac
 }
 
-# stage_correctness - always uses -fa on. In strict mode, also runs a
-# second pass with LLAMA_TEST_TURBO_FA=1 to exercise the turbo-FA path.
+# The harness exits zero for expected failures and skipped probes. Strict mode accepts neither.
+run_correctness() {
+  local label="$1" log="$2"
+  shift 2
+  local rc=0 summary reason failures=1 skips
+  timeout 180 env ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}" \
+    "$@" "$CORRECTNESS_BIN" >"$log" 2>&1 || rc=$?
+  if (( rc == 124 )); then
+    TIMEOUT_COUNT=$((TIMEOUT_COUNT + 1))
+    emit_summary "$label" "124" "$log" ""
+    return
+  fi
+
+  # Match exactly one complete summary, with the four decimal int counters in harness order.
+  local n='([0-9]{1,10})'
+  local pattern="^== summary: $n GATE-FAIL, $n XPASS \(promote to GATE!\), $n xfail \(expected-broken\), $n SKIP ==$"
+  summary=$(grep '^== summary:' "$log")
+  if [[ $summary =~ $pattern ]]; then
+    failures=$((10#${BASH_REMATCH[1]} + 10#${BASH_REMATCH[2]} + STRICT * 10#${BASH_REMATCH[3]}))
+    skips=$((10#${BASH_REMATCH[4]}))
+    SKIP_COUNT=$((SKIP_COUNT + skips))
+    if (( rc == 0 && failures == 0 )); then
+      if (( skips > 0 )); then
+        emit_summary "$label" "SKIP" "$log" "$skips harness probes skipped"
+      else
+        emit_summary "$label" "PASS" "$log" ""
+      fi
+      return
+    fi
+    reason="harness exited $rc; $summary"
+  else
+    reason="harness exited $rc; missing, malformed or duplicate summary"
+  fi
+  FAIL_COUNT=$((FAIL_COUNT + (failures > 0 ? failures : 1)))
+  FAIL_MESSAGES="$FAIL_MESSAGES\n  - $label: $reason"
+  emit_summary "$label" "FAIL" "$log" "$reason"
+}
+
 stage_correctness() {
-  local stage_label="0.1 correctness (LLAMA_TEST_TURBO_FA=0)"
-  local log="$STAGE_LOG_DIR/correctness-a.log"
+  local stage_label="0.1 correctness (LLAMA_TEST_TURBO_FA=${LLAMA_TEST_TURBO_FA:-0})"
 
   if [ "$CORRECTNESS_BIN" = "skip" ]; then
     if [ "$STRICT" = "1" ]; then
@@ -87,49 +122,10 @@ stage_correctness() {
     return
   fi
 
-  if timeout 180 env ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}" "$CORRECTNESS_BIN" >"$log" 2>&1; then
-    grep -qE '^== summary: 0 GATE-FAIL,' "$log" || {
-      FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: harness did not report 0 GATE-FAIL"
-      FAIL_COUNT=$((FAIL_COUNT+1))
-      emit_summary "$stage_label" "FAIL" "$log" "harness GATE-FAIL non-zero or missing summary"
-      return
-    }
-    emit_summary "$stage_label" "PASS" "$log" ""
-  else
-    local rc=$?
-    if [ "$rc" = "124" ]; then
-      TIMEOUT_COUNT=$((TIMEOUT_COUNT+1))
-      emit_summary "$stage_label" "124" "$log" ""
-    else
-      FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label}: harness exited $rc"
-      FAIL_COUNT=$((FAIL_COUNT+1))
-      emit_summary "$stage_label" "FAIL" "$log" "harness exited $rc"
-    fi
-  fi
-
-  if [ "$STRICT" = "1" ]; then
-    local stage_label2="0.2 correctness (LLAMA_TEST_TURBO_FA=1)"
-    local log2="$STAGE_LOG_DIR/correctness-b.log"
-    if timeout 180 env ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:0}" \
-         LLAMA_TEST_TURBO_FA=1 "$CORRECTNESS_BIN" >"$log2" 2>&1; then
-      grep -qE '^== summary: 0 GATE-FAIL,' "$log2" || {
-        FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label2}: harness did not report 0 GATE-FAIL"
-        FAIL_COUNT=$((FAIL_COUNT+1))
-        emit_summary "$stage_label2" "FAIL" "$log2" "harness GATE-FAIL non-zero or missing summary"
-        return
-      }
-      emit_summary "$stage_label2" "PASS" "$log2" ""
-    else
-      local rc2=$?
-      if [ "$rc2" = "124" ]; then
-        TIMEOUT_COUNT=$((TIMEOUT_COUNT+1))
-        emit_summary "$stage_label2" "124" "$log2" ""
-      else
-        FAIL_MESSAGES="$FAIL_MESSAGES\n  - ${stage_label2}: harness exited $rc2"
-        FAIL_COUNT=$((FAIL_COUNT+1))
-        emit_summary "$stage_label2" "FAIL" "$log2" "harness exited $rc2"
-      fi
-    fi
+  run_correctness "$stage_label" "$STAGE_LOG_DIR/correctness-a.log"
+  if (( STRICT )); then
+    run_correctness "0.2 correctness (LLAMA_TEST_TURBO_FA=1, LLAMA_TEST_INNERQ=1)" \
+      "$STAGE_LOG_DIR/correctness-b.log" LLAMA_TEST_TURBO_FA=1 LLAMA_TEST_INNERQ=1
   fi
 }
 
