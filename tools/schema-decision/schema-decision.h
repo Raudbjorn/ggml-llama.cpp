@@ -144,8 +144,11 @@ struct token_plan {
     std::vector<std::vector<field_tokens>> tails;   // per distinct context tail, the fields
 };
 
+// max_prompt_tokens: the positions of one sequence; a prompt that leaves no room for a value is
+// refused as soon as it is tokenized. should_abort is polled once per context.
 outcome<token_plan> plan_tokens(const llama_vocab * vocab, const std::string & shared_text,
-                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs);
+                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs,
+                                size_t max_prompt_tokens = SIZE_MAX, const std::function<bool()> & should_abort = nullptr);
 
 // Scores decisions on an existing context with the sequence ids [seq_base, seq_base + n_seqs):
 // one keeps the cached static prefix; the rest hold one trunk (prefix + context) per context in

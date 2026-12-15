@@ -882,6 +882,28 @@ static void test_model(const std::string & path) {
         CHECK(engine_seqs_empty(ctx, 0, 16), "%s: sequences left after a cancelled request", name.c_str());
         opt.should_abort = nullptr;
 
+        // planning stops as soon as a prompt leaves no room for a value, before the next context is
+        // tokenized or any cut is planned, and when cancelled
+        {
+            const auto cs = compile_text(R"({"x": {"type": "enum", "choices": ["a", "b"], "description": "d"}})");
+            CHECK(cs.ok(), "%s: enum schema: %s", name.c_str(), cs.error.c_str());
+            std::string big = "one two three ";
+            while (common_tokenize(llama_model_get_vocab(model), big, false, true).size() <= 2 * llama_n_ctx_seq(ctx)) {
+                big += big;
+            }
+            const std::vector<std::string> texts = { big, "" };
+            e.decide_batch("", texts, cs.value.inputs, opt, err);
+            CHECK(err.code == error_code::invalid_request && err.message.find("context 0 needs at least") != std::string::npos,
+                  "%s: oversized prompt: '%s'", name.c_str(), err.message.c_str());
+            int plan_polls = 0;
+            opt.should_abort = [&]() { return ++plan_polls > 0; };
+            e.decide_batch("", { "" }, cs.value.inputs, opt, err);
+            CHECK(err.code == error_code::cancelled && plan_polls == 1, "%s: cancel while planning: '%s' after %d polls",
+                  name.c_str(), err.message.c_str(), plan_polls);
+            opt.should_abort = nullptr;
+            CHECK(engine_seqs_empty(ctx, 0, 16), "%s: sequences left after a refused plan", name.c_str());
+        }
+
         // invalid plans are refused before anything is decoded
         token_plan broken = plan;
         broken.tails[0][0].paths.push_back({ broken.tails[0][0].paths[0][0] }); // a prefix of another value

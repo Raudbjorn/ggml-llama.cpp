@@ -153,6 +153,8 @@ padding does not change them. `scored_rows` counts the padded rows, since they a
 limit of 65,536 rows per context counts the rows before padding. Groups are taken longest first,
 so one scoring round adds at most (free sequences - 1) x (longest - shortest branch) rows.
 
+A prompt that leaves no position for a value is refused as soon as it is tokenized, before the
+next context is, and cancellation is checked between contexts while the request is planned.
 A request that runs out of KV space, is cancelled, or fails in any other way returns an error and
 leaves none of the engine's sequences behind; the next request rebuilds the cached prefix. In
 llama-server the slots and the engine reclaim each other's idle cells: a slot drops the cached

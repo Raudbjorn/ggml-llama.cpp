@@ -335,23 +335,53 @@ bool tokenize_fields(const llama_vocab * vocab, const cut_plan & cp, const std::
 // local, not proven: tests/test-schema-decision.cpp checks it against the joint tokenization on
 // the vocabularies in models/.
 outcome<token_plan> plan_tokens(const llama_vocab * vocab, const std::string & shared_text,
-                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs) {
+                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs,
+                                size_t max_prompt_tokens, const std::function<bool()> & should_abort) {
     outcome<token_plan> out;
     token_plan & plan = out.value;
+    const auto cancel = [&]() {
+        out.error = "the decision was cancelled";
+        out.code  = error_code::cancelled;
+        return out;
+    };
 
+    // a prompt needs one more position for a value: refuse it before the next one is tokenized
     const tokens_t shared = tokenize_text(vocab, shared_text, true);
-    std::vector<tokens_t> full;
+    if (shared.size() >= max_prompt_tokens) {
+        out.error = "the prompt needs " + std::to_string(shared.size()) + " tokens before any context, the context holds " +
+                    std::to_string(max_prompt_tokens) + " positions";
+        return out;
+    }
+    // per context, its tokens past the part it shares with the prompt alone: the prompt is held once
+    struct prompt_tail {
+        size_t   from;
+        tokens_t tokens;
+    };
+    std::vector<prompt_tail> prompts;
     size_t n_shared = shared.size();
-    for (const auto & text : contexts) {
-        full.push_back(tokenize_text(vocab, shared_text + text, true));
-        n_shared = std::min(n_shared, common_prefix(shared, full.back()));
+    for (size_t i = 0; i < contexts.size(); ++i) {
+        if (should_abort && should_abort()) {
+            return cancel();
+        }
+        const tokens_t f = tokenize_text(vocab, shared_text + contexts[i], true);
+        if (f.size() >= max_prompt_tokens) {
+            out.error = "context " + std::to_string(i) + " needs at least " + std::to_string(f.size() + 1) +
+                        " positions, the context holds " + std::to_string(max_prompt_tokens);
+            return out;
+        }
+        n_shared = std::min(n_shared, common_prefix(shared, f));
+        prompts.push_back({ n_shared, tokens_t(f.begin() + n_shared, f.end()) });
     }
     plan.shared.assign(shared.begin(), shared.begin() + n_shared);
 
     std::map<std::string, int> tail_index; // left + '\0' + rest -> tail
     size_t plan_size = 0;                  // token ids plus paths of the plans so far (max_plan_tokens)
-    for (size_t i = 0; i < full.size(); ++i) {
-        const tokens_t & f = full[i];
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        if (should_abort && should_abort()) {
+            return cancel();
+        }
+        tokens_t f(shared.begin(), shared.begin() + prompts[i].from);
+        f.insert(f.end(), prompts[i].tokens.begin(), prompts[i].tokens.end());
         if (f.size() <= n_shared) {
             out.error = "context " + std::to_string(i) + " adds no tokens to the prompt";
             return out;
@@ -687,7 +717,7 @@ batch_result engine::decide_batch(const std::string & shared_text, const std::ve
             }
         }
         if (err.empty()) {
-            auto planned = plan_tokens(vocab, shared_text, contexts, inputs);
+            auto planned = plan_tokens(vocab, shared_text, contexts, inputs, llama_n_ctx_seq(ctx), opt.should_abort);
             if (planned.ok()) {
                 return decide_plan(planned.value, opt, error);
             }
