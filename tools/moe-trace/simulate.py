@@ -11,7 +11,7 @@ Per-layer policies use S slots per MoE layer (S = budget x n_expert):
                    (deployable, the static expert pack)
   static-oracle    top-S from the evaluated trace itself; optimistic and not
                    deployable, shown only as a reference
-  static-prefill   top-S from the evaluated sessions' own prompt routing
+  static-prefill   top-S per session from that session's own prompt routing
   lru              per-layer least recently used
   lfu-decay        per-layer exponentially decayed frequency
   reelect-K        per-layer decayed counts, membership re-elected every K steps
@@ -317,12 +317,9 @@ def dynamic_events(trace: Trace, layers: set[int], max_batch: int) -> tuple[list
     return events, scored
 
 
-def prefill_steps(trace: Trace) -> dict[int, list[Step]]:
-    out: dict[int, list[Step]] = defaultdict(list)
-    for s in trace.sessions:
-        for layer, rows in s.prefill.items():
-            out[layer].extend(ids for _, ids in rows)
-    return out
+def prompt_steps(s: Session) -> dict[int, list[Step]]:
+    """Per-layer prompt steps of one session, in prompt order."""
+    return {layer: [ids for _, ids in rows] for layer, rows in s.prefill.items()}
 
 
 def top_by_freq(steps_by_layer: dict[int, list[Step]], slots: int) -> dict[int, set[int]]:
@@ -338,7 +335,7 @@ def top_by_freq(steps_by_layer: dict[int, list[Step]], slots: int) -> dict[int, 
     return resident
 
 
-def sim_static(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> Result:
+def static_counts(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> tuple[int, int]:
     hits = total = 0
     for layer, steps in decode.items():
         r = resident.get(layer, set())
@@ -346,6 +343,26 @@ def sim_static(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> 
             for e in ids:
                 hits += e in r
                 total += 1
+    return hits, total
+
+
+def sim_static(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> Result:
+    hits, total = static_counts(decode, resident)
+    return Result(hits / max(total, 1), 0.0)
+
+
+def sim_static_prefill(trace: Trace, slots: int) -> Result | None:
+    """Per session, top-S from its own prompt, scored on its own decode rows: the pooled prompts
+    would choose from later sessions. A session without prompt rows has no residents. None when
+    no session has prompt rows."""
+    if not any(s.prefill for s in trace.sessions):
+        return None
+    hits = total = 0
+    for s in trace.sessions:
+        decode = {layer: [ids for _, ids in rows] for layer, rows in s.decode.items()}
+        h, t = static_counts(decode, top_by_freq(prompt_steps(s), slots))
+        hits += h
+        total += t
     return Result(hits / max(total, 1), 0.0)
 
 
@@ -684,7 +701,6 @@ def main(argv: list[str] | None = None) -> int:
 
     decode = decode_steps(trace)
     events = decode_events(trace)
-    prefill = prefill_steps(trace)
     if not decode:
         print("error: no decode rows (pos >= 0) in the evaluated trace", file=sys.stderr)
         return 2
@@ -722,7 +738,7 @@ def main(argv: list[str] | None = None) -> int:
         if profile is not None:
             rows.append(("static", sim_static(decode, top_by_freq(decode_steps(profile), slots))))
         rows.append(("static-oracle", sim_static(decode, top_by_freq(decode, slots))))
-        rows.append(("static-prefill", sim_static(decode, top_by_freq(prefill, slots)) if prefill else None))
+        rows.append(("static-prefill", sim_static_prefill(trace, slots)))
         # rates per decode event: a layer may route on fewer steps than the model decodes
         rows.append(("lru", sim_lru(decode, slots, len(events))))
         rows.append(("lfu-decay", sim_lfu_decay(events, slots)))

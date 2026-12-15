@@ -153,8 +153,8 @@ one layer on the target link.
 `simulate.py` scores decode rows only. Per-layer policies use `S = budget x
 n_expert` slots: `static` (top-S from a separate `--profile` trace),
 `static-oracle` (top-S from the scored trace itself; optimistic, not
-deployable), `static-prefill`, `lru`, `lfu-decay` and `reelect-K`. The
-`dynamic` policy models the `--moe-cache` provider. The provider keeps one pool
+deployable), `static-prefill` (top-S per session from that session's own
+prompt), `lru`, `lfu-decay` and `reelect-K`. The `dynamic` policy models the `--moe-cache` provider. The provider keeps one pool
 per weight type and expert size, caps it at the creating tensor's `n_expert`
 slabs whatever the budget, keys its entries by (expert tensor, expert) and plans
 each `MUL_MAT_ID` on its own. With the trace's `# expert_tensors=` lines the

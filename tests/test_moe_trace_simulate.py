@@ -109,7 +109,7 @@ class ParseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             trace, _ = simulate.parse_traces([write(d, "t.csv", text)])
         assert trace is not None
-        self.assertEqual(simulate.prefill_steps(trace)[0], [[3, 0], [1, 2], [0, 1]])
+        self.assertEqual(simulate.prompt_steps(trace.sessions[0])[0], [[3, 0], [1, 2], [0, 1]])
 
     def test_header_without_session_counts_as_one_session(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -407,6 +407,17 @@ class CliTests(unittest.TestCase):
             self.assertIn(policy, out)
         self.assertNotIn("miss-ms", out)
         self.assertIn("dynamic assumes the --moe-cache provider takes every MoE layer", out)
+
+    def test_static_prefill_chooses_from_each_session_prompt(self) -> None:
+        # one slot. a: prompt on expert 1, decode on expert 0; b: prompt twice on expert 0, decode on
+        # expert 0. The pooled prompts would choose expert 0 for a too (2 of 2 hits); each session's
+        # own prompt gives a expert 1 and b expert 0 (1 of 2)
+        a = write(self.tmp.name, "a.csv", HEADER.format(sid="a") + "-1,0,1\n0,0,0\n")
+        b = write(self.tmp.name, "b.csv", HEADER.format(sid="b") + "-2,0,0\n-1,0,0\n0,0,0\n")
+        code, out, err = run([a, b, "--budgets", "0.25"])
+        self.assertEqual(code, 0, err)
+        line = next(ln for ln in out.splitlines() if "static-prefill" in ln)
+        self.assertEqual(line.split("|")[1].split()[1], "50.0%", line)
 
     def test_cost_columns_need_all_three_values(self) -> None:
         code, _, err = run([self.trace, "--slab-mb", "2"])
