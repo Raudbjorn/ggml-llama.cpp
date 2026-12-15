@@ -477,8 +477,12 @@ def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable],
     after its fill in the plan (tokens of a prompt plan routing one expert) is served from
     the fill. The SYCL provider counts no use for it and moves its fills to the LRU tail
     after the plan's hits; the Vulkan provider, whose host-mapped slabs make the fill valid
-    at once, counts the use and promotes the fill at once (fill_uses). Returns (hits, inserts)."""
+    at once, counts the use and promotes the fill at once (fill_uses). A plan of more than
+    PROVIDER_PLAN_ROWS_MAX ids is refused before it touches the pool: no hit, no insert.
+    Returns (hits, inserts)."""
     keys = list(keys)
+    if len(keys) > PROVIDER_PLAN_ROWS_MAX:
+        return 0, 0
     budget = min(inserts_per_plan, sum(key not in uses for key in keys))
     hits = inserts = fills = 0
     pinned: set[Hashable] = set()
@@ -550,13 +554,15 @@ def dynamic_pools(tensors: dict[int, list[tuple[str, int]]], layers: Iterable[in
     (the replayed events, prompt plans included; without them, layer order), then tensor order,
     each min((left - scratch) / expert size, n_expert) slabs, where scratch (bytes per layer and
     tensor) is held back as the largest of the accepted plans met so far, the pool's own included.
-    A pool no event meets is not created. Not shared (the Vulkan provider,
+    A pool no accepted plan meets is not created (0 slabs). Not shared (the Vulkan provider,
     ggml-vulkan-moe-cache.cpp): every pool sizes itself from the whole budget. A pool below
     min_slots is not created: its tensors stay on the CPU and the budget passes on."""
     floor = PROVIDER_POOL_SLOTS_MIN if min_slots is None else min_slots
     layers = list(layers)
     left = sum(slots * t[1] for layer in layers for t in tensors[layer])
-    met = sorted(layers) if events is None else list(dict.fromkeys(layer for step in events for layer, _ in step))
+    # a plan of more than PROVIDER_PLAN_ROWS_MAX ids is refused before its pool is created
+    met = sorted(layers) if events is None else list(dict.fromkeys(
+        layer for step in events for layer, ids in step if len(ids) <= PROVIDER_PLAN_ROWS_MAX))
     order: list[tuple[str, int]] = []
     reserved: dict[tuple[str, int], int] = {}  # the scratch held back when the pool is created
     held = 0
@@ -572,6 +578,9 @@ def dynamic_pools(tensors: dict[int, list[tuple[str, int]]], layers: Iterable[in
         n = min(max(left - reserved[t], 0) // t[1], n_expert)
         pools[t] = n if n >= floor else 0
         left -= pools[t] * t[1] if shared else 0
+    for layer in layers:  # a pool no accepted plan meets is never created: no slabs
+        for t in tensors[layer]:
+            pools.setdefault(t, 0)
     return pools
 
 

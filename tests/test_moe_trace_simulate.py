@@ -634,6 +634,18 @@ class CliTests(unittest.TestCase):
         line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
         self.assertEqual(line.split("|")[1].split()[1:3], ["50.0%", "0.00"], out)
 
+    def test_dynamic_bypasses_plans_over_64_ids(self) -> None:
+        # both providers refuse a plan of more than 64 ids before they create or touch a pool: ten
+        # decode steps routing 65 experts stay on the CPU (no hit, no insert) with or without the
+        # expert tensors lines, and their rows still count as reads
+        head = HEADER.format(sid="b").replace("n_expert=4", "n_expert=128")
+        rows = "".join(f"{s},0," + ",".join(str(e) for e in range(65)) + "\n" for s in range(10))
+        for extra in ("", "# expert_tensors=0:f32/100\n"):
+            code, out, err = run([write(self.tmp.name, "b.csv", head + extra + rows), "--budgets", "1"])
+            self.assertEqual(code, 0, err)
+            line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
+            self.assertEqual(line.split("|")[1].split()[1:3], ["0.0%", "0.00"], extra)
+
     def test_sycl_scratch_can_disable_a_pool(self) -> None:
         # n_expert 128 at budget 0.5: 64 slabs of 1000 bytes, exactly the provider's minimum. With the
         # tensor's widths the SYCL replay holds back 2560 bytes of scratch and has no pool; Vulkan
