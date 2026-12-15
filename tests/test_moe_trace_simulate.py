@@ -368,6 +368,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(simulate.plan(uses, 4, [4, 0], 4, 8), (0, 1))
         self.assertEqual(list(uses), [1, 2, 3, 4])
 
+    def test_plan_promotes_fills_after_its_hits(self) -> None:
+        # the SYCL provider moves a fill to the LRU tail after the plan's hits: a fill of 2, then a
+        # hit on 0, leaves 0 before 2. The Vulkan provider (host-mapped) promotes the fill at once.
+        for fill_uses, want in ((False, [1, 0, 2]), (True, [1, 2, 0])):
+            with self.subTest(fill_uses=fill_uses):
+                uses: OrderedDict[Hashable, int] = OrderedDict([(0, 0), (1, 0)])
+                self.assertEqual(simulate.plan(uses, 4, [2, 0], 4, 8, fill_uses), (1, 1))
+                self.assertEqual(list(uses), want)
+
     def test_dynamic_scores_only_marked_steps(self) -> None:
         # a warm step fills expert 1: the scored decode step hits it and inserts nothing
         events = [[(0, [1])], [(0, [1])]]

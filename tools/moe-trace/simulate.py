@@ -475,13 +475,14 @@ def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable],
     already hit or filled (the provider pins those); its other misses run on the CPU and are
     not inserted, including a unit an earlier fill of the plan evicted. A key that recurs
     after its fill in the plan (tokens of a prompt plan routing one expert) is served from
-    the fill; the SYCL provider does not count it as a use, the Vulkan provider, whose
-    host-mapped slabs make the fill valid at once, does (fill_uses). Returns (hits, inserts)."""
+    the fill. The SYCL provider counts no use for it and moves its fills to the LRU tail
+    after the plan's hits; the Vulkan provider, whose host-mapped slabs make the fill valid
+    at once, counts the use and promotes the fill at once (fill_uses). Returns (hits, inserts)."""
     keys = list(keys)
     budget = min(inserts_per_plan, sum(key not in uses for key in keys))
     hits = inserts = fills = 0
     pinned: set[Hashable] = set()
-    filled: set[Hashable] = set()
+    filled: dict[Hashable, None] = {}  # in fill order
     for key in keys:
         if key in filled and not fill_uses:
             hits += 1
@@ -504,8 +505,11 @@ def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable],
             del uses[victim]
         uses[key] = 0
         pinned.add(key)
-        filled.add(key)
+        filled[key] = None
         inserts += 1
+    if not fill_uses:
+        for key in filled:
+            uses.move_to_end(key)
     return hits, inserts
 
 
