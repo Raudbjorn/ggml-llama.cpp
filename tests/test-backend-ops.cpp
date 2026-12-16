@@ -4345,6 +4345,52 @@ struct test_add_rms_norm : public test_case {
     }
 };
 
+// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation)
+struct test_add_rms_norm_mul : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float                  eps;
+
+    ggml_tensor * sum = nullptr;
+    ggml_tensor * out = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_RMS_NORM_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { sum, out }; }
+
+    std::string vars() override { return VARS_TO_STR2(ne, eps); }
+
+    test_add_rms_norm_mul(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f) : ne(ne), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(w, "w");
+
+        sum = ggml_add(ctx, a, b);
+        ggml_set_name(sum, "sum");
+        ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, sum, eps), w);
+        ggml_set_name(normed, "normed");
+
+        out = ggml_add(ctx, normed, sum);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -5691,6 +5737,45 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "MUL_MAT_W4A4";
+    }
+};
+
+// Strided src1 with contiguous weights: the dense copy of a non-contiguous
+// activation must be quantized with the same layout the kernel reads (per-row
+// SoA once the weights are reordered). test_mul_mat's k_v strides the weights
+// as well, which confounds this path with the dense-only weight reorder.
+struct test_mul_mat_strided_src1 : public test_mul_mat {
+    const int64_t k_pitch; // physical src1 row width in elements, > k
+
+    test_mul_mat_strided_src1(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t k_pitch,
+            std::array<int64_t, 2> bs = {1, 1},
+            std::array<int64_t, 2> nr = {1, 1})
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, bs, nr), k_pitch(k_pitch) {
+        GGML_ASSERT(k_pitch > k);
+    }
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",k_pitch=" + std::to_string(k_pitch);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, k, m, bs[0], bs[1]);
+        ggml_set_name(a, "a");
+        ggml_tensor * b_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k_pitch, n, bs[0]*nr[0], bs[1]*nr[1]);
+        ggml_set_name(b_base, "b_base");
+        ggml_tensor * b = ggml_view_4d(ctx, b_base, k, n, bs[0]*nr[0], bs[1]*nr[1],
+                                       b_base->nb[1], b_base->nb[2], b_base->nb[3], 0);
+        ggml_set_name(b, "b");
+        if (!ggml_is_quantized(type_a)) {
+            if (bs[1] == 1 && nr[1] == 1) {
+                ggml_set_param(a);
+            }
+            // ggml_set_param requires a leaf (op NONE); mark the base, not the view.
+            ggml_set_param(b_base);
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -11102,6 +11187,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false));
     }
+    // decode-shaped residual rows: below, at and above the fused path's limits, odd row counts, batches
+    for (int64_t n : { 1020, 1024, 4096, 5120, 8192, 8196, 16384 }) {
+        for (int64_t rows : { 1, 3, 4 }) {
+            test_cases.emplace_back(new test_add_rms_norm_mul({ n, rows, 1, 1 }, 1e-6f));
+        }
+        test_cases.emplace_back(new test_add_rms_norm_mul({ n, 2, 3, 1 }, 1e-6f));
+    }
     for (uint32_t n : {64, 1025}) {
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, true, false));
@@ -11441,6 +11533,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // path (inverse-RHT dequant), which handles strides via nb1x.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ3_1S, GGML_TYPE_F32, 256, 256, 1536, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1600));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ4_1S, GGML_TYPE_F32, 256, 256, 1536, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1600));
+
+    // Strided-src1 quantization coverage: a non-contiguous activation copied to
+    // dense memory must be quantized with the templated quantizer, so reordered
+    // MMVQ weights read the per-row SoA layout they expect. Core shapes: N=2/4/8,
+    // 256 elements on a 512-element pitch, reorder-eligible weight types.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (int64_t n : { 2, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, n, 256, 512));
+        }
+    }
+    // F16 controls: no q8_1 quantization, exercises the strided copy alone.
+    for (int64_t n : { 2, 4, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_strided_src1(GGML_TYPE_F16, 64, n, 256, 512));
+    }
+    // Wider strided controls: multi-block rows at n=4 and n=8.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, 4, 1024, 1280));
+        test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, 8, 4096, 4352));
+    }
+    // Contiguous controls: the same shapes without the view.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 4, 256, {1, 1}, {1, 1}));
+    }
+    // Batched strided controls: src1 ne[2] > 1 keeps reorder off, exercising the
+    // interleaved quantizer instantiation with the same strided copy.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, 4, 256, 512, {3, 2}, {2, 1}));
+    }
 
     // TQ3_1S: small-batch (n<=8) FUSED multi-token kernel path. This is DeepSeek-V4-Flash's
     // real attn_q_a shape (n_embd=4096 -> q_lora_rank=1024) at an 8-token prefill batch,
@@ -11794,6 +11914,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int n : {16, 32, 64}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 4, false, 4096, n, 2048, 1e5f));
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8,   2, false, 512,  n, 256,  1e5f));
+    }
+
+    // multi-token (2 <= n <= 8) MoE MMVQ edge cases: strided experts (m_v > m),
+    // skipped -1 ids, shared vs per-expert src1, and non-512-multiple k. The
+    // n_used < n_mats view also strides ids (ids->nb[1] > n_used*sizeof(int32_t)).
+    // Strided experts stay off the K-quant reorder types: reorder_qw's MoE
+    // branch asserts packed expert slices (size == ne[2]*nb[2]).
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
+        for (int n : {2, 4, 8}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 1.0f, 256, true));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 4, true, 128, n, 768, 1.0f, 0, false));
+        }
+    }
+    for (int n : {2, 4, 8}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 2, false, 128, n, 256, 1.0f, 0, true));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 4, true, 128, n, 768, 1.0f, 0, false));
     }
 
     for (ggml_type type_a : base_types) {

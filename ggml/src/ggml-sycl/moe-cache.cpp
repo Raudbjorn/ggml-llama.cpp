@@ -1130,9 +1130,13 @@ static int sycl_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_o
         ok = ggml_sycl_mul_mat_vec_q_id(
                 (ggml_type)wtype, slab, dev.d_act, (const int32_t *)dev.d_ids,
                 (float *)dev.d_out, (int)n_in, (int)n_out, n_hits,
+                /*n_tokens=*/ 1,
                 /*expert_weight_stride=*/ node->expert_size,
                 /*dst_row_stride=*/ (size_t)n_out * sizeof(float),
+                /*dst_token_stride=*/ (size_t)n_out * sizeof(float),
                 /*src1_row_stride=*/ row_stride_bytes,
+                /*src1_token_stride=*/ (size_t)n_hits * row_stride_bytes,
+                /*ids_token_stride=*/ ids_bytes,
                 dev.stream);
         if (ok) {
             dev.stream->wait_and_throw();
