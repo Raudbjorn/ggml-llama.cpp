@@ -106,18 +106,30 @@ static std::vector<float> run_gdn(
     return result;
 }
 
-int main() {
+int main(int argc, char ** argv) {
     const int64_t S_v = 16;
     const int64_t H   = 4;
     const int64_t N   = 6; // total tokens
     const int64_t c   = 2; // checkpoint position (tokens accepted so far)
     const int64_t r   = 5; // rollback target (ground truth: state after r tokens)
 
+    // optional argv[1] == "SYCL": run the whole capture->replay chain on the SYCL device
+    // instead of CPU, proving the device ingredient path composes with the K==1 replay call.
+    const bool use_sycl = argc > 1 && strcmp(argv[1], "SYCL") == 0;
     ggml_backend_ptr backend;
-    backend.ptr = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-    if (!backend.get()) {
-        fprintf(stderr, "FAIL: could not init CPU backend\n");
-        return 1;
+    if (use_sycl) {
+        backend.ptr = ggml_backend_init_by_name("SYCL0", nullptr);
+        if (!backend.get()) {
+            fprintf(stderr, "FAIL: could not init SYCL0 backend\n");
+            return 1;
+        }
+        printf("[gdn-ingredient-replay] backend: SYCL0\n");
+    } else {
+        backend.ptr = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        if (!backend.get()) {
+            fprintf(stderr, "FAIL: could not init CPU backend\n");
+            return 1;
+        }
     }
 
     // full-sequence host buffers, shared across all calls below (slices taken as needed)

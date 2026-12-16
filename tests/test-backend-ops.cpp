@@ -5078,16 +5078,21 @@ struct test_gated_delta_net : public test_case {
     const bool    kda;
     const int64_t K; // snapshot slot count: 1 = final-only, >1 = last K states
     const int32_t emit_mode; // 0 = full state snapshots, 1 = replay ingredients (k,v,g,beta)
+    const float   g_min; // lower bound of the log-gate; a mild gate keeps the state alive over the sequence
 
     std::string vars() override {
-        return VARS_TO_STR10(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, emit_mode);
+        std::string s = VARS_TO_STR10(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, K, emit_mode);
+        if (g_min != -20.0f) {
+            s += "," + VAR_TO_STR(g_min);
+        }
+        return s;
     }
 
     test_gated_delta_net(ggml_type type = GGML_TYPE_F32,
             int64_t head_count = 4, int64_t head_size = 16, int64_t n_seq_tokens = 1, int64_t n_seqs = 1,
-            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, int32_t emit_mode = 0)
+            int v_repeat = 1, bool permuted = false, bool kda = false, int64_t K = 1, int32_t emit_mode = 0, float g_min = -20.0f)
         : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), emit_mode(emit_mode) {}
+          v_repeat(v_repeat), permuted(permuted), kda(kda), K(K), emit_mode(emit_mode), g_min(g_min) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q;
@@ -5128,7 +5133,7 @@ struct test_gated_delta_net : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (ggml_is_view_op(t->op)) { continue; }
             if (strcmp(t->name, "g") == 0) {
-                init_tensor_uniform(t, -20.0f, -1e-4f);
+                init_tensor_uniform(t, g_min, -1e-4f);
             } else if (strcmp(t->name, "beta") == 0) {
                 init_tensor_uniform(t, 0.0f, 1.0f);
             } else if (strcmp(t->name, "v") == 0) {
@@ -12712,6 +12717,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32, 4, 2, 2));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 2, 1, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 4, 1, 1, true));
+    // Qwen3.8-27B-style decode and MTP verify: 16 q/k heads, 48 v heads, d=128.
+    // S_v=128 takes the ESIMD path when enabled; K>1 exercises its snapshot slots.
+    for (int n : {1, 2, 4}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3, false, false, /*K=*/4));
+    }
+    // Column-blocked warp kernel (PR #32456): C=4 needs H*n_seqs*S_v/4 >= 1024 with S_v != 128
+    // (S_v=128 takes ESIMD); few heads select C=1. A mild gate keeps the state alive across the
+    // sequence to stress the reordered floating-point accumulation, plain and KDA.
+    for (int64_t s : {16, 32, 64}) {
+        for (int64_t h : {4 * 128 / s, 64 * 128 / s}) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, false, /*K=*/4, 0, /*g_min=*/-0.05f));
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  /*K=*/1, 0, /*g_min=*/-0.05f));
+        }
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 64, 64, 5, 1, 1, false, false, /*K=*/4, 0, /*g_min=*/-0.05f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 128, 32, 5, 1, 1, false, false, /*K=*/4, 0, /*g_min=*/-0.05f));
+    // mild-gate ESIMD prefill with K=5 snapshots (qwen35 layout)
+    for (int64_t n : {5, 300}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n, 1, 3, false, false, /*K=*/5, 0, /*g_min=*/-0.05f));
+    }
     // KDA (vector gate)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 1, 1, 1, false, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64, 1, 2, 1, false, true));
@@ -12753,7 +12779,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 8, 32,   4, 2, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1, 4));
 
-    // emit_mode == 1 (replay ingredients): CPU and Vulkan; other backends may fall back.
+    // emit_mode == 1 (replay ingredients): CPU, Vulkan and SYCL; other backends may fall back.
     // Same shape matrix as the K > 1 block above -- sanity-checks the ingredient path builds,
     // runs, and produces finite output; bit-exact replay-vs-snapshot equivalence is checked
     // separately in test-gdn-ingredient-replay.
@@ -12761,6 +12787,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,   4, 1, 1, false, false, /*K=*/4, /*emit_mode=*/1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   4, 2, 1, false, true,  /*K=*/4, /*emit_mode=*/1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,   8, 1, 1, false, false, /*K=*/3, /*emit_mode=*/1));
+    // SYCL ingredient coverage: K==1, wide S_v=128, GQA v_repeat, permuted views, KDA overflow,
+    // multi-seq, and a mild gate so the trailing state blocks stay numerically alive.
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   5, 1, 1, false, false, /*K=*/1, /*emit_mode=*/1, /*g_min=*/-0.05f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128,  4, 1, 1, false, false, /*K=*/4, /*emit_mode=*/1, /*g_min=*/-0.05f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   6, 2, 2, false, false, /*K=*/4, /*emit_mode=*/1, /*g_min=*/-0.05f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,   5, 1, 1, true,  false, /*K=*/3, /*emit_mode=*/1, /*g_min=*/-0.05f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   9, 1, 1, false, true,  /*K=*/4, /*emit_mode=*/1, /*g_min=*/-0.05f));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 6, 2, 3, false, false, /*K=*/5, /*emit_mode=*/1, /*g_min=*/-0.05f));
 
 #if 0
     // these tests are disabled to save execution time, sbut they can be handy for debugging

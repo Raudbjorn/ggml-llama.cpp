@@ -6391,6 +6391,10 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
         (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
+    // ingredient tails (emit_mode==1) have a different layout and extra trailing blocks
+    if (ggml_get_op_params_i32(gdn, 1) != 0) {
+        return 0;
+    }
 
     const ggml_tensor * src_v     = gdn->src[2];
     const int64_t       S_v       = src_v->ne[0];
@@ -8146,7 +8150,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_OPT_STEP_SGD:
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            return ggml_get_op_params_i32(op, 1) == 0;
+            // op param 1 = emit_mode: 0 full snapshots, 1 replay ingredients (both supported)
+            return ggml_get_op_params_i32(op, 1) == 0 || ggml_get_op_params_i32(op, 1) == 1;
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&
