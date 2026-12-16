@@ -134,6 +134,7 @@ bool ggml_sycl_fa_large_grf_supported(int device) {
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <tuple>
 
 
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
@@ -512,7 +513,7 @@ void ggml_sycl_fattn_profile_record(
         nsm);
 }
 
-static void ggml_sycl_log_fattn_route_once(best_fattn_kernel route, const ggml_tensor * dst) {
+static void ggml_sycl_log_fattn_route(best_fattn_kernel route, const ggml_tensor * dst) {
     if (!ggml_sycl_fattn_profile_enabled() || route == BEST_FATTN_KERNEL_NONE) {
         return;
     }
@@ -521,20 +522,24 @@ static void ggml_sycl_log_fattn_route_once(best_fattn_kernel route, const ggml_t
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     const bool is_decode = Q->ne[1] == 1;
-    static std::atomic<bool> logged[std::size(fattn_route_names)][2] = {};
-    if (logged[route][is_decode ? 0 : 1].exchange(true, std::memory_order_relaxed)) {
-        return;
-    }
-
     const bool K_quants_first =
         K->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(K);
     const bool V_quants_first =
         V->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(V);
+    // A prefix fill can take the same route as the timed turn at a different padded KV length.
+    auto shape = std::make_tuple(route, Q->ne[1], K->ne[1], K->ne[0], Q->ne[2], K->ne[2],
+                                 K->type, V->type, K_quants_first, V_quants_first);
+    static thread_local decltype(shape) last;
+    if (shape == last) {
+        return;
+    }
+    last = shape;
+
     // llama-bench suppresses GGML_LOG_INFO in JSON mode; trace output must bypass its callback.
     fprintf(
         stderr,
         "GGML_SYCL_FA_ROUTE: route=%s phase=%s q_tokens=%lld head_dim=%lld gqa=%lld "
-        "type_k=%s type_v=%s k_quants_first=%d v_quants_first=%d\n",
+        "type_k=%s type_v=%s k_quants_first=%d v_quants_first=%d kv_tokens=%lld\n",
         fattn_route_names[route],
         is_decode ? "decode" : "prefill",
         (long long) Q->ne[1],
@@ -543,7 +548,8 @@ static void ggml_sycl_log_fattn_route_once(best_fattn_kernel route, const ggml_t
         ggml_type_name(K->type),
         ggml_type_name(V->type),
         K_quants_first ? 1 : 0,
-        V_quants_first ? 1 : 0);
+        V_quants_first ? 1 : 0,
+        (long long) K->ne[1]);
     fflush(stderr);
 }
 
@@ -854,7 +860,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
     const best_fattn_kernel route =
         ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
-    ggml_sycl_log_fattn_route_once(route, dst);
+    ggml_sycl_log_fattn_route(route, dst);
 
     // n_kv watchdog: log when n_kv differs from the last FA call with
     // the same D — helps detect cache-truncation issues.
