@@ -5604,6 +5604,17 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
         ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
         if (extra && extra->optimized_feature.reorder) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+            // IQ3_S has no plain DMMV kernel. Reuse MMVQ's successful reorder and precision checks.
+            static const bool iq3_s_esimd = ggml_sycl_get_env("GGML_SYCL_IQ3_S_ESIMD", 0) == 1;
+            if (src0->type == GGML_TYPE_IQ3_S && iq3_s_esimd && g_ggml_sycl_enable_esimd && !split &&
+                src1->ne[1] == 1 && src0->ne[0] >= 2 * QK_K && should_reorder_tensor(ctx, dst) &&
+                ggml_sycl_info().devices[ctx.device].hw_info.arch == gpu_arch::intel_gpu_acm_g10) {
+                GGML_SYCL_DEBUG("[SYCL] IQ3_S route=esimd k=%lld\n", (long long) src0->ne[0]);
+                ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
+                return;
+            }
+#endif
             ggml_sycl_op_mul_mat<quantize_and_reorder_q8_1_soa>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
         } else {
             ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
