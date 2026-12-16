@@ -77,13 +77,12 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
    `spec_draft_sampler_us_total` server telemetry beside existing
    `spec_decode_num_drafts_total`. Add no timing branch inside the prefilter
    scan; reuse the draft sampler's existing timer and exclude target samplers.
-9. The verifier reads matching before/after metric deltas. This makes draft-side
-   host microseconds per speculative cycle executable without P04.
+9. Count actual draft prefilter calls alongside the timer. The verifier reads
+   per-request deltas for both metrics and the cycle count without P04.
 
-Existing draft call sites pass `grammar_first=true`. Pass false only for
-private draft samplers proven constructed without grammar; retain R05.3 for
-general/constrained callers. Positive campaigns must report nonzero optimized
-calls, and guarded negative cases must report zero.
+Disabling backend sampling leaves `grammar_first=true` in the non-chained
+MTP host loop. Pass `false` to `common_sampler_sample` only for private draft
+samplers proven grammar-free at construction. Keep R05.3 for all other callers.
 
 ## Critical files & anchors
 
@@ -122,6 +121,9 @@ cycle from matching `/metrics` deltas. It does not consume P04.
 
 Expected evidence:
 
+- each measured MTP request records a positive prefilter call count with
+  `LLAMA_SAMPLER_PREFILTER=1` and zero with `=0`. Reject missing counters or
+  a pair that runs the full path in both arms, even if token IDs match;
 - forced-off and forced-on runs produce identical token IDs for every seeded
   oracle request in all three repetitions;
 - equal-logit vocabularies select ascending token IDs for `k=1..128` in both
