@@ -247,6 +247,7 @@ class ProductCampaignTests(unittest.TestCase):
                 tile = env["GGML_SYCL_ENABLE_MKL_FA"] == "0"
                 calls.append("tile" if tile else "parallel" if parallel else "serial")
                 self.assertEqual(bool(env.get("GGML_SYCL_FA_PROFILE")), len(calls) <= 3)
+                self.assertEqual(env["SYCL_CACHE_PERSISTENT"], "0" if failure == "fit" else "1")
                 row = dict(n_prompt=512, n_gen=0, n_depth=8192, devices="SYCL0", flash_attn=1, moe_cache="off",
                            n_gpu_layers=99, tensor_buft_overrides="none", n_threads=12, build_commit="a" * 9,
                            type_k="q8_0", type_v="q8_0", avg_ts=100 + 10 * parallel if len(calls) > 3 else 1)
@@ -276,11 +277,13 @@ class ProductCampaignTests(unittest.TestCase):
                 out = root / failure
                 argv = [str(SCRIPT_PATH), "--campaign", "compare", "--experiment", "fa", "--bin-dir", td,
                         "--model", str(root / "model.gguf"), "--out-dir", str(out), "--depths", "8192"]
+                environ = {}
                 if failure == "fit":
                     argv += ["--fit-target", "3072", "--fit-ctx", "131072"]
+                    environ["SYCL_CACHE_PERSISTENT"] = "0"
                 calls = []
                 with self.subTest(failure=failure), mock.patch.object(sys, "argv", argv), \
-                     mock.patch.dict(HARNESS.os.environ, {}, clear=True), \
+                     mock.patch.dict(HARNESS.os.environ, environ, clear=True), \
                      mock.patch.object(HARNESS, "check_sole_tenancy"), \
                      mock.patch.object(HARNESS, "_capture_command", return_value={"stdout": "/drivers/xe"}), \
                      mock.patch.object(HARNESS, "capture_dmesg", side_effect=dmesg), \

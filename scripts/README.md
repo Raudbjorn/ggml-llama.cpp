@@ -26,6 +26,9 @@ graphs and large-GRF variants enabled and oneDNN disabled. Source oneAPI.
 Check that Level Zero device 0 is the A770 on renderD128, stop any resident
 server for the run, and restore its prior state afterwards. Leave the xe
 copy-engine workaround in place. Use a fresh output directory per run.
+The comparison defaults to `SYCL_CACHE_PERSISTENT=1`. If device image
+lookup crashes in libsycl, rerun the whole comparison with
+`SYCL_CACHE_PERSISTENT=0`. Keep that setting fixed across arms.
 
 ```bash
 python3 scripts/bench-a770-fork-unique.py --campaign compare \
@@ -54,7 +57,9 @@ rotate the process order. Each process runs one warmup and one timed shape
 with dynamic expert caching off. Graphs are off except for the replay arm.
 The fit arguments select an owned host copy and a minimum context. Verify
 that the chosen model supports the context and inspect the emitted layer
-count and tensor overrides. Prefix fill is excluded from the reported rate.
+count and tensor overrides. Fitted diagnostics record SYCL allocations
+in `sycl_tracked_peak_mib`. The tracker excludes other VRAM users.
+Prefix fill is excluded from the reported rate.
 Small prompts measure verification widths only. Use accepted output and
 elapsed request time to evaluate drafting.
 

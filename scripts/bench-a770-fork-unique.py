@@ -1091,7 +1091,8 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
     """Rotate fresh processes, discarding diagnostic rep 0 before pairing by index."""
     prompt, gen, arms = EXPERIMENTS[ns.experiment]
     common = {
-        "ONEAPI_DEVICE_SELECTOR": "level_zero:0", "SYCL_CACHE_PERSISTENT": "1",
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "SYCL_CACHE_PERSISTENT": os.environ.get("SYCL_CACHE_PERSISTENT", "1"),
         "GGML_SYCL_ENABLE_GRAPH": "0", "GGML_SYCL_ENABLE_MKL_FA": "1",
         "GGML_SYCL_FA_ONEDNN": "0", "GGML_SYCL_FA_LARGE_GRF": "1",
     }
