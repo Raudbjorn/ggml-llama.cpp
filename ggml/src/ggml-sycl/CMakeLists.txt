@@ -148,6 +148,9 @@ ggml_add_backend_library(ggml-sycl
 file(GLOB   GGML_HEADERS_SYCL "*.hpp")
 file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(REMOVE_ITEM GGML_SOURCES_SYCL "${CMAKE_CURRENT_SOURCE_DIR}/sycl-mutable-command-list-probe.cpp")
+if (GGML_SYCL_XMX_GATHER_EFFECTIVE STREQUAL "OFF")
+    list(REMOVE_ITEM GGML_SOURCES_SYCL "${CMAKE_CURRENT_SOURCE_DIR}/fused-gemm-esimd.cpp")
+endif()
 file(GLOB   SRCS "template-instances/fattn-tile*.cpp")
 list(APPEND GGML_SOURCES_SYCL ${SRCS})
 file(GLOB   SRCS "template-instances/fattn-vec*.cpp")
@@ -174,7 +177,7 @@ if (WIN32)
         if(DEFINED ENV{LEVEL_ZERO_V1_SDK_PATH})
             set(LEVEL_ZERO_V1_SDK_PATH $ENV{LEVEL_ZERO_V1_SDK_PATH})
             if(EXISTS "${LEVEL_ZERO_V1_SDK_PATH}")
-                target_include_directories(ggml-sycl PRIVATE "${LEVEL_ZERO_V1_SDK_PATH}/include")
+                target_include_directories(ggml-sycl SYSTEM PRIVATE "${LEVEL_ZERO_V1_SDK_PATH}/include")
                 set(LEVEL_ZERO_V1_SDK_LIB_PATH "${LEVEL_ZERO_V1_SDK_PATH}/lib")
             else()
                 message(WARNING "LEVEL_ZERO_V1_SDK_PATH set but folder not found: ${LEVEL_ZERO_V1_SDK_PATH}")
@@ -244,24 +247,36 @@ message(STATUS "GGML_SYCL_DEVICE_CODE_SPLIT ${GGML_SYCL_DEVICE_CODE_SPLIT}")
 
 message(STATUS "GGML_SYCL_SUPPORT_LEVEL_ZERO_API ${GGML_SYCL_SUPPORT_LEVEL_ZERO_API}")
 if (GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
-    # Link against Level Zero loader for direct device memory allocation.
-    # Avoids sycl::malloc_device triggering DMA-buf/TTM system RAM staging
-    # in the xe kernel driver during multi-GPU inference.
-    find_path(LEVEL_ZERO_DEV_INCLUDE_DIR level_zero/ze_api.h HINTS ${ONEAPI_ROOT}/include ${LEVEL_ZERO_V1_SDK_PATH}/include)
-    find_library(ZE_LOADER_LIB ze_loader HINTS ${ONEAPI_ROOT}/lib ${LEVEL_ZERO_V1_SDK_LIB_PATH} ENV LD_LIBRARY_PATH)
-    if(ZE_LOADER_LIB AND LEVEL_ZERO_DEV_INCLUDE_DIR)
-        target_link_libraries(ggml-sycl PRIVATE ${ZE_LOADER_LIB})
-        target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
-        message(STATUS "Level Zero loader found: ${ZE_LOADER_LIB}")
-        message(STATUS "Level Zero development headers found: ${LEVEL_ZERO_DEV_INCLUDE_DIR}")
+    find_package(PkgConfig)
+    if (PkgConfig_FOUND)
+        pkg_check_modules(LEVEL_ZERO level-zero)
+        if (LEVEL_ZERO_FOUND)
+            target_include_directories(ggml-sycl PRIVATE ${LEVEL_ZERO_INCLUDE_DIRS})
+            target_link_libraries(ggml-sycl PRIVATE ${LEVEL_ZERO_LINK_LIBRARIES})
+            target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
+            message(STATUS "Level Zero loader found: ${LEVEL_ZERO_LINK_LIBRARIES}")
+            message(STATUS "Level Zero development headers found: ${LEVEL_ZERO_INCLUDE_DIRS}")
+        endif()
     else()
-        message(WARNING "Level Zero loader or development headers not found, "
-                        "Level Zero API support disabled. "
-                        "Please install the Level Zero SDK/development package "
-                        "to support Level Zero API features. "
-                        "Level Zero API is not mandatory for SYCL backend, "
-                        "but it is required by the special features for better "
-                        "function & performance on Intel GPUs.")
+        # Link against Level Zero loader for direct device memory allocation.
+        # Avoids sycl::malloc_device triggering DMA-buf/TTM system RAM staging
+        # in the xe kernel driver during multi-GPU inference.
+        find_path(LEVEL_ZERO_DEV_INCLUDE_DIR level_zero/ze_api.h HINTS ${ONEAPI_ROOT}/include ${LEVEL_ZERO_V1_SDK_PATH}/include)
+        find_library(ZE_LOADER_LIB ze_loader HINTS ${ONEAPI_ROOT}/lib ${LEVEL_ZERO_V1_SDK_LIB_PATH} ENV LD_LIBRARY_PATH)
+        if(ZE_LOADER_LIB AND LEVEL_ZERO_DEV_INCLUDE_DIR)
+            target_link_libraries(ggml-sycl PRIVATE ${ZE_LOADER_LIB})
+            target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_SUPPORT_LEVEL_ZERO_API)
+            message(STATUS "Level Zero loader found: ${ZE_LOADER_LIB}")
+            message(STATUS "Level Zero development headers found: ${LEVEL_ZERO_DEV_INCLUDE_DIR}")
+        else()
+            message(WARNING "Level Zero loader or development headers not found, "
+                            "Level Zero API support disabled. "
+                            "Please install the Level Zero SDK/development package "
+                            "to support Level Zero API features. "
+                            "Level Zero API is not mandatory for SYCL backend, "
+                            "but it is required by the special features for better "
+                            "function & performance on Intel GPUs.")
+        endif()
     endif()
 endif()
 
@@ -302,33 +317,65 @@ endif()
 # Link against oneDNN
 set(GGML_SYCL_DNNL 0)
 if(GGML_SYCL_DNN)
+    # oneAPI installs dnnl-config.cmake under a versioned path CMake does not
+    # search by default. When the user did not point CMake at it explicitly
+    # (DNNL_DIR), auto-detect the oneAPI-bundled GPU build via the DNNLROOT
+    # environment variable or the standard oneAPI install prefixes. A shell
+    # with setvars.sh sourced already exports CMAKE_PREFIX_PATH and finds it
+    # without any of this.
+    if(NOT DEFINED DNNL_DIR)
+        if(DEFINED ENV{DNNLROOT} AND EXISTS "$ENV{DNNLROOT}/lib/cmake/dnnl/dnnl-config.cmake")
+            set(DNNL_DIR "$ENV{DNNLROOT}/lib/cmake/dnnl")
+        elseif(EXISTS "/opt/intel/oneapi/dnnl/latest/lib/cmake/dnnl/dnnl-config.cmake")
+            set(DNNL_DIR "/opt/intel/oneapi/dnnl/latest/lib/cmake/dnnl")
+        elseif(EXISTS "/usr/intel/oneapi/dnnl/latest/lib/cmake/dnnl/dnnl-config.cmake")
+            set(DNNL_DIR "/usr/intel/oneapi/dnnl/latest/lib/cmake/dnnl")
+        endif()
+        if(DEFINED DNNL_DIR)
+            message(STATUS "oneDNN: auto-detected config at ${DNNL_DIR}")
+        endif()
+    endif()
     find_package(DNNL)
-    if(DNNL_FOUND)
-        if (NOT DEFINED DNNL_GPU_VENDOR)
-            # default to intel target
-            set(DNNL_GPU_VENDOR "INTEL")
-            if(NOT "${GGML_SYCL_TARGET}" STREQUAL "INTEL")
-                message(WARNING "oneDNN builds bundled with oneapi release only support INTEL target")
-            endif()
-        endif()
+    if(NOT DNNL_FOUND)
+        # GGML_SYCL_DNN defaults to ON, so a plain build used to continue
+        # silently without oneDNN: every flash-attention then runs the much
+        # slower MKL-FA path (20-40% prefill loss on long prompts). Fail
+        # loudly instead of producing a degraded binary.
+        message(FATAL_ERROR
+            "oneDNN (DNNL) was requested (GGML_SYCL_DNN=ON) but not found. "
+            "The SYCL backend needs the oneAPI-bundled GPU build: install "
+            "intel-oneapi-dnnl and intel-oneapi-dnnl-devel from the oneAPI "
+            "repo, source setvars.sh, or pass "
+            "-DDNNL_DIR=<dnnl-prefix>/lib/cmake/dnnl (or export DNNLROOT). "
+            "To build without oneDNN on purpose, pass -DGGML_SYCL_DNN=OFF.")
+    endif()
+    if(NOT DEFINED DNNL_GPU_VENDOR)
+        # A DNNL package that does not declare DNNL_GPU_VENDOR has no GPU/SYCL
+        # support compiled in (e.g. Debian/Ubuntu's CPU-only libdnnl-dev).
+        # The old code defaulted the vendor to INTEL here, which fake-passed
+        # the target check below and silently linked a CPU-only library into
+        # the SYCL backend.
+        message(FATAL_ERROR
+            "Found oneDNN at ${DNNL_DIR} but it does not declare "
+            "DNNL_GPU_VENDOR - it is a CPU-only build (Debian/Ubuntu "
+            "libdnnl-dev?). Install the oneAPI-bundled GPU build "
+            "(intel-oneapi-dnnl-devel) instead.")
+    endif()
 
-        # Verify oneDNN was compiled for the same target as llama
-        if("${GGML_SYCL_TARGET}" STREQUAL "${DNNL_GPU_VENDOR}")
-            target_link_libraries(ggml-sycl PRIVATE DNNL::dnnl)
-            set(GGML_SYCL_DNNL 1)
-            get_target_property(CONFIGS DNNL::dnnl IMPORTED_CONFIGURATIONS)
-            foreach(CONFIG ${CONFIGS})
-                get_target_property(DNNL_LIB DNNL::dnnl IMPORTED_LOCATION_${CONFIG})
-                message(STATUS "Found oneDNN: ${DNNL_LIB}")
-            endforeach()
-        else()
-            message(WARNING
-                "oneDNN must be compiled for the same target as llama.cpp.
-                 llama.cpp: ${GGML_SYCL_TARGET}, oneDNN: ${DNNL_GPU_VENDOR}.
-                 Disabling oneDNN support.")
-        endif()
+    # Verify oneDNN was compiled for the same target as llama
+    if("${GGML_SYCL_TARGET}" STREQUAL "${DNNL_GPU_VENDOR}")
+        target_link_libraries(ggml-sycl PRIVATE DNNL::dnnl)
+        set(GGML_SYCL_DNNL 1)
+        get_target_property(CONFIGS DNNL::dnnl IMPORTED_CONFIGURATIONS)
+        foreach(CONFIG ${CONFIGS})
+            get_target_property(DNNL_LIB DNNL::dnnl IMPORTED_LOCATION_${CONFIG})
+            message(STATUS "Found oneDNN: ${DNNL_LIB}")
+        endforeach()
     else()
-        message(STATUS "oneDNN not found, disabling oneDNN support")
+        message(FATAL_ERROR
+            "oneDNN must be compiled for the same target as llama.cpp: "
+            "llama.cpp: ${GGML_SYCL_TARGET}, oneDNN: ${DNNL_GPU_VENDOR}. "
+            "Pass -DGGML_SYCL_DNN=OFF to build without oneDNN.")
     endif()
 else()
     message(STATUS "oneDNN support disabled by the user")
@@ -353,6 +400,15 @@ if (GGML_SYCL_F16)
     add_compile_definitions(GGML_SYCL_F16)
 endif()
 
+if (GGML_SYCL_SUPPORT_XMX)
+    add_compile_definitions(GGML_SYCL_SUPPORT_XMX)
+endif()
+
+if (GGML_SYCL_XMX_EMULATION)
+    # xmx-compat.hpp: dpas and joint_matrix in software, so kernels run on devices without their XMX shape
+    add_compile_definitions(GGML_SYCL_XMX_EMULATION)
+endif()
+
 option(GGML_SYCL_SCALAR_MMQ "Force scalar MMQ tile sizes (for B70 without XMX kernels)" OFF)
 if (GGML_SYCL_SCALAR_MMQ)
     add_compile_definitions(GGML_SYCL_SCALAR_MMQ)
@@ -365,10 +421,12 @@ endif()
 
 if (GGML_SYCL_TARGET STREQUAL "INTEL")
     add_compile_definitions(GGML_SYCL_WARP_SIZE=16)
+    # With AOT the option goes to ocloc inside -options (see GGML_SYCL_DEVICE_ARCH below): a bare
+    # -Xs hands it to ocloc as a command-line flag, which fails the device link.
     if ("${GGML_SYCL_DEVICE_ARCH_NORMALIZED}" STREQUAL "")
         target_link_options(ggml-sycl PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required)
     else()
-        message(STATUS "Skipping -ze-intel-greater-than-4GB-buffer-required for spir64_gen AOT")
+        message(STATUS "spir64_gen AOT: -ze-intel-greater-than-4GB-buffer-required passed to ocloc")
     endif()
 
     # Link against Intel oneMKL
@@ -404,10 +462,18 @@ target_compile_definitions(ggml-sycl PRIVATE
 if (NOT "${GGML_SYCL_DEVICE_ARCH_NORMALIZED}" STREQUAL "")
     set(ggml_sycl_aot_arch "${GGML_SYCL_DEVICE_ARCH_NORMALIZED}")
     message(STATUS "GGML_SYCL_DEVICE_ARCH=${GGML_SYCL_DEVICE_ARCH} (AOT via spir64_gen)")
+    # AOT (oneAPI 2026.2) ignores the grf_size<256> kernel property on ESIMD kernels and builds them
+    # with 128 registers, which made the ESIMD MoE GEMM 1.7-3.9x slower than under JIT; SPMD kernels
+    # keep honouring the property. A module-wide -doubleGRF also moves the ESIMD kernels that ask for
+    # 128 to 256, and a server built with it hung on its first request, so IGC picks the size per
+    # kernel from its register pressure instead (ESIMD kernels too; -ze-opt-large-grf-kernel does not
+    # reach them).
+    set(ggml_sycl_ocloc_options "-ze-intel-greater-than-4GB-buffer-required -ze-opt-enable-auto-large-GRF-mode")
+    set(GGML_SYCL_AOT_BACKEND_OPTIONS "-device ${ggml_sycl_aot_arch} -options '${ggml_sycl_ocloc_options}'")
     target_compile_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen
-        "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${ggml_sycl_aot_arch}\""
+        "SHELL:-Xsycl-target-backend=spir64_gen \"${GGML_SYCL_AOT_BACKEND_OPTIONS}\""
     )
 
     # Pass through parallel job (process) count for parallelising the
@@ -422,9 +488,35 @@ if (NOT "${GGML_SYCL_DEVICE_ARCH_NORMALIZED}" STREQUAL "")
     target_link_options(
         ggml-sycl PRIVATE
         -fsycl-targets=spir64_gen
-        "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${ggml_sycl_aot_arch}\""
+        "SHELL:-Xsycl-target-backend=spir64_gen \"${GGML_SYCL_AOT_BACKEND_OPTIONS}\""
         -fsycl-max-parallel-link-jobs=${GGML_SYCL_MAX_PARALLEL_LINK_JOBS}
     )
+
+    # The XMX dequant-GEMM tiles need the sub-group size of the target: 8 on Xe-HPG (DG2, ARL-H),
+    # 16 on Xe-HPC and Xe2 or newer. ocloc fails on the other size, so build only the one that fits.
+    # 0 (unknown name, mixed list, or no XMX) builds no XMX tile and the path stays off.
+    function(ggml_sycl_xmx_sg arch output)
+        set(_ggml_sycl_xmx_sg "")
+        string(REPLACE "," ";" _ggml_sycl_archs "${arch}")
+        foreach(_arch IN LISTS _ggml_sycl_archs)
+            if (_arch MATCHES "^(dg2|acm|ats-m|arl-h|xe-hpg|12\\.5[567]\\.|12\\.74\\.)")
+                set(_sg 8)
+            elseif (_arch MATCHES "^(pvc|bmg|lnl|ptl|wcl|nvl|cri|xe2|xe3|xe-hpc|12\\.60\\.|20\\.|30\\.)")
+                set(_sg 16)
+            else()
+                set(_sg 0)
+            endif()
+            if (_ggml_sycl_xmx_sg STREQUAL "" OR _ggml_sycl_xmx_sg EQUAL _sg)
+                set(_ggml_sycl_xmx_sg ${_sg})
+            else()
+                set(_ggml_sycl_xmx_sg 0)
+            endif()
+        endforeach()
+        set(${output} ${_ggml_sycl_xmx_sg} PARENT_SCOPE)
+    endfunction()
+    ggml_sycl_xmx_sg("${ggml_sycl_aot_arch}" _ggml_sycl_xmx_sg)
+    message(STATUS "GGML_SYCL_DEVICE_ARCH: XMX dequant-GEMM sub-group size ${_ggml_sycl_xmx_sg} (0 = off)")
+    target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_XMX_AOT_SG=${_ggml_sycl_xmx_sg})
 endif()
 
 # Prelink only the gather unit for admitted targets; the backend's other kernels keep the full list.
@@ -443,6 +535,8 @@ if (NOT "${GGML_SYCL_DEVICE_ARCH_NORMALIZED}" STREQUAL "" AND NOT GGML_SYCL_XMX_
         set_property(TARGET ggml-sycl-gather PROPERTY ${prop} "$<TARGET_PROPERTY:ggml-sycl,${prop}>")
     endforeach()
     target_link_libraries(ggml-sycl-gather PRIVATE $<TARGET_PROPERTY:ggml-sycl,LINK_LIBRARIES>)
+    ggml_sycl_xmx_sg("${GGML_SYCL_XMX_GATHER_EFFECTIVE}" gather_sg)
+    target_compile_definitions(ggml-sycl-gather PRIVATE GGML_SYCL_XMX_GATHER_AOT_SG=${gather_sg})
 
     get_filename_component(sycl_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     find_program(SYCL_OFFLOAD_BUNDLER NAMES clang-offload-bundler
@@ -474,7 +568,7 @@ if (NOT "${GGML_SYCL_DEVICE_ARCH_NORMALIZED}" STREQUAL "" AND NOT GGML_SYCL_XMX_
             "-input=$<TARGET_OBJECTS:ggml-sycl-gather>" "-output=${gather_host}"
         COMMAND "${CMAKE_CXX_COMPILER}" -fsycl ${gather_pic} -fsycl-targets=spir64_gen
             -fsycl-device-code-split=per_kernel -Xsycl-target-backend=spir64_gen
-            "-device ${GGML_SYCL_XMX_GATHER_EFFECTIVE}" -fsycl-link
+            "-device ${GGML_SYCL_XMX_GATHER_EFFECTIVE} -options '${ggml_sycl_ocloc_options}'" -fsycl-link
             $<TARGET_OBJECTS:ggml-sycl-gather> -o "${gather_device}"
         DEPENDS ggml-sycl-gather $<TARGET_OBJECTS:ggml-sycl-gather>
         VERBATIM COMMAND_EXPAND_LISTS)
@@ -527,7 +621,7 @@ endif()
 
 if (LLAMA_BUILD_TESTS AND DEFINED gather_device)
     add_executable(test-sycl-xmx-gather-images
-        ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-xmx-gather-images.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-xmx-gather-images.cpp fused-gemm-esimd.cpp)
     if (DEFINED gather_combined)
         add_library(test-sycl-gather-archive STATIC "${gather_combined}")
         set_target_properties(test-sycl-gather-archive PROPERTIES LINKER_LANGUAGE CXX)

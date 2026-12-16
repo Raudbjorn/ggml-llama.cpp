@@ -167,7 +167,10 @@ int main(int argc, char ** argv) {
     if (llama_memory_seq_pos_max(mem, 0) != p0) {
         return fail("retry did not commit token p0");
     }
-    if (!llama_memory_seq_rm(mem, 0, p0 - 1, -1)) {
+    if (llama_memory_seq_rm(mem, 0, p0 - 1, -1)) {
+        return fail("rollback exceeded the one-token retry");
+    }
+    if (!llama_memory_seq_rm(mem, 0, p0, -1)) {
         return fail("marker still pending after the successful retry");
     }
 

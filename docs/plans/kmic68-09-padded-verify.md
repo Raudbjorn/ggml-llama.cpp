@@ -56,8 +56,9 @@ research-rescue root (SHA256
    `n_ubatch`, and combined `n_batch`, or the entire target batch is unpadded.
 3. Append per-slot padding rows with an internal
    `LLAMA_BATCH_ROW_PAD_VERIFY` flag. Carry a row-validity sidecar through
-   `common_batch`, optional `llama_batch`, `llama_batch_allocr`, and
-   `llama_ubatch`; null means all rows valid and preserves disabled behavior.
+   `common_batch`, opaque/internal batch metadata, `llama_batch_allocr`, and
+   `llama_ubatch`; absent metadata means all rows valid. Use additive staging
+   entry points where needed; preserve the public by-value `llama_batch` layout.
 4. Keep graph output topology fixed. For every padded verification segment,
    allocate output capacity for all fixed rows and provide a same-shape dynamic
    `verify_output_valid` input. Real rows map to normal output positions;
@@ -89,7 +90,7 @@ research-rescue root (SHA256
    whole target batch ineligible before padding is added.
 9. Tag padded verification ubatches with a P09 verification-cycle ID. Increment
    P09-owned reuse/rebuild/step counters at the actual decision branch in
-   `llama_context::process_ubatch` (current lines 1853-1896), and expose them
+   `llama_context::process_ubatch`, and expose them
    through structured server metrics. P04 may join by cycle ID when present but
    is not required for implementation or verification.
 10. Add tests for row-flag propagation; slot search/allocation; apply/head/metadata
@@ -105,15 +106,14 @@ research-rescue root (SHA256
 - `common/speculative.cpp:3067-3115` - `common_speculative_n_max`.
 - `tools/server/server-context.cpp:663-701` - real target verification segment assembly.
 - `tools/server/server-context.cpp:4280-4355` - acceptance consumes only `spec_i_batch`.
-- `tools/server/server-context.cpp:4133` and `common/speculative.cpp:3610-3635` - batch handoff to all speculative implementations.
-- `common/speculative.cpp:367,730,1293,1907` - draft-simple, EAGLE3, DFlash/DSpark, and MTP batch consumers and target feature-row mapping.
+- `tools/server/server-context.cpp` and `common/speculative.cpp` - `common_speculative_process` handoff to each drafter's `process` method and original target feature-row mapping.
 - `common/common.h:1098-1104` - `common_batch` row construction and validity flag.
 - `include/llama.h` and `src/llama-batch.cpp:170-252,784-850` - batch sidecars and ubatch propagation.
 - `src/llama-graph.cpp:200-232` - output-ID capacity, validity mapping, and reuse.
 - `src/llama-kv-cache.h:98-141` - row-aligned `slot_info`, valid count, and sentinel.
 - `src/llama-kv-cache.cpp:1438-1700,1886-2035,2090-2317,2979-3067` - allocation, metadata, K/V indices, masks, and recovery.
 - `ggml/src/ggml-cpu/ops.cpp:5370` and `ggml/src/ggml-sycl/set_rows.cpp` - scoped negative-index skip.
-- `src/llama-context.cpp:1840-1896` - actual graph reuse/rebuild decision and P09 counters.
+- `src/llama-context.cpp` - graph reuse/rebuild decision in `process_ubatch` and P09 counters.
 - `tests/test-backend-ops.cpp` and `tests/test-qwen4exp-mtp.cpp` - scoped sentinel, fixed-output, and speculative tests.
 - `scripts/perf/verify-padded-verify.py` - planned token/KV/graph-count comparison.
 
@@ -131,10 +131,13 @@ On A770, stop the service, verify sole tenancy, name the driver/build/model, and
 run identical MTP requests with padding off, automatic, width 8, and oversized:
 
 ```bash
-timeout 1800 python3 scripts/perf/verify-padded-verify.py --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl --seed 123 --repeats 2 --modes off,auto,width:8,oversize --spec-args='--spec-type draft-mtp --spec-draft-n-max 7' --report /tmp/p09-padded-verify.json
+timeout 1800 python3 scripts/perf/verify-padded-verify.py --server ./build-sycl/bin/llama-server --model /mnt/mrgr/models/Qwen3-1.7B-Q8_0.gguf --draft-model /mnt/mrgr/models/Qwen3-1.7B-Q8_0.gguf --prompts scripts/perf/prompts.jsonl --seed 123 --repeats 2 --modes off,auto,width:8,oversize --spec-args='--spec-type draft-simple --spec-draft-n-max 7' --report /tmp/p09-padded-verify.json
 ```
 
 Expected evidence:
+
+- the positive fixture executes padded rows and tagged verification steps;
+  exact Qwen4Exp is a separate recurrent-target fallback fixture;
 
 - off, auto, and width-8 modes emit identical target tokens and accepted/drafted
   totals;

@@ -3,6 +3,12 @@
 Docs for the Raudbjorn llama.cpp fork (TurboQuant+ on Intel Arc). Folders hold upstream's docs and
 the fork's own; [development/upstream-merge.md](development/upstream-merge.md) lists which is which.
 
+## Start here
+
+- [GUIDE.md](GUIDE.md) - condensed repository field guide, task routes, source map and evidence boundaries
+- [benchmarks/README.md](benchmarks/README.md) - separate inventory and guide to the local benchmark campaign collection
+- [history/README.md](history/README.md) - fork history, benchmark/functionality progression, Hindsight evidence, dead ends, integration mistakes, and the pinned upstream comparison
+
 ## build/ - building and installing
 
 - [build.md](build/build.md) - build from source, all shipped backends
@@ -16,7 +22,10 @@ the fork's own; [development/upstream-merge.md](development/upstream-merge.md) l
 
 - [SYCL.md](backend/SYCL.md) - SYCL on Intel GPUs, the fork's primary backend
 - [OPENVINO.md](backend/OPENVINO.md) - OpenVINO backend
+- [AOCL.md](backend/AOCL.md) - AMD AOCL-BLAS through the generic BLAS backend
 - [MOE-CACHE.md](backend/MOE-CACHE.md) - MoE expert cache
+- [MOE-PACK.md](backend/MOE-PACK.md) - static expert packs selected from routing traces
+- [CPU-TP.md](backend/CPU-TP.md) - CPU participation in tensor parallelism
 - [ops.md](ops.md) - op support per backend, generated from [ops/](ops/) by `scripts/create_ops_docs.py`.
   The tables come from `test-backend-ops support --output csv` per backend. The Vulkan, SYCL and
   OpenVINO columns were measured on the Arc A770, OpenVINO with `GGML_OPENVINO_DEVICE=GPU`, whose
@@ -47,6 +56,7 @@ the fork's own; [development/upstream-merge.md](development/upstream-merge.md) l
 - [agents.md](development/agents.md) - Claude Code and Codex subagents, setup, routing and shared contract
 - [agent-evidence-2026-10-09.md](development/agent-evidence-2026-10-09.md) - agent ownership from history, source, plans and PR resolutions
 - [upstream-merge.md](development/upstream-merge.md) - merge upstream into this fork
+- [MoE offload integration](development/moe-offload-integration-context.md) - routing traces, expert placement and validation
 - [turboquant-upstream-merge-notes.md](development/turboquant-upstream-merge-notes.md) - notes from earlier upstream catch-up merges
 - [HOWTO-add-model.md](development/HOWTO-add-model.md) - add a model architecture
 - [debugging-tests.md](development/debugging-tests.md) - debug tests

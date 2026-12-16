@@ -131,7 +131,7 @@ for the earlier ephemeral-parent failure and the limits of these checks.
 | `sdk-build-engineer` | Source CMake, installed consumers, optional dependencies, package targets, pruner implementation and isolated tests | Project lib generation (main session); whole-tree sync (upstream-sync-lead); Intel packages (intel-stack-engineer) |
 | `server-engineer` | `tools/server` HTTP layer, CORS/MCP proxy policy, UI build, server process telemetry and flags | Draft generation (model-spec-engineer); acceptance/RNG (sampling-engineer) |
 | `upstream-porter` | One upstream ggml-org or TheTom PR or commit onto a named branch | Whole-tree syncs (upstream-sync-lead) |
-| `upstream-sync-lead` | Whole-tree syncs per `upstream-merge.md`: inventory, audits, conflict clusters, verification ladder; lib release preparation/audits and API/ABI checks | Hand-resolving markers (merge-conflict-resolver) |
+| `upstream-sync-lead` | Whole-tree syncs via `.claude/skills/llama-fork-sync/SKILL.md`: direct master-into-branch or sanitized upstream merges, owned conflict resolution, preservation audits, verification; lib release preparation and API/ABI checks | Single PR ports (upstream-porter); another worker's assigned conflict files |
 | `merge-conflict-resolver` | Resolving conflict markers in one disjoint file cluster during a merge | Anything else |
 | `a770-benchmarker` | Numbers: throughput, PPL/KLD, capacity, cold JIT; hardening the harnesses | Pass/fail checks (verification-runner) |
 | `verification-runner` | Pass/fail: builds, the CPU-vs-SYCL oracle, `test-backend-ops`, ctest, bisects | Timing (a770-benchmarker) |
@@ -151,6 +151,8 @@ code/tests, with protocol requirements supplied by the other roles. Generic sche
 lifetime belongs to `runtime-memory-engineer`; backend providers and captured graphs remain
 with backend engineers. `sdk-build-engineer` implements packaging, while `upstream-sync-lead`
 audits whole-tree preservation and release readiness.
+
+The `upstream-sync-lead` role and Claude Code `/llama-fork-sync` skill share the same sync procedure. The skill can run in the main session; invoking it does not grant new commit, GPU, or publication permissions. Assign exclusive merge ownership or explicit files before asking the role to resolve conflicts itself; it still cannot spawn agents or publish to GitHub.
 
 ## Precedence
 
@@ -291,7 +293,7 @@ legend and table cells; all other text remains subject to the ASCII rule.
 Trust the code over these lines until they are fixed:
 
 - Fork type slots are TURBO2/3/4 = 43/44/45, TQ3_1S/TQ4_1S = 46/47 and Q8_CR/Q5_CR/Q6_CR = 48/49/50,
-  with `GGML_TYPE_COUNT` = 51. Docs that say "43-47" or "new types after 47" are stale. Re-read
+  followed by TURBO5/6, TQ3_4S and F8_E4M3 at 51/52/53/54 with `GGML_TYPE_COUNT` = 55. Re-read
   `ggml/include/ggml.h` before relying on any number.
 - AGENTS.md: the `sudo systemctl stop/start llama-sycl.cpp.service` steps, the CI workflow,
   `GGML_SYCL_DISABLE_GRAPHS`, "SYCL graph replay killed" (superseded by PR 62), MMQ "disabled",

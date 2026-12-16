@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
@@ -226,16 +227,40 @@ static bool run_invalidation_hook_coverage(ggml_backend_t cpu) {
     ggml_backend_buffer_clear(buffer, 0);
     check("buffer clear", {{buffer_base, buffer_size}});
 
+    const size_t alias_size = ggml_backend_buffer_get_alignment(buffer);
+    ggml_backend_buffer_t alias = ggml_backend_buffer_view(buffer, 0, alias_size);
+    ggml_backend_buffer_t sibling = ggml_backend_buffer_view(buffer, 0, alias_size);
+    GGML_ASSERT(alias && sibling);
+    GGML_ASSERT(ggml_backend_buffer_get_usage(alias) == GGML_BACKEND_BUFFER_USAGE_ANY);
+    ggml_tensor * alias_tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4);
+    GGML_ASSERT(ggml_backend_tensor_alloc(alias, alias_tensor, buffer_base) == GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_set(alias_tensor, data.data(), 0, 16);
+    check("non-weight alias of weights tensor set", {{buffer_base, 16}});
+    ggml_backend_buffer_clear(alias, 0);
+    check("non-weight alias of weights clear", {{buffer_base, alias_size}});
+
     ggml_backend_buffer_set_usage(
             buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     check("weight usage removal", {{buffer_base, buffer_size}});
+    ggml_backend_buffer_set_usage(alias, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    check("alias weight usage", {{buffer_base, alias_size}});
+    ggml_backend_buffer_clear(buffer, 0);
+    check("non-weight parent of weights clear", {{buffer_base, buffer_size}});
+    ggml_backend_buffer_clear(sibling, 0);
+    check("non-weight sibling of weights clear", {{buffer_base, alias_size}});
+    ggml_backend_buffer_free(alias);
+    check("weight alias free", {{buffer_base, alias_size}});
+    ggml_backend_buffer_free(sibling);
+    check("non-weight alias free", {{buffer_base, alias_size}});
 
     ggml_backend_tensor_set(dst, data.data(), 0, 16);
-    check("non-weight tensor set", {});
+    // Non-weight buffers can overlap weight aliases, so usage cannot suppress invalidation.
+    check("non-weight tensor set", {{dst_base, 16}});
 
     ggml_backend_buffer_set_usage(
             buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    check("weight usage restoration", {});
+    // Classification changes notify by address even when the previous usage was non-weight.
+    check("weight usage restoration", {{buffer_base, buffer_size}});
 
     ggml_backend_buffer_reset(buffer);
     check("buffer reset without callback", {});
@@ -249,6 +274,8 @@ static bool run_invalidation_hook_coverage(ggml_backend_t cpu) {
             &reset_context, sizeof(reset_context.data));
     ggml_backend_buffer_set_usage(
             reset_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    // The initial ANY classification may also have weight aliases.
+    check("reset buffer weight usage", {{reset_context.data, sizeof(reset_context.data)}});
     ggml_backend_buffer_reset(reset_buffer);
     check("buffer reset", {
             {reset_context.data, sizeof(reset_context.data)}});
@@ -633,7 +660,8 @@ static bool run_scenario(
         log_capture & capture,
         const char * max_batch = "1",
         const char * required_field = nullptr,
-        const char * dedicated_mmv = "1") {
+        const char * dedicated_mmv = "1",
+        bool async_cpu = false) {
     configure_cache(fail_stage, max_batch, dedicated_mmv);
     capture.clear();
 
@@ -643,6 +671,25 @@ static bool run_scenario(
     if (!scheduler) {
         fprintf(stderr, "%s: failed to create scheduler\n", name);
         return false;
+    }
+    if (async_cpu) {
+        // the provider submits to the device queue from the CPU split: the scheduler refuses the
+        // worker beside a session, and keeps a worker started before the session idle
+        bool bad = ggml_backend_sched_set_async_cpu(scheduler, true);
+        if (bad) {
+            fprintf(stderr, "%s: the CPU split worker started beside a cache session\n", name);
+        } else {
+            ggml_backend_sched_set_moe_cache(scheduler, GGML_MOE_CACHE_MODE_OFF, 0);
+            bad = !ggml_backend_sched_set_async_cpu(scheduler, true);
+            if (bad) {
+                fprintf(stderr, "%s: the CPU split worker did not start without a session\n", name);
+            }
+            ggml_backend_sched_set_moe_cache(scheduler, GGML_MOE_CACHE_MODE_ON, 4);
+        }
+        if (bad) {
+            ggml_backend_sched_free(scheduler);
+            return false;
+        }
     }
     ggml_backend_sched_set_tensor_backend(scheduler, graph.out, cpu);
     if (!ggml_backend_sched_alloc_graph(scheduler, graph.graph) ||
@@ -699,6 +746,11 @@ static bool run_scenario(
     }
     if (required_field) {
         stage_ok &= has_positive_field(log, required_field);
+    }
+    if (async_cpu && log.find("async CPU splits: 0,") == std::string::npos) {
+        // the provider submits to the device queue from the CPU split: no split may run on the worker
+        fprintf(stderr, "%s: a CPU split ran on the worker beside a cache session\n", name);
+        stage_ok = false;
     }
     if (!stage_ok) {
         fprintf(stderr, "%s: cache stage was not observed\n%s", name, log.c_str());
@@ -3046,7 +3098,21 @@ static bool run_optional(
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc == 2 && strcmp(argv[1], "--invalidation-only") == 0) {
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        if (!cpu) {
+            fprintf(stderr, "failed to initialize CPU backend\n");
+            return 1;
+        }
+        const bool ok = run_invalidation_hook_coverage(cpu);
+        ggml_backend_free(cpu);
+        return ok ? 0 : 1;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "usage: test-moe-cache [--invalidation-only]\n");
+        return 1;
+    }
     log_capture capture;
     ggml_log_set(log_callback, &capture);
 
@@ -3259,6 +3325,8 @@ int main() {
     bool ok = run_capability_queries(provider_device, cpu);
     ok &= run_invalidation_hook_coverage(cpu);
     ok &= run_scenario("cache-hit", nullptr, gpu, cpu, graph, reference, capture);
+    ok &= run_scenario("cache-hit-async-cpu", nullptr, gpu, cpu, graph, reference, capture,
+            "1", nullptr, "1", true);
     ok &= run_scenario(
             "cache-generic-mmv", nullptr, gpu, cpu, graph, reference,
             capture, "1", nullptr, "0");

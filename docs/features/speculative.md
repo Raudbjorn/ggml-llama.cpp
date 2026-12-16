@@ -74,10 +74,36 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DFlash.gguf \
 
 `--spec-draft-n-max` is clamped to the draft model's trained block size.
 
+DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the block, and the head is read from the draft model.
+`draft-dflash` runs each of them with the driver of its head.
+The other spec types must match the head of the draft model: `draft-dspark` needs the Markov head, `draft-dflash2` the candidate selector and `draft-lilicorr` the candidate scorer. On a mismatch, speculative decoding is not initialized.
+Without `--spec-type`, the type is detected from the draft model.
+
 See:
 
 - #22105
 
+### DFlash2 (`draft-dflash2`)
+
+[DFlash2](https://inco.ai/blog/dflash2/) adds a local convolution to the DFlash layers and a _candidate selector_ on the block.
+
+DFlash2 drafts convert like DFlash drafts, with `--target-model-dir`:
+
+```bash
+python convert_hf_to_gguf.py <dflash2-draft-dir> \
+    --target-model-dir <target-model-dir> --outtype bf16 --outfile DFlash2.gguf
+
+llama-server -m target.gguf -md DFlash2.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 7 -fa on --jinja
+```
+
+`--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
+
+This fork uses greedy selection for DFlash2. [Distribution acceptance](#mtp-distribution-acceptance) is limited to eligible MTP drafts.
+
+See:
+
+- #27816, #30663
 ### Chained MTP (`--spec-chain N`)
 
 Chained MTP drafts N tokens in one decode. It supports dense Qwen3.5-family models,
@@ -159,7 +185,7 @@ llama-server -m Qwen3-4B.gguf --spec-type draft-mtp-adaptive \
 
 ### DSpark (`draft-dspark`)
 
-DSpark extends DFlash with a semi-autoregressive _Markov head_: the draft still emits a whole
+[DSpark](https://arxiv.org/pdf/2607.05147) extends DFlash with a semi-autoregressive _Markov head_: the draft still emits a whole
 block per forward pass, but each block position's logits are biased by a low-rank term keyed on
 the previous token, chained in-graph across the block. This keeps drafting at one decode per
 block while recovering some of the left-to-right signal that pure block diffusion loses.
@@ -179,8 +205,21 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DSpark.gguf \
 
 `--spec-draft-n-max` is clamped to the draft model's trained block size.
 
-`--spec-draft-conf-min P` truncates each drafted block at the first position whose predicted
-acceptance (from the draft's confidence head, if present) falls below `P` (default 0 = disabled).
+`--spec-draft-p-min P` truncates each drafted block at the first position whose predicted
+acceptance (from the draft's confidence head) falls below `P` (default 0 = disabled).
+Values above 0 require a draft with a confidence head.
+
+Inkling 2 ships its DSpark drafter as `mtp.safetensors` in the model directory. Export it from a local
+checkpoint with `--dspark`; the converter also reads the target's lm head and embedding norm from there:
+
+```bash
+python convert_hf_to_gguf.py /path/to/Inkling-2-Mini --dspark --outtype bf16 --outfile Inkling-2-Mini-DSpark.gguf
+
+llama-server -m Inkling-2-Mini.gguf -md Inkling-2-Mini-DSpark.gguf \
+    --spec-type draft-dspark --spec-draft-n-max 3 -fa on --jinja
+```
+
+The Inkling 2 DSpark drafter uses greedy selection in this fork.
 
 Currently only standalone drafts (converted via `--target-model-dir`) with a Qwen3 backbone are
 supported; support for other backbones (e.g. Gemma4) is planned. DeepSeek-V4 does not use a
@@ -194,6 +233,26 @@ convert the same way.
 See:
 
 - #25173
+
+### LiliCorr (`draft-lilicorr`)
+
+[LiliCorr](https://arxiv.org/pdf/2608.20530) puts a _candidate scorer_ on the DFlash block: a small transformer over the top-k candidates
+of each block position, conditioned on the target's hidden state at the last position, scores the paths through the block like the DFlash2 selector.
+
+LiliCorr drafts (`LiLiCorrDraftModel`) convert with `--target-model-dir`:
+
+```bash
+python convert_hf_to_gguf.py <lilicorr-draft-dir> \
+    --target-model-dir <target-model-dir> --outtype bf16 --outfile LiliCorr.gguf
+
+llama-server -m target.gguf -md LiliCorr.gguf --spec-type draft-lilicorr -fa on --jinja
+```
+
+`--spec-draft-p-min P` truncates the draft at the first step whose scorer probability falls below `P`.
+
+See:
+
+- #30506
 
 ### n-gram Cache (`ngram-cache`)
 
@@ -269,7 +328,7 @@ llama-server ... --spec-type ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-
 
 Applications:
 
-- Iterating over a block of text/code (e.g. in llama.vim)
+- Iterating over a block of text/code (e.g. in [llama.vim](https://github.com/ggml-org/llama.vim))
 - Reasoning models (when they have to repeat their thinking in the final answer)
 - Summarization
 
@@ -305,7 +364,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -332,6 +391,9 @@ Use exactly one of these options:
 --spec-draft-n-min                      N
                                         minimum number of draft tokens to use for speculative decoding (default: 0)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN)
+--spec-draft-n-ubatch                   N
+                                        physical maximum batch size of the draft context, use a smaller value to spare VRAM (default: 0 - same as --n-ubatch)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
 --spec-draft-n-min-adaptive             N
                                         minimum adaptive MTP draft depth; the depth starts here and never drops below it (default: 3)
                                         (env: LLAMA_ARG_SPEC_DRAFT_N_MIN_ADAPTIVE)
@@ -452,8 +514,10 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `none` | No speculative decoding (default) |
 | `draft-simple` | Use a simple draft model for speculation |
 | `draft-eagle3` | Use an EAGLE-3 draft model that reads the target's hidden states |
-| `draft-dflash` | Use a DFlash block-diffusion draft model that emits a block per step |
+| `draft-dflash` | Use a DFlash block-diffusion draft model that emits a block per step (also DFlash2, DSpark and LiliCorr drafts, resolved from the model) |
+| `draft-dflash2` | Use a DFlash2 draft model (DFlash + local convolution + candidate selector) |
 | `draft-dspark` | Use a DSpark draft model (DFlash backbone + semi-autoregressive Markov head) |
+| `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
 | `draft-mtp-adaptive` | MTP with an adaptive draft depth tuned per sequence at runtime |
 | `ngram-cache` | Use n-gram cache lookup |
@@ -547,3 +611,87 @@ statistics ngram_map_k: #calls(b,g,a) = 6 1690 26, #gen drafts = 26, #acc drafts
 
 To measure the end-to-end effect of speculative decoding (throughput, latency, and draft acceptance) across diverse prompts, see the SPEED-Bench client in [tools/server/bench/speed-bench](../../tools/server/bench/speed-bench/README.md).
 It runs against a running `llama-server` and can compare a baseline run against a speculative-decoding run.
+
+## MTP distribution acceptance
+
+The CLI rejects `--spec-draft-sampling probabilistic` because it does not bind the candidate rows to the finalized proposal. For MTP, use `LLAMA_SPEC_SAMPLE_TEMP` instead.
+
+`LLAMA_SPEC_SAMPLE_TEMP` is disabled when unset or zero. A finite positive value
+samples eligible non-chained host MTP drafts and records their sparse proposal
+distributions for target rejection sampling. `LLAMA_SPEC_DRAFT_TOPP` defaults to
+1 and must be finite in `(0, 1]`. Use `--no-spec-draft-backend-sampling` for the
+host drafting path. Unsupported constrained/stateful or backend-selected target
+samplers, chained drafting and unavailable/consumed proposal distributions retain
+whole-block exact-match fallback. Positive target temperature and a supported
+stateless sampler chain are required for distribution acceptance.
+
+With cycle logging enabled, proposal-bound `q_records` distinguish the sampled
+token/probability from top-1 diagnostics. Proposal state is single-use even when
+logging is disabled; checkpoint repair never samples an already completed
+decision again. See the [P06 evidence and compatibility limits](../research/speculative/kmic68-distribution-acceptance-2026-10-11.md).
+
+## MTP cycle logging and phase profiling
+
+Set `LLAMA_SPEC_LOG=/absolute/path/cycles.jsonl` to append one JSON object per
+completed MTP proposal. Set `LLAMA_SPEC_PROFILE=1` to add context synchronization
+at draft and target verification boundaries. Both settings are read during
+speculative initialization. Logging alone adds no synchronization and reports
+`timing_mode=host_unsynchronized`; profiling reports `synchronized`. With neither
+setting, MTP selects a compile-time non-recording token loop. Log open, write,
+flush, and close failures abort the instrumented process.
+
+Schema version 1 identifies the process launch, server request/task, proposal,
+sequence, and sequence-local cycle. `attempts` and `top1_probabilities` include
+the probability-stop candidate and all candidates later removed by `n_min` or
+`n_max`. `proposal_tokens` is an immutable snapshot taken after selection and
+clamping. `drafted_count` counts that snapshot; `accepted_count` is the server's
+final replay-adjusted count. Unselected or cancelled proposals retain attempts
+but contribute zero drafted and accepted tokens. `outcome` distinguishes
+`completed` and `cancelled` cycles. Cancelled cycles retain every verification
+invocation that ran, including phases shared with completed participants; an
+open phase delays the row until that invocation ends. A `spec_cycle_start` diagnostic
+allows the verifier to detect missing and duplicate completion rows.
+
+`draft_phase` and `verify_phases` contain independent invocation IDs, proposal
+and sequence participants, participant counts, start/end times, wall time, and
+synchronization overhead. Participants with proposal ID zero are other target
+sequences sharing the invocation. Each shared phase has the same metadata in
+all referencing rows. A replay can span multiple verification invocations, so
+`verify_phases` is an array; it is empty for an unselected proposal that never
+entered verification. Shared
+phase times are not exclusive sequence costs and must be deduplicated by
+`(launch_id, phase_id)` before averaging. `verify_sample_wall_us` is null for
+zero or multiple verify phases, and `additive_residual_us` is available only
+for completed cycles with one-to-one single-sequence phases.
+
+`cycle_wall_us` covers the sequence's elapsed cycle, including scheduling waits.
+`inter_phase_wait_us` measures draft end to the first verification start. For a
+single-sequence verify, completion includes the phase's trailing synchronization;
+shared cycles finish individually. `spec_profile` reports cumulative draft,
+verify, and sequence-cycle means with separate sample counts after each group
+of at least 64 samples in every scope. These counts include cancelled cycles
+and their actual phases; cancellation does not erase incurred work. The real-model
+success verifier rejects cancelled cycles in a successful response. The profiler
+does not add differently scoped means.
+
+The real-model verifier warms a separate uninstrumented process, rotates the
+JSONL file, asserts MTP initialization before sending requests, reconciles six
+requests against response `draft_n` and `draft_n_accepted`, then collects enough
+cycles for the profile report. Use the repository's sole-tenancy and fault-gate
+protocol and a Qwen4Exp target/head pair:
+
+```bash
+flock -w 900 /tmp/a770.lock timeout 2400 python3 scripts/perf/verify-spec-cycle-log.py \
+    --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf \
+    --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl \
+    --log /tmp/p04-spec-cycles.jsonl --profile
+```
+
+Use `--server-args` for the campaign's explicit model placement. The verifier
+records command/build/model provenance, response mappings, both server logs,
+and before/after kernel logs alongside the cycle log. It never changes services
+or downloads models. Synthetic lifecycle tests are `test-speculative-cycle` and
+`python3 -m unittest scripts.test_spec_cycle_log`; setting `SPEC_CYCLE_TEST_BIN`
+to the compiled test enables writer-failure, identity-mismatch, and 64-sample
+recorder checks. Synthetic checks do not establish real-model reconciliation,
+A770 timing validity, or performance gains.

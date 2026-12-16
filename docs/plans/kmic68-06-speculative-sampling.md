@@ -40,10 +40,14 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
 - **R06.12 (Ubiquitous):** The `common_sampler` clone, copy, and reset operations shall maintain deterministic distribution-acceptance RNG state.
 - **R06.13 (Event-driven):** WHEN all `G` draft tokens are accepted, the distribution acceptor shall append one terminal target token sampled from `p_G`.
 - **R06.14 (State-driven):** WHILE P04 cycle logging and P06 are enabled, the cycle artifact shall serialize the proposal identity, drafted token IDs, and every sparse token/probability pair in `q`.
-- **R06.15 (State-driven):** WHILE a proposal is consumed, invalidated, or replaced by checkpoint replay, speculative acceptance shall use the existing exact-match path.
+- **R06.15 (State-driven):** WHILE a new speculative acceptance attempt references a consumed, invalidated, or checkpoint-replaced proposal, it shall use the existing exact-match path. Cache repair of an already completed distribution decision shall preserve its selected tokens and committed sampler/RNG state without repeating acceptance or reusing proposal distributions.
 - **R06.16 (Event-driven):** WHEN distribution-recording acceptance begins, the acceptor shall prevalidate every proposal distribution and target row before mutating the live sampler or RNG.
 
 ## Approach
+
+Audit `common_sampler_sample_and_accept_n_rejection` and all callers first.
+Reuse compatible shared arithmetic; the existing function does not establish
+the transactional preflight, proposal identity, or RNG guarantees below.
 
 1. Parse both environment variables once during speculative initialization.
    Unset top-p becomes 1.0; malformed, non-finite, negative temperature, or top-p
@@ -81,16 +85,26 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
 8. Preserve the existing `G+1` return contract. If all `G` drafts survive,
    sample, accept, and append the terminal token at `idxs[G]` from `p_G`.
    Server and speculative-simple consumers must receive `G+1`, not mistake full
-   acceptance for replay.
+   acceptance for replay. This includes a final accepted draft token that is
+   end-of-generation (EOG): the acceptor still returns the bonus, but consumers
+   stop at the first EOG under the active stopping policy and discard the rest
+   of the returned vector. They must not emit or decode the post-EOG bonus;
+   terminate/release the sequence through the existing stop path. An explicit
+   ignore-EOG policy retains its existing behavior.
 9. Mark a proposal consumed after one acceptance attempt. When replay replaces
    `slot.spec_draft` with an accepted prefix plus correction, clear/invalidate
-   its distributions even if vector length happens to match. Replayed rounds
-   always use exact-match until a fresh proposal ID and distributions are made.
+   its distributions even if vector length happens to match. A new acceptance
+   attempt uses exact-match until a fresh proposal ID and distributions are made.
+   Cache repair of a completed distribution decision instead materializes its
+   already selected prefix and correction without another draw, preserving the
+   committed sampler/RNG state. Repair-only passes may record actual verification
+   work but do not increment exact-match attempts without actual sampling.
 10. Extend the P04 selected cycle row with versioned `q_records`: proposal ID,
    draft index/token, sparse token/probability pairs, probability sum, and schema
    version. The verifier rejects missing, duplicate, corrupt, or cross-proposal
    records. Baseline rows explicitly state `q_records=null`.
 11. Add seeded corpus and server tests for full acceptance/terminal bonus,
+   full acceptance with EOG at the final and an earlier draft position,
    rejection, invalid final-row distribution, target backend token at any index,
    late validation failure with pristine fallback, consumed proposal reuse, same-
    length replay replacement, server, and speculative-simple.
@@ -109,6 +123,7 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
 - `common/sampling.h:85-89` - current acceptor declarations.
 - `tools/server/server-context.cpp:3414-3416,4302-4377` - proposal handoff, replay replacement, acceptor selection, and final stats.
 - `examples/speculative-simple/speculative-simple.cpp:193-200,269-270` - non-server `G+1` consumer.
+- `tools/server/server-context.cpp:4388-4407` and `examples/speculative-simple/speculative-simple.cpp:317-325` - consumer stop handling must discard the post-EOG suffix.
 - `tests/test-sampling.cpp` - seeded confidence-bounded distribution corpus.
 - `scripts/perf/verify-spec-distribution.py` - planned P04/`q_records` A770 comparison.
 
@@ -133,6 +148,17 @@ After P04 is complete, stop the service, verify A770 sole tenancy, name the
 kernel driver/build/model, and compare the current exact-match path with P06 at
 temperature 0.8:
 
+The planned verifier launches fresh processes with explicit environments. Map
+`--draft-temperature 0.8` to `LLAMA_SPEC_SAMPLE_TEMP=0.8` and
+`--draft-top-p 1.0` to `LLAMA_SPEC_DRAFT_TOPP=1.0` only in the enabled arm.
+Unset both variables in the baseline, regardless of the parent environment.
+Set `LLAMA_DRAFT_TOP_K=10` in both arms, pass `--target-temperature` to the
+request's target sampling parameters, and keep backend draft sampling disabled.
+Enable P04 logging separately for both arms. Record the resolved settings and
+require an eligible enabled proposal with non-null `q_records` plus baseline
+exact-match selection with `q_records=null`; CLI arguments alone are not proof
+that distribution recording ran.
+
 ```bash
 timeout 1800 python3 scripts/perf/verify-spec-distribution.py --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl --repeats 2 --seed 123 --target-temperature 0.8 --draft-temperature 0.8 --draft-top-p 1.0 --spec-args='--spec-type draft-mtp --no-spec-draft-backend-sampling' --baseline-log /tmp/p06-baseline.jsonl --enabled-log /tmp/p06-enabled.jsonl --q-artifact /tmp/p06-q-records.jsonl --report /tmp/p06-report.json
 ```
@@ -146,12 +172,18 @@ Expected evidence:
   support, and positive sampled-token mass;
 - full acceptance returns exactly `G+1` tokens to both server and
   speculative-simple consumers;
+- EOG fixtures retain the acceptor's `G+1` contract while both consumers emit
+  nothing and schedule no decode after the first effective EOG, including the
+  bonus; the existing ignore-EOG policy is tested separately;
 - invalid or late target/distribution checks leave original sampler/RNG state
   untouched and restart the old whole-block exact-match path;
 - consumed and replay-replaced proposals cannot reuse stale distributions,
   including same-length correction replacement;
 - baseline and enabled P04 logs report accepted/drafted totals for the same six
   requests and the report records their acceptance ratio;
+- subprocess-environment fixtures prove enabled variable mapping and baseline
+  unsetting even under conflicting inherited values; runtime evidence confirms
+  enabled `q_records` and baseline exact-match rather than two disabled arms;
 - every disabled/fallback condition reaches exact-match, invalid environment
   values name the variable, and the post-run GPU fault gate passes.
 

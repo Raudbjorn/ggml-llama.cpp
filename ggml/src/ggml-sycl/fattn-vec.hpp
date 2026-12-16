@@ -73,14 +73,11 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const int32_t ne33,
                         const int32_t nb31,
                         const int32_t nb32,
-                        const int64_t nb33) {
+                        const int64_t nb33,
+                        const fattn_bias_indexed bias) {
+    GGML_UNUSED(bias);
 
 #ifdef SYCL_FLASH_ATTN
-    // Skip unused kernel variants for faster compilation:
-    if constexpr (use_logit_softcap && !(D == 128 || D == 256)) {
-        return;
-    }
-
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
@@ -94,8 +91,10 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     constexpr bool K_is_turbo = (type_K == GGML_TYPE_TURBO2_0 || type_K == GGML_TYPE_TURBO3_0 || type_K == GGML_TYPE_TURBO4_0);
     constexpr bool V_is_turbo = (type_V == GGML_TYPE_TURBO2_0 || type_V == GGML_TYPE_TURBO3_0 || type_V == GGML_TYPE_TURBO4_0);
     constexpr bool has_turbo = K_is_turbo || V_is_turbo;
-    static_assert(!(has_turbo && use_logit_softcap && D > 512),
-        "turbo FA softcap not supported for D > 512");
+    // The Turbo path applies softcap after its dot product, including at D=512.
+    if constexpr (use_logit_softcap && !(D == 128 || D == 256 || (has_turbo && D == 512))) {
+        return;
+    }
     constexpr bool K_is_unquantized = (type_K == GGML_TYPE_F16 || K_is_turbo);
     constexpr bool V_is_unquantized = (type_V == GGML_TYPE_F16 || V_is_turbo);
 
@@ -678,6 +677,9 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr size_t nbytes_shared = 0;
 
     const auto arch = ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch;
+    // D=512 does not fit the default register file; it spills up to 343 bytes per thread, against at most 57 for D <= 256. This kernel is decode only, so thread occupancy is not the limit. It is 1.9x faster at every KV depth on Battlemage.
+    constexpr bool use_large_grf = D >= 512;
+
     const int nthreads = ggml_sycl_fattn_vec_get_nthreads_device(arch);
     // 256 threads would overflow the 64 KB work-group local memory at D == 512, so keep 128 there.
     // if constexpr, not a runtime if: a runtime guard still instantiates the D == 512
@@ -688,7 +690,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
             constexpr int nwarps = nthreads_hw / warp_size;
             launch_fattn<D, cols_per_block, 1,
                          flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                            q8_quants_first, use_logit_softcap, warp_size, nthreads_hw>, warp_size, false>(
+                                            q8_quants_first, use_logit_softcap, warp_size, nthreads_hw>, warp_size, false, use_large_grf>(
                 ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
             return;
         }
@@ -698,7 +700,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr int nwarps = nthreads_hw / warp_size;
     launch_fattn<D, cols_per_block, 1,
                  flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                    q8_quants_first, use_logit_softcap, warp_size, nthreads_hw>, warp_size, false>(
+                                    q8_quants_first, use_logit_softcap, warp_size, nthreads_hw>, warp_size, false, use_large_grf>(
         ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
 }
 
@@ -749,23 +751,6 @@ void ggml_sycl_flash_attn_ext_vec_case_q8_quants_first(ggml_backend_sycl_context
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_0); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_1); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0);
-// NB: only the same-type TURBO* pairs below are extern-declared: those are the
-// ones defined in template-instances/fattn-vec-instance-tq*.cpp. Mixed turbo
-// pairs (K != V) are instantiated implicitly in fattn.cpp's dispatch.
-// Declaring a turbo pair extern without a matching instance definition causes
-// undefined references once linked statically (GGML_BACKEND_DL=OFF); it only
-// "worked" as a lazily-resolved DL module.
-// D=64 is omitted: turbo blocks span 128 elements, so dispatch requires
-// D % 128 == 0 (see FATTN_VEC_CASES_TURBO_D and the static_asserts in
-// vec_dot_fattn_vec_KQ_turbo_generic).
-#define EXTERN_DECL_FATTN_VEC_TURBO_CASES(type_KV)              \
-    extern DECL_FATTN_VEC_CASE(128, type_KV, type_KV);          \
-    extern DECL_FATTN_VEC_CASE(256, type_KV, type_KV);          \
-    extern DECL_FATTN_VEC_CASE(512, type_KV, type_KV);
-
-EXTERN_DECL_FATTN_VEC_TURBO_CASES(GGML_TYPE_TURBO2_0)
-EXTERN_DECL_FATTN_VEC_TURBO_CASES(GGML_TYPE_TURBO3_0)
-EXTERN_DECL_FATTN_VEC_TURBO_CASES(GGML_TYPE_TURBO4_0)
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)

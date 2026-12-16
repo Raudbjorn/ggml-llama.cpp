@@ -27,11 +27,14 @@ static void test_turbo_type_predicate() {
     check(ggml_type_is_turbo(GGML_TYPE_TURBO2_0), 1, "turbo2 is a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_TURBO3_0), 1, "turbo3 is a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_TURBO4_0), 1, "turbo4 is a turbo KV type");
+    check(ggml_type_is_turbo(GGML_TYPE_TURBO5_0), 1, "turbo5 is a turbo KV type");
+    check(ggml_type_is_turbo(GGML_TYPE_TURBO6_0), 1, "turbo6 is a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_F16),      0, "f16 is not a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_F32),      0, "f32 is not a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_BF16),     0, "bf16 is not a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_Q8_0),     0, "q8_0 is not a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_TQ3_1S),   0, "turbo weight types are not turbo KV types");
+    check(ggml_type_is_turbo(GGML_TYPE_TQ3_4S),   0, "TQ3_4S is a weight type, not a KV type");
 }
 
 static void test_adaptive_mode_matrix() {
@@ -99,6 +102,12 @@ static void test_auto_asymmetric_turbo_k() {
     check(
         llama_kv_cache_auto_asymmetric_turbo_k(false, 6, false, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0),
         true, "high-GQA non-Qwen fires on the ratio trigger alone");
+    check(
+        llama_kv_cache_auto_asymmetric_turbo_k(false, 6, false, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO6_0),
+        true, "high-GQA CPU turbo6 uses the same K policy");
+    check(
+        llama_kv_cache_auto_asymmetric_turbo_k(false, 6, false, GGML_TYPE_TURBO6_0, GGML_TYPE_TURBO5_0),
+        false, "explicit asymmetric CPU KV types stay unchanged");
     check(
         llama_kv_cache_auto_asymmetric_turbo_k(false, 6, true, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0),
         true, "high-GQA Qwen fires (both triggers hold)");

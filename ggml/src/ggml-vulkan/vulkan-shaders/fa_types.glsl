@@ -3,14 +3,6 @@
 
 #include "ggml_type_ids.glsl"
 
-// Fork type ids not covered by the shared header above (ids 43-47). Keep in
-// sync with the GGML_TYPE_TURBO*/TQ*_1S enum values in ggml.h.
-#define GGML_TYPE_TURBO2_0 43u
-#define GGML_TYPE_TURBO3_0 44u
-#define GGML_TYPE_TURBO4_0 45u
-#define GGML_TYPE_TQ3_1S   46u
-#define GGML_TYPE_TQ4_1S   47u
-
 // Number of matrix elements per buffer block, derived from the K/V type spec
 // constant. F32 is treated as a vec4 "block" of 4 floats. F16 uses block size 1
 // and bypasses the dequant path entirely. Quants follow their ggml block sizes.

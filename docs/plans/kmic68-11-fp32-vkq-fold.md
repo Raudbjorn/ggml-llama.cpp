@@ -134,10 +134,10 @@ than leave a dormant knob or TILE follow-up.
 - No runtime/build opt-out remains after acceptance; rollback reverts the
   isolated VEC change.
 - A TILE-family experiment is a separate plan.
-  `ggml/src/ggml-sycl/common.hpp:52` defines `SYCL_FAST_FP16` unconditionally,
-  selecting TILE's `half2 VKQ` at `fattn-tile.hpp:763-802` even with
-  `GGML_SYCL_F16=OFF`. A separate precision experiment should therefore cover
-  TILE with that build flag both on and off; P11 leaves TILE unchanged.
+  `ggml/src/ggml-sycl/common.hpp` defines `SYCL_FAST_FP16` unconditionally,
+  selecting TILE's `half2 VKQ` in `fattn-tile.hpp` even with
+  `GGML_SYCL_F16=OFF`. Test TILE precision with that flag both on and off
+  in a separate experiment. P11 leaves TILE unchanged.
   This observation is recovered from
   `strt/ggml-llama-plans/docs/plans/kmic68-11-fp32-vkq-fold.md` under the
   research-rescue root (SHA256

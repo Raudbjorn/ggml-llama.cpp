@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "speculative-cycle.h"
 
 struct common_speculative;
 
@@ -65,6 +66,9 @@ struct common_speculative_output_limits {
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft);
 
+// return true if the target and draft models have compatible vocabs
+bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
+
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq);
 
 void common_speculative_free(common_speculative * spec);
@@ -88,9 +92,20 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // Optional candidate rows for callers. MTP verification uses the finalized proposal, not this buffer.
+    std::vector<std::vector<llama_token_data>> * result_q = nullptr;
+
+    // the target's temp and seed, read only when the drafter samples probabilistically
+    float    temp = 1.0f;
+    uint32_t seed = LLAMA_DEFAULT_SEED;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+
+// Request/proposal metadata stays behind the opaque context, outside the legacy parameter layout.
+void common_speculative_set_request_id(common_speculative * spec, llama_seq_id seq_id, int64_t request_id);
+uint64_t common_speculative_get_proposal_id(const common_speculative * spec, llama_seq_id seq_id);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
@@ -110,6 +125,40 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// Immutable MTP snapshot; also available with P06 enabled and cycle logging disabled.
+struct common_sampler;
+struct common_speculative_sampling_config {
+    float temperature = 0;
+    float top_p = 1;
+};
+// Pure parser for initialization and environment fixtures; error names the rejected variable/value.
+bool common_speculative_sampling_parse(const char * temperature, const char * top_p,
+        common_speculative_sampling_config & config, std::string & error);
+// Completed P06 decisions may need KV repair, but must never be sampled again.
+// The caller's draft stores the selected prefix plus the unprocessed correction.
+struct common_speculative_repair {
+    bool pending = false;
+    size_t n_draft = 0;
+
+    bool prepare(llama_tokens & draft, const llama_tokens & selected, bool stops_at_eog);
+    size_t n_decode(const llama_tokens & draft) const;
+    llama_tokens finish(const llama_tokens & draft);
+    void clear();
+};
+
+llama_tokens common_speculative_sample_and_accept(common_speculative * spec, llama_seq_id seq,
+        common_sampler * sampler, llama_context * ctx, const std::vector<int> & idxs,
+        const llama_tokens & draft, uint64_t proposal, bool replay, bool grammar_first = false,
+        bool * used_distribution = nullptr);
+void common_speculative_invalidate(common_speculative * spec, llama_seq_id seq);
+
+const common_speculative_cycle_record * common_speculative_cycle_get(const common_speculative * spec, llama_seq_id seq);
+void common_speculative_cycle_finish(common_speculative * spec, llama_seq_id seq, uint64_t proposal, size_t accepted);
+void common_speculative_cycle_cancel(common_speculative * spec, llama_seq_id seq);
+std::shared_ptr<common_speculative_cycle_phase> common_speculative_verify_begin(
+        common_speculative * spec, const std::vector<common_speculative_cycle_participant> & participants);
+void common_speculative_verify_end(common_speculative * spec, const std::shared_ptr<common_speculative_cycle_phase> & phase);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

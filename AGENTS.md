@@ -101,11 +101,15 @@ Q (f32/f16)
 | Q8_CR | 48 | 272B | ConvRot weight quant, block=256 |
 | Q5_CR | 49 | 176B | ConvRot weight quant, block=256 |
 | Q6_CR | 50 | 210B | ConvRot weight quant, block=256 |
-| COUNT | 51 | | |
+| TURBO5_0 | 51 | 82B | CPU KV, 4-bit magnitude + sign |
+| TURBO6_0 | 52 | 98B | CPU KV, 4-bit low + 2-bit high |
+| TQ3_4S | 53 | 56B | CPU weight quant, block=128 |
+| F8_E4M3 | 54 | 1B | FP8, block=1 |
+| COUNT | 55 | | |
 
 All turbo KV: `QK_TURBO* = 128`. Block layouts in `ggml-common.h:260-343` with `static_assert` guards.
 
-**ABI hazard**: Enum 42 is upstream's next free slot. GGUF serializes enums numerically -- collision risk on rebase.
+**ABI hazard**: Runtime type IDs differ from GGUF wire IDs. FP8, turbo2 and turbo5 use wire IDs 43, 51 and 54 respectively. Keep the C++ and Python reader/writer mappings in sync.
 
 ## Key Directories
 
@@ -187,6 +191,21 @@ token precedence is `HF_TOKEN` then
 edited directly. Server-only GCP behavior: when `AIP_MODE=PREDICTION`,
 `AIP_HTTP_PORT` overrides the CLI port.
 
+### Scheduler input-copy policy
+
+`GGML_SCHED_COPY_SYNC` defaults to synchronous copies. Only the exact value `0`
+opts into experimental stream-ordered copies; unset, `1`, empty, or other strings
+keep synchronization. It is cached process-wide on first scheduler use, so set
+it before launch. The opt-in requires single-device SYCL, a single-copy scheduler,
+compatible non-mapped host input, and an upload-completion event for mutable
+sources. Disabled mode allocates no extra upload event. CPU lifetime tests and the
+A770 gate pass, but model-output equivalence remains unproven; do not enable this
+by default or claim a speedup from the current evidence. For A/B runs use explicit
+`0` versus `1` and require a nonzero `stream-ordered input copies` counter in the
+opt-in arm (`-lv 5` for completion, `-v` for bench).
+Full contract, examples, exclusions, and evidence:
+[SYCL scheduler input-copy synchronization](docs/backend/SYCL.md#scheduler-input-copy-synchronization).
+
 ### GPU Discipline (mandatory before timing runs)
 
 ```bash
@@ -202,11 +221,11 @@ sudo systemctl start llama-sycl.cpp.service
 ```bash
 # Product bench
 ./build-sycl/bin/llama-bench -m model.gguf -ngl 99 -fa 1 \
-  -ctk turbo3 -ctv turbo3 -p 512 -n 128 -r 3
+  -ctk turbo3 -ctv turbo3 -p 512 -n 512 -r 3
 
 # Depth sweep
 ./build-sycl/bin/llama-bench -m model.gguf -ngl 99 -fa 1 \
-  -ctk turbo3 -ctv turbo3 -p 0 -n 128 -d 0,4096,16384
+  -ctk turbo3 -ctv turbo3 -p 0 -n 512 -d 0,4096,16384
 
 # Perplexity
 ./build-sycl/bin/llama-perplexity -m model.gguf -ngl 99 -fa 1 \

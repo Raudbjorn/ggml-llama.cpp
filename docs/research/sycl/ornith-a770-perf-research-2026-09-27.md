@@ -85,7 +85,7 @@ smaller than first stated, and still not fully explained by bytes alone.
   `sycl-a770-round2-decode-candidates-2026-07-25.md` section C0 was never
   implemented; the 2026-08-13 probe that confirmed its premise is the last
   word on it.
-- **SYCL graph capture accepts a MUL_MAT_ID node only on the fused
+- **At `589bf18cb`, SYCL graph capture accepted a MUL_MAT_ID node only on the fused
   single-token decode path** (`check_graph_compatibility` mirrors that path's
   dispatch checks), so a graph with an n>1 MUL_MAT_ID (prefill, speculative
   verify) is not captured. When ID reordering applies (optimization on and
@@ -208,8 +208,10 @@ baseline, one change per run):
    GGML_SYCL_FA_PROFILE=1`, then stop the service so the profile prints.
    Yields the real fit placement (n_gpu_layers, per-layer overrides, buffer
    sizes) and `replay_calls` vs `direct_calls`. If `direct_calls` dominates,
-   graph capture is not engaging for Ornith and the compat gate in
-   `check_graph_compatibility` (MUL_MAT_ID / async alloc) is the place to look.
+   check the fused single-token dispatch conditions first. At this revision,
+   only optimized Q4_K/Q5_K/Q6_K expert reordering also requires async USM
+   allocation. Newer builds can also capture a device-scheduled grouped
+   GEMM (see `ggml_sycl_mul_mat_id_needs_sync`).
 3. **Prefill**: `-ub 2048` (fit will move one or two expert layers to the CPU
    to pay for the compute buffer; check tg does not regress), and
    `--no-op-offload` as a separate A/B. Also `GGML_OP_OFFLOAD_MIN_BATCH=1024`
@@ -278,9 +280,10 @@ operator output alone did not establish which implementation ran.
 Correctness: q5_K / q8_0 / iq4_nl / iq3_s `MUL_MAT`, `MUL_MAT_VEC_FUSION` (1265 cases) and
 `MUL_MAT_ID` all pass against CPU; `test-sycl-turbo-correctness` default sweep 0 GATE-FAIL. The
 `MUL_MAT_ID` sweep aborts at the TQ3_1S / TQ4_1S cases (`unsupport src0 data type` in
-`ggml_sycl_op_mul_mat_vec_q`) on the pre-PR binary as well: SYCL `supports_op` accepts MoE
-matmuls on the TQ weight types but no matvec kernel exists. Pre-existing fork bug, not caused
-by these PRs.
+`ggml_sycl_op_mul_mat_vec_q`) on the pre-PR binary as well. At that revision, SYCL
+`supports_op` accepted these MoE matmuls, but MMVQ lacked cases for both TQ types.
+DMMV already had single-token matvec kernels for both. The current router excludes
+TQ weights from MMVQ and limits their SYCL matmul support to single-token inputs.
 
 **Pre-existing multi-column MMVQ cliff on the A770 (Q4_K, the Ornith weight type).** Same probe,
 `MUL_MAT` q4_K, us per call:

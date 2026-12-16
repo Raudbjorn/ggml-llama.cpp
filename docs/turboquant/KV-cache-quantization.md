@@ -9,12 +9,14 @@ against f16, before head padding and cache metadata.
 | `turbo2` | `GGML_TYPE_TURBO2_0` | 43 | 34 | 2.125 | 7.53x |
 | `turbo3` | `GGML_TYPE_TURBO3_0` | 44 | 50 | 3.125 | 5.12x |
 | `turbo4` | `GGML_TYPE_TURBO4_0` | 45 | 68 | 4.25 | 3.76x |
+| `turbo5` | `GGML_TYPE_TURBO5_0` | 51 | 82 | 5.125 | 3.12x |
+| `turbo6` | `GGML_TYPE_TURBO6_0` | 52 | 98 | 6.125 | 2.61x |
 
 The layouts in `ggml/src/ggml-common.h` are authoritative. Turbo4 retains the
-fork's `rnorm` field. These formats are intended for runtime KV caches;
-model-weight formats `TQ3_1S` and `TQ4_1S` use enums 46 and 47, respectively,
-and 32-value blocks of 16 and 20 bytes. TheTom's enum assignments and Turbo4
-layout differ; GGUF files are not interchangeable merely because names match.
+fork's `rnorm` field. These formats are intended for runtime KV caches.
+The `TQ3_1S` and `TQ4_1S` weight formats use IDs 46 and 47 and 32-value
+blocks of 16 and 20 bytes. Check type IDs and layouts before exchanging
+GGUF files between forks; a matching name does not imply compatibility.
 
 ## Usage
 
@@ -25,10 +27,14 @@ llama-cli -m model.gguf -c 8192 -ngl 99 -fa on \
 ```
 
 The flags also apply to `llama-server`, `llama-bench`, and `llama-perplexity`.
-Use a backend and head shape that support the requested operations. Flash
-attention is recommended. With flash attention disabled, the fork permits
-TurboQuant through MUL_MAT attention and dequantizes turbo V to F32 at
-attention time. Other quantized V formats still require flash attention.
+Use a backend and head shape that support the requested operations. Requesting
+a turbo cache with flash attention disabled automatically enables it, except
+on incompatible models such as Grok, where context creation fails.
+
+`turbo5` and `turbo6` use CPU kernels only. Keep the cache on the host
+with `-nkvo` when offloading model layers. Turbo5 stores a 4-bit magnitude
+and a sign bit; turbo6 splits each index into 4 low and 2 high bits.
+Both use the same 128-value rotation and corrected norm as the other tiers.
 
 ## Model-specific quality
 
@@ -70,7 +76,12 @@ kernels for every operation. CUDA, HIP, and Metal are not built in this fork.
 
 ```sh
 llama-quantize model-f16.gguf model-tq4.gguf TQ4_1S
+llama-quantize model-f16.gguf model-tq3-4s.gguf TQ3_4S
 ```
+
+`TQ3_4S` (tensor ID 53, file type 47) stores four groups of 32 weights
+with one shared f16 scale and eight 6-bit half-group scales. Each block is
+56 bytes (3.5 bits per weight). This fork supports it on CPU only.
 
 Compression ratios are layout facts, not speed or model-quality results.
 Use the synthetic correctness tests and model-level PPL/KLD probes described
