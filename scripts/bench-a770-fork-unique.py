@@ -219,6 +219,10 @@ def collect_product_provenance(
         "repository_commit": _capture_command(
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"]
         ),
+        "tracked_changes": _capture_command(
+            ["git", "-C", str(repo_root), "diff", "--stat", "--no-ext-diff", "HEAD", "--"]
+        ),
+        "icpx_version": _capture_command(["icpx", "--version"], baseline_effective),
         "llama_cli_version": _capture_command(
             [str(bin_dir / "llama-cli"), "--version"], baseline_effective
         ),
