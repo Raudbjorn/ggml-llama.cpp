@@ -1,0 +1,1461 @@
+{
+  "recovered_on": "2026-10-10",
+  "comparison_revision": "3c3c87167",
+  "transformations": [
+    "ASCII normalization of prose and tables; archival LFS source bytes preserved",
+    "Removed ChatGPT export-only citation markers",
+    "Added historical/supersession banners",
+    "Relinked copied and canonical documents; non-copied local links labeled external",
+    "JSON serialized with ASCII escapes; values preserved",
+    "Stream-copy runtime-contract link pinned to its source Git revision because that section is absent from this checkout"
+  ],
+  "files": [
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/ALL-TABLES.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/ALL-TABLES.md",
+      "source_sha256": "112a30e326bc0aa97e63f55ac0b8bdaf94e28d67b8bf77cc15a811ae76a5db4e",
+      "source_bytes": 9604,
+      "copied_sha256": "2ff2711d96b922cd70a16cfffa07a0c4c032e735b6e2eb6ce5d894a470b7b81e",
+      "copied_bytes": 9766
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/COMPLETE-MATRIX.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/COMPLETE-MATRIX.md",
+      "source_sha256": "ef62e9c18e1fb9e5484fb64f66cdd05d35c4b8e7f96eb62783d37b9ac7f453f0",
+      "source_bytes": 8927,
+      "copied_sha256": "3037f83d49bb5992451779a6a5bc28d96fcd0a61e732fdf51c257cb1eea52017",
+      "copied_bytes": 9089
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/FINAL-REPORT.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/FINAL-REPORT.md",
+      "source_sha256": "a1db7396b5b3efdbc08fd74058642ffbb047c02a8a2f2991f87488a69ee2adfb",
+      "source_bytes": 7187,
+      "copied_sha256": "93373530107dfd1d9b2590c41625b1d3cf248cc4f40e8d41d4236d0286f30623",
+      "copied_bytes": 7349
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/README.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/README.md",
+      "source_sha256": "a9691e6bc2d5d4f6570d585037c41dde7783c5d79269af41c34d83768cb9c14e",
+      "source_bytes": 5822,
+      "copied_sha256": "2a870bcd68a333dcaafcd51f939b91759c87c8a80b6e90bd7b08fa1bb1dd49cb",
+      "copied_bytes": 5984
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/summary-tables.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/summary-tables.md",
+      "source_sha256": "dc447ed15d9ec779faab57eefb06b9488accbf91ff924dffdd2bfa15f8b2fe57",
+      "source_bytes": 4465,
+      "copied_sha256": "8ad8521f81e2729782f14a8d6ab8137db081a46e997f18902cdcd2b88aa8aa6b",
+      "copied_bytes": 4627
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/COMPLETE-MATRIX.csv",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/COMPLETE-MATRIX.csv",
+      "source_sha256": "ca58701cc3898706dd20e083386f473b1b7061b816a322671c7bba7cb9d18a89",
+      "source_bytes": 84796,
+      "copied_sha256": "69bca5f94bbf029eaaa5423c4fcb3fd05f307dba7987eed351de85f3f7dde5b7",
+      "copied_bytes": 85169
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/index.tsv",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/index.tsv",
+      "source_sha256": "d82fb0922312326cd536b98ba11f87ae2ecff3e3e9948784dfe2903364e4ffe5",
+      "source_bytes": 63272,
+      "copied_sha256": "d82fb0922312326cd536b98ba11f87ae2ecff3e3e9948784dfe2903364e4ffe5",
+      "copied_bytes": 63272
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/index-phase1.tsv",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/index-phase1.tsv",
+      "source_sha256": "a7810c72c9988a17e0ec1f0f9bde69929712a2c7203578d18286129818036942",
+      "source_bytes": 10834,
+      "copied_sha256": "a7810c72c9988a17e0ec1f0f9bde69929712a2c7203578d18286129818036942",
+      "copied_bytes": 10834
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/index-part1.tsv",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/index-part1.tsv",
+      "source_sha256": "e49b28f2bb9421cc25dbb7ad0eb108e7186d739f93301c825d80317feaf572a3",
+      "source_bytes": 568,
+      "copied_sha256": "e49b28f2bb9421cc25dbb7ad0eb108e7186d739f93301c825d80317feaf572a3",
+      "copied_bytes": 568
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/issues/01-mkl-fa-default-head-dim.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/issues/01-mkl-fa-default-head-dim.md",
+      "source_sha256": "4765573bd0cb98d85f960a55a5d616f1108786eddf1a79854d50b91ef18d13f8",
+      "source_bytes": 2709,
+      "copied_sha256": "b7a5ea048834fb49bb3222aa5125c182b4e27552322dc14be8190ab99d3fc629",
+      "copied_bytes": 2874
+    },
+    {
+      "source": "/mnt/nvme1/oneapi-ab/matrix-1006/issues/02-pool-vmm-alloc-abort.md",
+      "destination": "docs/research/sycl/a770-matrix-2026-10-07/issues/02-pool-vmm-alloc-abort.md",
+      "source_sha256": "b40d3de7fc9e2ee5edee83314be8ec33e6569d493dda2dbcc4ab4852145fbb6f",
+      "source_bytes": 3030,
+      "copied_sha256": "af2477519b5c148203d6e5dd409378a354531465153b838c384364a51e233342",
+      "copied_bytes": 3195
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/analysis.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/analysis.md",
+      "source_sha256": "01350d1ca484bec3bcb68a5a6d7c488e72f7f36a86da08007f524abe0fffbe23",
+      "source_bytes": 21408,
+      "copied_sha256": "1bddb7fb0150d4b8979ebd5fed1d8513af34609432cda367232207e9a2216d4c",
+      "copied_bytes": 21602
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-anthropic.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-anthropic.md",
+      "source_sha256": "71b3340e97d6a9d6fc9a7432b90d489c87c01861386e72a2a7a7e5147a1c991c",
+      "source_bytes": 28725,
+      "copied_sha256": "f77c6d7274d3a973c04f3be575ea083a1fd6a9a5903c3917861a04d08712b20d",
+      "copied_bytes": 28860
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-glm.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-glm.md",
+      "source_sha256": "d9b5acfb4f246cb9f2fdfe1da3e681d9f96ae2d2a41e3970e734680a00b3b507",
+      "source_bytes": 11638,
+      "copied_sha256": "fad855f70595241acd0e40eef0dd33b8a53ba1210dda22665425fc1d31fdd6a1",
+      "copied_bytes": 11871
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-google-2.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-google-2.md",
+      "source_sha256": "7414588ce54a4fbad3b5e1715d2793082e8cad15c57c2a69da2a8941cd950cb1",
+      "source_bytes": 4551,
+      "copied_sha256": "f1f9b0e4305929d4660f19160771e3bbe75fe3b0dd3997d41ab5db0a784d86e0",
+      "copied_bytes": 4847
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-google-3.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-google-3.md",
+      "source_sha256": "22ce53c73c5c75e352efed72c96b4c1a216b61d464f7e5eabe6bc8acc016f499",
+      "source_bytes": 62259,
+      "copied_sha256": "7be75e8131ee916cc6375a376acdc463f2659ac37d008e81eed94bc2507c1ada",
+      "copied_bytes": 62391
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-google.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-google.md",
+      "source_sha256": "a8454a4c97dd0cac905ac6a4559241c1abfd66f306ce6775752d0f7972be9271",
+      "source_bytes": 7812,
+      "copied_sha256": "9e68224a7f6cdb37cc80b2a1cf8912417a5d1b2b98ae292680f41708f3d8caba",
+      "copied_bytes": 8081
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-inceptionlabs-2.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-inceptionlabs-2.md",
+      "source_sha256": "04dd06119130123c176cf986bab90ba3010fb81987909010053865dd58f369cd",
+      "source_bytes": 14478,
+      "copied_sha256": "94c466d557de687cc01cade6d6576414eda4f6b07b86ec5dcb43681f62ebc810",
+      "copied_bytes": 14769
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-inceptionlabs.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-inceptionlabs.md",
+      "source_sha256": "4183848298acaabfa996c42fd2e5f1e7cbffb4f453f12a067cfedc63a9101ba8",
+      "source_bytes": 11898,
+      "copied_sha256": "99a80efb478dcbefcfc855e4c28b1cd0ce5316b53a8e6196ef5d69d0622ef51c",
+      "copied_bytes": 12195
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-openai-2.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-openai-2.md",
+      "source_sha256": "a6101830b7abb0d6255d31bbb1222483d968c8a8b94be99acb257c23d4a592cc",
+      "source_bytes": 28585,
+      "copied_sha256": "6b778b4f2abd4130502d887d44deed63cfa13e9e680b3670010ceb8b4f441835",
+      "copied_bytes": 27908
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/report-openai.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/report-openai.md",
+      "source_sha256": "a2581cfa81476d88b6d905785d96000e40f2029c5235c579c2875c5f324ff086",
+      "source_bytes": 33401,
+      "copied_sha256": "24d01399a3c2350ab091d7c8aa29a4c7292a61bf1c44675dab9409ed8d07590d",
+      "copied_bytes": 32842
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/audit-anthropic.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "source_sha256": "20a931cf44fba37784fac0b7d3ac55934e3c63b6162815f39e43e4bae1e5df05",
+      "source_bytes": 16714,
+      "copied_sha256": "e92ac886049200ca5cbd7d5dc7edca4e8d4716e4e3739caf5420306a6cb33ec3",
+      "copied_bytes": 16986
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/audit-google-glm.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-google-glm.md",
+      "source_sha256": "e0c93f5d1645c9822ce2def097651f2a5f5d87512f4fe77436a4110d2af6b2c1",
+      "source_bytes": 36382,
+      "copied_sha256": "3caaa1a38c0324de64a73077409b004bf4b02aa62f52243c3c067e459b531714",
+      "copied_bytes": 36313
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/audit-openai.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "source_sha256": "ef0542d30e9add8c71edc893ead98f099bd6aa32b57b280cd844b016286f70a0",
+      "source_bytes": 32382,
+      "copied_sha256": "aaf9062cd9905b36f248782a6b17b5b77790426872c1aa83aa266b6b6e442ca1",
+      "copied_bytes": 32658
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/evidence-local.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "source_sha256": "b32f441548c71a4e2b165ad23c6163a2864216136fd7fd19d2822e620fb5bd84",
+      "source_bytes": 9292,
+      "copied_sha256": "012d1715157fd3e18eb70873ed494590ec6156d35637253f8e42be7ca0ea8d1e",
+      "copied_bytes": 9648
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/matrix-attention.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "source_sha256": "2360cf8afce550072c75546fd49a3860f85f14ae4243d7f976ac98a87c28cd0b",
+      "source_bytes": 19291,
+      "copied_sha256": "11f859a9829c9644a043e05d2f99f560b0ca649fe1dcf14066fb21d552a1d267",
+      "copied_bytes": 20823
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/matrix-comparison.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-comparison.md",
+      "source_sha256": "3a9de4dbfd4cbce1c36171bb9fbed03378fce735de5efc54699a7e5ad1007a7d",
+      "source_bytes": 19614,
+      "copied_sha256": "0ff924098170092c1df994285240cb12449d10dc206b188cebbcd292ceb45e27",
+      "copied_bytes": 19734
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/matrix-runtime.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "source_sha256": "1f23188b9d20e4289092f47934872581dd05002b826c875ec9d1a3e67b662b71",
+      "source_bytes": 16548,
+      "copied_sha256": "896f1366a6d521de7e08e690da757d3a51ccf1d151545e04e9516b9229a98529",
+      "copied_bytes": 17320
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/matrix-speculation.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "source_sha256": "422896ddd6bddb80f6bf21493b5fac67e64b9e2ac04a3cf620f6c5f450be2fd5",
+      "source_bytes": 18791,
+      "copied_sha256": "6e96e32d0118fe9595149ede2d2354778891a3b0cb0d9bde27e35f52535ecb45",
+      "copied_bytes": 19445
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/review.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/review.md",
+      "source_sha256": "a236d44444a557c3fc25b3484f0cceaeb8a44f28af80b4c490b3c4ce60af492d",
+      "source_bytes": 23277,
+      "copied_sha256": "1ff3e0899c2a629504f54dede5700382f0321d560be641882a4253ebe68aa2dc",
+      "copied_bytes": 23394
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-anthropic.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-anthropic.md",
+      "source_sha256": "3e5d2bf66406653f4617329bf7ff60a2cc3c88ad8d1b2e4ac771cfc3521b6450",
+      "source_bytes": 12550,
+      "copied_sha256": "5b87a3905e923276cc5e8a78ad34ddd6c355a1d2aa30cc75b23631ba569ac168",
+      "copied_bytes": 12822
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-glm.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-glm.md",
+      "source_sha256": "32196e7e80e17cf305fd77bdfd2f4a8c237b4d212de05d56a10a63f47e6a6ce0",
+      "source_bytes": 8001,
+      "copied_sha256": "d6fe915327b46cf7fe612f3e649cd69f72b05767fc6c0dd6fa0d9a5b635d8ed0",
+      "copied_bytes": 8210
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-google-2.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-google-2.md",
+      "source_sha256": "3ea97eb7b288b779ed02bee2a6222498b3c8c2943ddabbb0e1e5476e328218de",
+      "source_bytes": 7127,
+      "copied_sha256": "b042bd68ed629d23906d81345f22cfde1e86d2cede2a0709e9b111001e558fa9",
+      "copied_bytes": 7405
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-google-3.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-google-3.md",
+      "source_sha256": "bbd24bd8f90e9e9fe9cd6e57085008e51cacc71f71ebdaa31fc0a9abbe478122",
+      "source_bytes": 12570,
+      "copied_sha256": "c527b51a3870ca5195b417b00058355236486ee12c5096d6e94d5712ed3a18be",
+      "copied_bytes": 12787
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-google.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-google.md",
+      "source_sha256": "abca7943e582993ebca85c17dbbd6b7136ddcce920199a1e14b8a3e2a4faeb34",
+      "source_bytes": 4074,
+      "copied_sha256": "ade63c55943720a26eee4d351e9d17f5384fee247a697e3437b78cb739c73429",
+      "copied_bytes": 4366
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-openai-2.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-openai-2.md",
+      "source_sha256": "12b37bd2875cf059db3430cf459c65586c107900cbfd30135743ecd55a673342",
+      "source_bytes": 46369,
+      "copied_sha256": "857d2234f531c40664ec102b4ef269b874a7efe5d4d7ca143ef1a8640336d01b",
+      "copied_bytes": 44459
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/done/report-openai.md",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/done/report-openai.md",
+      "source_sha256": "603a3a013060c6de04b42ea731fa88c2719f4dd08c68a2366d5af27f224652fc",
+      "source_bytes": 54214,
+      "copied_sha256": "edbc2dc77f16b984e188349bf29b3a54c6f054d3188f46a7a36f4c3fbb585966",
+      "copied_bytes": 52032
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/evidence/matrix-comparison-validation.json",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence/matrix-comparison-validation.json",
+      "source_sha256": "450b5c71a8d564011cfd61d4b575f2a6cbb3adf5f3fcf43b7e174746165ea351",
+      "source_bytes": 810,
+      "copied_sha256": "450b5c71a8d564011cfd61d4b575f2a6cbb3adf5f3fcf43b7e174746165ea351",
+      "copied_bytes": 810
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/evidence/matrix-attention-recomputed.txt",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence/matrix-attention-recomputed.txt",
+      "source_sha256": "83179fd9aae680968475ba4b63d441b9590050e81178a219c3e2268625960a6e",
+      "source_bytes": 5249,
+      "copied_sha256": "2132dd3d80fdc7bb6b650a6a58a5f08f9ef756d05e4be666978f90abce94018a",
+      "copied_bytes": 5175
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/evidence/matrix-speculation-recomputed.json",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence/matrix-speculation-recomputed.json",
+      "source_sha256": "8813ebdef3ed41864c0609d1a24859c5d776f05594e2e8d386a6147e73962490",
+      "source_bytes": 94574,
+      "copied_sha256": "8813ebdef3ed41864c0609d1a24859c5d776f05594e2e8d386a6147e73962490",
+      "copied_bytes": 94574
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/evidence/matrix-runtime-recomputed.csv",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence/matrix-runtime-recomputed.csv",
+      "source_sha256": "ba441f053870a21ca3aa03cb1f5c7892bb6d19a3ba704ca2c2c916864265571d",
+      "source_bytes": 19148,
+      "copied_sha256": "9bda951d77dd44094c9c08213dedff794411beed061d002929823d292d5dc982",
+      "copied_bytes": 18815
+    },
+    {
+      "source": "/home/svnbjrn/research/a770/secondary-findings/evidence/root-sources.json",
+      "destination": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence/root-sources.json",
+      "source_sha256": "b7fa314d7ba7747e687567c944fbd83c9699191698ab77c0694d044faccfcd5c",
+      "source_bytes": 492,
+      "copied_sha256": "b7fa314d7ba7747e687567c944fbd83c9699191698ab77c0694d044faccfcd5c",
+      "copied_bytes": 492
+    },
+    {
+      "source": "/home/svnbjrn/research-llama.cpp/sycl-oneapi-benchmarks-2026-09-27/README.md",
+      "destination": "docs/research/software-stack/sycl-oneapi-benchmarks-2026-09-27/README.md",
+      "source_sha256": "f7b9249b76e9775f04da6325901d2cee8997c966c5e36ad78dad124f808425ae",
+      "source_bytes": 13931,
+      "copied_sha256": "34919162991bdffc25e9b68c3915dd6ebf58fd4a90f59d41a367a95f41ab7a05",
+      "copied_bytes": 14084
+    },
+    {
+      "source": "/home/svnbjrn/research-llama.cpp/sycl-oneapi-benchmarks-2026-09-29/README.md",
+      "destination": "docs/research/software-stack/sycl-oneapi-benchmarks-2026-09-29/README.md",
+      "source_sha256": "a0b1a7bc1b0d9eb890b6ddb3afde69180fa1c1387f44aeae7789b4814a397023",
+      "source_bytes": 31901,
+      "copied_sha256": "0df33920fd75b7a145051a36fd266d88f3d3f8342689145b5327ba61449eccb7",
+      "copied_bytes": 32068
+    },
+    {
+      "source": "/home/svnbjrn/research-llama.cpp/sycl-oneapi-benchmarks-2026-09-29/copy-path-trace.md",
+      "destination": "docs/research/software-stack/sycl-oneapi-benchmarks-2026-09-29/copy-path-trace.md",
+      "source_sha256": "23453f46053e3c9a9332fdb0d6d5f6d39d9e9c7653cf0c70b45c356ecc1d025d",
+      "source_bytes": 3821,
+      "copied_sha256": "356194f3805484e189803cab00d5cdba9cef0257f5d0eeadf538b3dc9a0dc216",
+      "copied_bytes": 3983
+    },
+    {
+      "source": "/home/svnbjrn/research-llama.cpp/sycl-oneapi-benchmarks-2026-09-29/deep-research-xe-i915-2026-09-29.md",
+      "destination": "docs/research/software-stack/sycl-oneapi-benchmarks-2026-09-29/deep-research-xe-i915-2026-09-29.md",
+      "source_sha256": "d58db04b7012247c65bba09bd98f74fb59f35e3bb6def050d76398a60cc2188a",
+      "source_bytes": 14029,
+      "copied_sha256": "cc4ab62796ea3e4a82780606c464dad23d06227465af8935f50dd02004758c76",
+      "copied_bytes": 14179
+    },
+    {
+      "source": "/home/svnbjrn/research-llama.cpp/sycl-oneapi-benchmarks-2026-10-01/README.md",
+      "destination": "docs/research/software-stack/sycl-oneapi-benchmarks-2026-10-01/README.md",
+      "source_sha256": "2d52985e386a19174ef7a9315be3887891875de45decee94db980d8037539c78",
+      "source_bytes": 18688,
+      "copied_sha256": "fc17cab2a10f04384e7f9f2a7d68b003cdfd354ec9128c85a096477bc0334ed6",
+      "copied_bytes": 18871
+    },
+    {
+      "source": "/home/svnbjrn/._claude/arc-a770-xe-driver-switch-2026-09-29.md",
+      "destination": "docs/research/software-stack/arc-a770-xe-driver-switch-2026-09-29.md",
+      "source_sha256": "a2cd6843620b79da2a56880cfb73ccc3e59d9b3072d74e1bbf40009b0849c864",
+      "source_bytes": 24981,
+      "copied_sha256": "73bd34c3845ad5e9500643bd4932ea9923e8f27831230e0cac5454b426b43be5",
+      "copied_bytes": 25115
+    },
+    {
+      "source": "/home/svnbjrn/.omp/agent/sessions/--mnt-mrgr-aur-sycl-2--/2026-06-28T13-05-10-881Z_019f0e55-7ae1-7000-a09f-27e06c5135b2/local/cuda-to-sycl-port.md",
+      "destination": "docs/research/sycl/cuda-to-sycl-port-2026-06-28/cuda-to-sycl-port.md",
+      "source_sha256": "ab2d37a98a211d654c3f5666a70ec5db817c0a7e2ed7e69462d2d466d01012d1",
+      "source_bytes": 34963,
+      "copied_sha256": "318770be5595efe2054a1b062fb1fae5a088d9798966089cce54a926f2355250",
+      "copied_bytes": 35166
+    },
+    {
+      "source": "/home/svnbjrn/.omp/agent/sessions/--mnt-mrgr-aur-sycl-2--/2026-06-28T13-05-10-881Z_019f0e55-7ae1-7000-a09f-27e06c5135b2/local/cuda-to-sycl-port-plan.md",
+      "destination": "docs/research/sycl/cuda-to-sycl-port-2026-06-28/cuda-to-sycl-port-plan.md",
+      "source_sha256": "3d23ca572b8dbdbe5d837d3f235460068a75bd423f7a860195eacef11737323e",
+      "source_bytes": 19385,
+      "copied_sha256": "6b0be26e18e2bb298ffb4c993b6d9a907f0b03ed69e9471dbcfab17781a6b3c5",
+      "copied_bytes": 19633
+    },
+    {
+      "source": "/home/svnbjrn/.omp/agent/sessions/--mnt-mrgr-aur-sycl-2--/2026-06-28T13-05-10-881Z_019f0e55-7ae1-7000-a09f-27e06c5135b2/local/cuda-to-sycl-port-followup-plan.md",
+      "destination": "docs/research/sycl/cuda-to-sycl-port-2026-06-28/cuda-to-sycl-port-followup-plan.md",
+      "source_sha256": "3d0d5e72540442283597a08959315388b585307fc28da157d91f1e191076489d",
+      "source_bytes": 29357,
+      "copied_sha256": "95fb0fa39fffa9a7af42c08c6fef91d1f9e3b0a587ace77a5e154e4d68a148fa",
+      "copied_bytes": 29549
+    },
+    {
+      "source": "git:/mnt/mrgr/docs-kmic68-ears-plan-set@d2776144e:docs/research/sync-upstream-llama.cpp-2026-08-16.md",
+      "destination": "docs/research/sycl/sync-upstream-llama.cpp-2026-08-16.md",
+      "source_sha256": "2e794c9615bdad532144f6f4ab11892b9099b90a51c708e800ac3fee4ba64906",
+      "source_bytes": 15919,
+      "copied_sha256": "2ebf6a81a008dbbecfb5ad89f8baabf1dfa841d6e194e433b088390f5ae86d12",
+      "copied_bytes": 16076
+    },
+    {
+      "source": "git:/mnt/mrgr/ggml-llama.cpp@b87cad92d:docs/research/starrzan-fork-eval-2026-09-27.md",
+      "destination": "docs/research/sycl/starrzan-fork-eval-2026-09-27.md",
+      "source_sha256": "7ce84bed0c696c44e92cf939e57e9da4d21845c01c84f81168e547d4341212d9",
+      "source_bytes": 19683,
+      "copied_sha256": "c92bf62f6e2c43af82e97fdda529299512f5c4c67e464c3aefe9ca538fd1bc79",
+      "copied_bytes": 19842
+    },
+    {
+      "source": "git:/mnt/mrgr/docs-kmic68-ears-plan-set@bba3994a9:docs/research/sched-stream-ordered-copies-2026-09-28.md",
+      "destination": "docs/research/sycl/sched-stream-ordered-copies-2026-09-28.md",
+      "source_sha256": "e3c4d01c1ba53bb6667cd4c95793fed5e21a9b089063cde08cdf4a8b7f17d57c",
+      "source_bytes": 19608,
+      "copied_sha256": "893f21f7d54a4efdb3e52eb01f464b9e3b896e3956536bcb3f374801b74dace0",
+      "copied_bytes": 19862
+    },
+    {
+      "source": "git:/mnt/mrgr/docs-kmic68-ears-plan-set@bba3994a9:docs/research/sched-stream-ordered-copies-2026-10-06.json",
+      "destination": "docs/research/sycl/sched-stream-ordered-copies-2026-10-06.json",
+      "source_sha256": "e2d25c7a299d1b33d00b4166660993d828318b9d435f7a3350ef340048aca88f",
+      "source_bytes": 132810,
+      "copied_sha256": "e2d25c7a299d1b33d00b4166660993d828318b9d435f7a3350ef340048aca88f",
+      "copied_bytes": 132810
+    },
+    {
+      "source": "/mnt/mrgr/strt/ggml-llama.cpp/.git/lfs/objects/a8/ee/a8ee802c530496f4209696cc52fb8097fb7fb9a221c1da7288cca3359a817bb2",
+      "source_kind": "git-lfs-object",
+      "original_path": "tests/test-spec-adaptive-curve.cpp",
+      "destination": "docs/research/speculative/acceptance-curve-recovery-2026-10-10/test-spec-adaptive-curve.cpp.txt",
+      "source_sha256": "a8ee802c530496f4209696cc52fb8097fb7fb9a221c1da7288cca3359a817bb2",
+      "source_bytes": 6717,
+      "copied_sha256": "a8ee802c530496f4209696cc52fb8097fb7fb9a221c1da7288cca3359a817bb2",
+      "copied_bytes": 6717
+    },
+    {
+      "source": "/mnt/mrgr/strt/ggml-llama.cpp/.git/lfs/objects/22/02/2202da12773f4e224eeb955935f2f2e7ae1e6239f707e52189dbc78c56c882cc",
+      "source_kind": "git-lfs-object",
+      "original_path": "scripts/run-spec-curve.sh",
+      "destination": "docs/research/speculative/acceptance-curve-recovery-2026-10-10/run-spec-curve.sh.txt",
+      "source_sha256": "2202da12773f4e224eeb955935f2f2e7ae1e6239f707e52189dbc78c56c882cc",
+      "source_bytes": 1095,
+      "copied_sha256": "2202da12773f4e224eeb955935f2f2e7ae1e6239f707e52189dbc78c56c882cc",
+      "copied_bytes": 1095
+    }
+  ],
+  "external_references": [
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "papers/2211.17192.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/2211.17192.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "papers/2307.08691.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/2307.08691.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "papers/2404.19737.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/2404.19737.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "papers/2402.07033.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/2402.07033.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "papers/2312.17238.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/2312.17238.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "papers/2508.10925.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/2508.10925.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "evidence/gpt-oss-20b-config.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/evidence/gpt-oss-20b-config.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "evidence/intel-environment.html",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/evidence/intel-environment.html"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "evidence/llama-pr-29265.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/evidence/llama-pr-29265.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "evidence/xe_gt_ccs_mode.c",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/evidence/xe_gt_ccs_mode.c"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "evidence/llama-sycl.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/evidence/llama-sycl.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-anthropic.md",
+      "original_target": "../notes/done/b7nkkv7kc.txt",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/b7nkkv7kc.txt"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-2307.08691.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-2307.08691.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-2211.17192.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-2211.17192.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-2211.15841.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-2211.15841.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-2404.19737.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-2404.19737.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-sycl.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-sycl.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-fattn.cpp",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-fattn.cpp"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-onednn.cpp",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-onednn.cpp"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-sycl.cpp",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-sycl.cpp"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-pr-29245.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-pr-29245.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-pr-29864.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-pr-29864.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-pr-28450.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-pr-28450.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-graph.asciidoc",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-graph.asciidoc"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-xe_ccs.c",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-xe_ccs.c"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-unitrace.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-unitrace.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-upstream-head.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-upstream-head.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-provenance.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-provenance.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-onednn.cpp",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-onednn.cpp"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/audit-openai.md",
+      "original_target": "papers/openai-source-graph.asciidoc",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/openai-source-graph.asciidoc"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/a770-mkl-fa-ornith-prod.md:7",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/a770-mkl-fa-ornith-prod.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/b7nkkv7kc.txt:50",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/b7nkkv7kc.txt"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/b7nkkv7kc.txt:98",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/b7nkkv7kc.txt"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/b7nkkv7kc.txt:74",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/b7nkkv7kc.txt"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/ornith-a770-tuning-2026-09-26.md:8",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/ornith-a770-tuning-2026-09-26.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/ornith-a770-tuning-2026-09-26.md:19",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/ornith-a770-tuning-2026-09-26.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/ornith-a770-tuning-2026-09-26.md:12",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/ornith-a770-tuning-2026-09-26.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/flash-next-coder-on-fork-a770.md:11",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/flash-next-coder-on-fork-a770.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/flash-next-coder-on-fork-a770.md:25",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/flash-next-coder-on-fork-a770.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/a770-kernel-compiler-bench-command.md:46",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/a770-kernel-compiler-bench-command.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/sycl-second-queue-overlap-a770.md:11",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/sycl-second-queue-overlap-a770.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/evidence-local.md",
+      "original_target": "../notes/done/a770-sycl-limits.md:11",
+      "source_path": "/home/svnbjrn/research/a770/notes/done/a770-sycl-limits.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-run.sh:61",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-lib.sh:33",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-lib.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.err:22",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.err:22",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.err:22",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.err:22",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/oracle/gate.mklfa1.log:151",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/oracle/gate.mklfa1.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md:4",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md:4",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/llama31-8b.mkl1.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/llama31-8b.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/llama31-8b.mkl0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/llama31-8b.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md:4",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md:4",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/ornith35.mkl1.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/ornith35.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/ornith35.mkl0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl32kclean/ornith35.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/deep/base.r0.md:9",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/deep/base.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/deep/MKLFA0.r0.md:9",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/deep/MKLFA0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/envs/base.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/envs/base.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.f16.mkl1.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.f16.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.f16.mkl0.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/llama31-8b.f16.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.f16.mkl1.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.f16.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.f16.mkl0.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.f16.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen25-7b.q8_0.mkl1.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen25-7b.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen25-7b.q8_0.mkl0.r0.md:5",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen25-7b.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen35-9b.q8_0.mkl1.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen35-9b.q8_0.mkl1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen35-9b.q8_0.mkl0.r0.md:6",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/qwen35-9b.q8_0.mkl0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.err:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mkl/ornith35.q8_0.mkl1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/run-abcd.sh:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/run-abcd.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/C-final/bench.err:2",
+      "source_path": "/mnt/nvme1/oneapi-ab/C-final/bench.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/D-final/bench.err:2",
+      "source_path": "/mnt/nvme1/oneapi-ab/D-final/bench.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/C-final2/bench.err:18",
+      "source_path": "/mnt/nvme1/oneapi-ab/C-final2/bench.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/D-final2/bench.err:18",
+      "source_path": "/mnt/nvme1/oneapi-ab/D-final2/bench.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/bench.sh:11",
+      "source_path": "/mnt/nvme1/oneapi-ab/bench.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/C-final/bench.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/C-final/bench.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/D-final/bench.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/D-final/bench.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/C-final2/bench.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/C-final2/bench.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/D-final2/bench.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/D-final2/bench.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix6-run.sh:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix6-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgclean/wg16.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgclean/wg16.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgclean/wg16.r1.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgclean/wg16.r1.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgclean/wg16.r2.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgclean/wg16.r2.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wg8bclean/wg16.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wg8bclean/wg16.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wg8bclean/wg32.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wg8bclean/wg32.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/envs/GRF0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/envs/GRF0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/envs/base.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/envs/base.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/GRF0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/GRF0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/oracle/gate.mklfa1.log:151",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/oracle/gate.mklfa1.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/oracle/gate.mklfa0.log:151",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/oracle/gate.mklfa0.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct/base.r0.err:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct/base.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct/GRF0.r0.err:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct/GRF0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct/MKLFA0.r0.err:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct/MKLFA0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct2/qwen25-7b.q8_0.mkl1.r0.err:8",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct2/qwen25-7b.q8_0.mkl1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct2/qwen25-7b.q8_0.mkl0.r0.err:8",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct2/qwen25-7b.q8_0.mkl0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix4-run.sh:94",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix4-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix3-run.sh:38",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix3-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct2/ornith35.q8_0.mkl1.r0.err:28",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct2/ornith35.q8_0.mkl1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct3/ornith35.q8_0.mkl1.r0.err:28",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct3/ornith35.q8_0.mkl1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/correct3/ornith35.q8_0.mkl0.r0.err:28",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/correct3/ornith35.q8_0.mkl0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix7-run.sh:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix7-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/ppl8b.wg16.r0.err:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/ppl8b.wg16.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/ppl8b.wg32.r0.err:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/ppl8b.wg32.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/raw/wg16.l0.d28k.json:1",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/raw/wg16.l0.d28k.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/raw/wg16.l3.d28k.json:1",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/raw/wg16.l3.d28k.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/raw/wg32.l1.d28k.json:1",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/raw/wg32.l1.d28k.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-attention.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/wg16.l0.server.log:93",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/wgcheck/wg16.l0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-comparison.md",
+      "original_target": "evidence/matrix-1006-inventory.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/evidence/matrix-1006-inventory.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-lib.sh:32",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-lib.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-lib.sh:117",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-lib.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-run.sh:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs1.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/ILCL0.r0.err:2",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/ILCL0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "matrix-runtime-check.py",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/matrix-runtime-check.py"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-run.sh:29",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs1.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs2.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs2.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs4.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs4.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ccs/ccs1.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ccs/ccs1.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs2.r0.fdinfo:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs2.r0.fdinfo"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs4.r0.fdinfo:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/mode/ccs4.r0.fdinfo"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-run.sh:38",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.err:51",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/base.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/ILCL0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/ILCL0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/PINNED0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/PINNED0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/FUSION0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/FUSION0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/GRAPH0.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/GRAPH0.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/VMM0.r0.err:67",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornenv/VMM0.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix4-run.sh:103",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix4-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit1024.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit1024.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_vmm0.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_vmm0.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit3072.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit3072.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_noprefetch.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_noprefetch.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec2/results.jsonl:1",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec2/results.jsonl"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-run.sh:201",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-run.sh:85",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/ornith/mcauto_none.r0.err:66",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/ornith/mcauto_none.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/fitc/q4_fitc32k.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/fitc/q4_fitc32k.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/fitc/q4_fitc128k.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/fitc/q4_fitc128k.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-run.sh:151",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/host/t12.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/host/t12.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/host/ccd0_t6.r0.md:3",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/host/ccd0_t6.r0.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/master.log:522",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/master.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/freq2/def.r0.freq:7",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/freq2/def.r0.freq"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-lib.sh:54",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-lib.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix6-run.sh:63",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix6-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-runtime.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/monitor/FAULTS.txt:1",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/monitor/FAULTS.txt"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "matrix-speculation-check.py",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/matrix-speculation-check.py"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-spec.py:23",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-spec.py"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix6-run.sh:82",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix6-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-spec.py:11",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-spec.py"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec6/results.jsonl:1",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec6/results.jsonl"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec6/ngmod.r0.a1.server.log:174",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec6/ngmod.r0.a1.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec6/ngmod.r1.a1.server.log:175",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec6/ngmod.r1.a1.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-lib.sh:32",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-lib.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix6-run.sh:46",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix6-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-spec.py:10",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-spec.py"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix6-run.sh:65",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix6-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix3-run.sh:89",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix3-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix3-run.sh:61",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix3-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix2-spec.py:24",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix2-spec.py"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec3/results.jsonl:181",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec3/results.jsonl"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix4-run.sh:8",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix4-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs1.r0.err:35",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs1.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs1.r1.err:40",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs1.r1.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs1.r2.err:40",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs1.r2.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs2.r0.err:40",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs2.r0.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs2.r1.err:40",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs2.r1.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs2.r2.err:40",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/realtext/ccs2.r2.err"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit1024.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit1024.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_noprefetch.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_noprefetch.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit3072.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_fit3072.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix4-run.sh:103",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix4-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_vmm0.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_vmm0.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_ur1.r0.server.log:48",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/pfng_ur1.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec3/mtp_ngmod.r0.server.log:29",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec3/mtp_ngmod.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec3/mtp_ngsimple.r0.server.log:29",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec3/mtp_ngsimple.r0.server.log"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix4-run.sh:115",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix4-run.sh"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/matrix-speculation.md",
+      "original_target": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/results.jsonl:161",
+      "source_path": "/mnt/nvme1/oneapi-ab/matrix-1006/spec4/results.jsonl"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/review.md",
+      "original_target": "papers/README.md",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/papers/README.md"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/review.md",
+      "original_target": "review-manifest.json",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/review-manifest.json"
+    },
+    {
+      "document": "docs/research/sycl/a770-report-review-2026-10-07/secondary-findings/review.md",
+      "original_target": "check-metrics.py",
+      "source_path": "/home/svnbjrn/research/a770/secondary-findings/check-metrics.py"
+    }
+  ]
+}

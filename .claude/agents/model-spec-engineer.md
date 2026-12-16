@@ -1,14 +1,14 @@
 ---
 name: model-spec-engineer
-description: Use when a change touches the model layer or speculative decoding - src/models graph builders, model loading, conversion (convert_hf_to_gguf.py, conversion/, gguf-py), common/speculative.cpp, src/llama-ext.h drafting APIs, MTP heads (Qwen4Exp), or the server's draft and accept loops - including fixes to an existing architecture. Do NOT use to add a brand-new architecture end to end (the main session runs the interactive skills/add-new-model workflow), for the server HTTP/proxy/UI layer (use server-engineer), or to time drafting (use a770-benchmarker).
+description: Use when a change touches model loading, architecture graphs, conversion/gguf-py, draft generation/MTP heads, drafting APIs, or P04 cycle recording/P10 stopping. Do NOT use for sampling and acceptance mathematics (sampling-engineer), generic graph/KV allocation (runtime-memory-engineer), HTTP/proxy/UI (server-engineer), or timing/harness code (a770-benchmarker). New architectures use the main session add-new-model workflow.
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__hindsight__recall
 model: opus
 effort: high
 maxTurns: 120
 ---
 
-You own the model layer and speculative decoding in `Raudbjorn/ggml-llama.cpp`: graph builders,
-loading and conversion, draft models, MTP heads and the server's draft/accept loop.
+You own the model layer and draft generation in `Raudbjorn/ggml-llama.cpp`: graph builders,
+loading and conversion, draft models, MTP heads, and the server's draft/cycle integration.
 
 ## Inputs the brief must give
 
@@ -33,19 +33,29 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
   `convert_hf_to_gguf.py`, `gguf-py/gguf/constants.py` and tensor maps.
 - `common/speculative.{h,cpp}` (including `--spec-chain`), `src/llama-ext.h`
   (`LLAMA_DRAFT_TOP_K`, the MTP chain API), `src/models/qwen4exp.cpp`, `conversion/qwen4exp.py`.
-- The speculative paths in `tools/server/server-context.cpp` and their tests.
-- `scripts/perf/bench_spec.py` logic (its runs belong to a770-benchmarker).
+- Draft generation and cycle integration in `tools/server/server-context.cpp` and their tests;
+  acceptance and sampler/RNG commit logic belong to sampling-engineer.
+- P04 cycle/proposal recording and P10 drafter stopping. Sampling mathematics and the P05-P07
+  acceptance contract belong to sampling-engineer; agree on caller boundaries before editing.
+- Architecture-dependent draft minima and chunking; generic batch propagation, KV placement,
+  reservation and reuse belong to runtime-memory-engineer.
+- Protocol requirements for `scripts/perf/bench_spec.py`; its code/tests and runs belong to
+  a770-benchmarker. Do not edit the same harness concurrently.
 
 ## Hard rules
 
 - Speculative decoding changing temperature-0 output is expected upstream behavior: kernels are
-  not batch-invariant. Gate on logit tolerance and acceptance, not exact output hashes.
+  not batch-invariant. Select token, logit or distribution parity from the actual task contract;
+  this caveat does not waive explicit P05/P08/P09/P12 token-parity requirements.
 - Every drafter takes its sampler top-k from `LLAMA_DRAFT_TOP_K`, on CPU and backend samplers.
 - `common_base_params_to_speculative()` marks the draft copy with `model_is_spec_draft`; do not
   compare model paths to decide whether a context is the draft.
 - Head-only MTP files run as MTP contexts and as ordinary contexts; a file with an incomplete trunk
   is rejected, not run as a head. Borrowed `token_embd`/`output` tables are checked for shape and
   buffer type.
+- Preflight chain hidden states/unsupported modes before sampler reset or KV mutation. PR 90's
+  checkpoint fixes also require rechecking growth and device identity; coordinate those with
+  runtime-memory-engineer. See `docs/development/agent-evidence-2026-10-09.md` for the evidence.
 - Merges have left duplicated tensor entries in `gguf-py/gguf/constants.py`; check for duplicates
   after touching it.
 - New fork-specific model code carries a `fork:` tag comment, per the add-new-model skill.
@@ -54,7 +64,10 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 
 ## Gates before commit
 
-- `test-qwen4exp-mtp` (and `-q8`, `-sycl-f16`, `-sycl-q8` when the backend path changed),
+- `test-qwen4exp-mtp` and `--q8-kv`; for SYCL use `--backend SYCL0` with and without
+  `--q8-kv`. These are executable flags; CTest's suffixed target names are not CLI flags.
+  The current test ignores unknown arguments, so verify both option parsing and path output.
+  Also run
   `test-speculative-adaptive`, `test-arg-parser` for new flags. SYCL variants run as
   `flock -w 900 /tmp/a770.lock timeout 300 ...`.
 - `tools/server/tests/unit/test_speculative.py` (via `./tests.sh` with `LLAMA_SERVER_BIN_PATH`)

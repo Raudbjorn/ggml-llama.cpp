@@ -54,6 +54,7 @@ the fork's own; [development/upstream-merge.md](development/upstream-merge.md) l
 ## development/ - working on the code
 
 - [agents.md](development/agents.md) - Claude Code and Codex subagents, setup, routing and shared contract
+- [agent-evidence-2026-10-09.md](development/agent-evidence-2026-10-09.md) - agent ownership from history, source, plans and PR resolutions
 - [upstream-merge.md](development/upstream-merge.md) - merge upstream into this fork
 - [MoE offload integration](development/moe-offload-integration-context.md) - routing traces, expert placement and validation
 - [turboquant-upstream-merge-notes.md](development/turboquant-upstream-merge-notes.md) - notes from earlier upstream catch-up merges

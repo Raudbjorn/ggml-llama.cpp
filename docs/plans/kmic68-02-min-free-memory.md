@@ -90,7 +90,7 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
 - `ggml/include/ggml-backend.h` - existing void query and planned status-bearing compatibility API.
 - `ggml/src/ggml-sycl/mem.cpp:122-150` - exact providers and total-as-free fallback provenance.
 - `common/speculative.cpp:3199-3244` - existing instantaneous checkpoint query; not whole-process telemetry.
-- `scripts/perf/bench_spec.py:422-465,505-507` - session-isolated spawn, bounded group shutdown, and `run_arm` cleanup.
+- `scripts/perf/bench_spec.py` - `start_server`, `stop_server`, `run_arm` cleanup and baseline output paths in `main`.
 - `scripts/test_bench_spec.py` - parser, failure-policy, interval, and lifecycle tests.
 
 ## Verification
@@ -107,19 +107,33 @@ driver, and boot for both launches.
 Prerequisites: stop `llama-sycl.cpp.service`, verify sole tenancy on
 `/dev/dri/renderD128`, name the xe or i915 driver, set
 `ZES_ENABLE_SYSMAN=1`, and apply the post-run fault gate from `AGENTS.md`.
-Run one instrumented process per fixture, selecting the same `none-q8_0` arm
-with `ONLY` (`LAUNCHES` applies only to `MODE=ab`). These commands require the
-cancellation handling above; the outer kill grace exceeds its 35-second cleanup
-budget. A failed fixture stops the pair rather than launching the next server:
+Set `MODEL` and `SERVER_BIN` to the selected files and place the fixtures in
+`${TMPDIR:-/tmp}` as `p02-8pct-prompts.jsonl` and `p02-full-prompts.jsonl`.
+Baseline mode ignores `OUT_TAG` and writes to `results/` beside the script.
+Run a copy of the standalone harness in each fresh fixture directory to
+preserve both summaries, server logs and launch records. The 45-second kill
+grace covers the harness's 35-second cleanup budget. Stop on any failure.
 
 ```bash
-ZES_ENABLE_SYSMAN=1 LLAMA_BENCH_MEM_LOG=/tmp/p02-8pct.jsonl LLAMA_BENCH_MEM_INTERVAL_MS=50 MODE=baseline ONLY=none-q8_0 CTX=16384 REPEATS=1 PROMPTS=/tmp/p02-8pct-prompts.jsonl OUT_TAG=p02-8pct timeout --kill-after=45s 1800 python3 scripts/perf/bench_spec.py || exit $?
-ZES_ENABLE_SYSMAN=1 LLAMA_BENCH_MEM_LOG=/tmp/p02-full.jsonl LLAMA_BENCH_MEM_INTERVAL_MS=50 MODE=baseline ONLY=none-q8_0 CTX=16384 REPEATS=1 PROMPTS=/tmp/p02-full-prompts.jsonl OUT_TAG=p02-full timeout --kill-after=45s 1800 python3 scripts/perf/bench_spec.py || exit $?
+(
+    run=$(mktemp -d) || exit $?
+    printf 'P02 evidence in %s\n' "$run"
+    for fixture in 8pct full; do
+        dir="$run/$fixture"
+        mkdir "$dir" || exit $?
+        cp scripts/perf/bench_spec.py "$dir/" || exit $?
+        ZES_ENABLE_SYSMAN=1 LLAMA_BENCH_MEM_LOG="$dir/memory" \
+            LLAMA_BENCH_MEM_INTERVAL_MS=50 MODE=baseline ONLY=none-q8_0 CTX=16384 \
+            REPEATS=1 PROMPTS="${TMPDIR:-/tmp}/p02-$fixture-prompts.jsonl" \
+            timeout --kill-after=45s 1800 python3 "$dir/bench_spec.py" || exit $?
+    done
+)
 ```
 
 Expected evidence:
 
-- each launch prints `arms: ['none-q8_0']`;
+- each launch prints `arms: ['none-q8_0']` and its own `results/` retains
+  `summary.json`, `none-q8_0.log` and `none-q8_0.launch.json` after both runs;
 - each summary contains exactly one process-lifetime memory record with positive
   exact-sample count, provider provenance, `min_free_bytes`, and
   `final_free_bytes`;

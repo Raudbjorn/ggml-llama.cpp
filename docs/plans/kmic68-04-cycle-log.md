@@ -62,14 +62,16 @@ disabled-path contract.
    replay even when `slot.spec_draft` is replaced by accepted tokens plus a
    correction. Final server statistics and log reconciliation always refer to
    the original finalized proposal, not the replay vector.
-5. Assign separate `draft_phase_id` and `verify_phase_id` to their actual
-   invocations. Each phase owns its participant proposal/sequence identities,
+5. Record one `draft_phase` and an ordered `verify_phases` array per cycle.
+   Give every invocation its own `phase_id`, including each checkpoint replay.
+   Each phase owns its participant proposal/sequence identities,
    participant count, `timing_scope`, wall time, and synchronization overhead;
    draft and verify participant sets may differ. Rows referencing the same phase
    must agree on all its metadata. Shared times use `timing_scope=shared_batch`
    and are never exclusive per-sequence costs or summed across duplicate rows.
-   A one-slot phase uses `timing_scope=single_sequence`. An unselected proposal
-   with no verification has a null verify reference/time, not a fabricated phase.
+   A one-slot phase uses `timing_scope=single_sequence`. Use an empty array
+   when verification never ran. Retain actual phases on cancellation. Set
+   `verify_sample_wall_us` only for exactly one verify phase, otherwise null.
 6. Start cycle/draft timing immediately before the shared MTP draft phase. With
    profiling enabled, synchronize `ctx_dft` at draft boundaries and measure
    synchronization time. Logging alone records unsynchronized host wall time.
@@ -79,7 +81,8 @@ disabled-path contract.
    Its start does not inherit any participant's individual draft-completion
    timestamp. Measure each sequence cycle separately from its draft start to
    its completion, including scheduling waits; record `inter_phase_wait_us` from
-   draft end to verify start. Synchronize `ctx_tgt` only when profiling.
+   draft end to the first verify start, or null if none. Synchronize `ctx_tgt`
+   only when profiling.
 8. Keep the pending snapshot across the earlier `common_speculative_accept`
    call. Finalize after `spec_is_replay` adjusts `n_accepted` and
    `slot.stats.n_draft_accepted` is updated. Store that adjusted value only on
@@ -87,8 +90,8 @@ disabled-path contract.
 9. Deduplicate draft and verify means independently by their respective phase
    IDs; compute total-cycle means by sequence-cycle identity. Report counts and
    synchronization means for each scope, never sum differently scoped means.
-   Only compute the additive phase residual for one-to-one, single-sequence,
-   non-overlapping draft/verify pairs; otherwise report it as unavailable. Emit
+   Compute an additive residual only for a completed cycle with one draft
+   and one verification, both single-sequence and non-overlapping. Emit
    after each phase kind and sequence-cycle sample has at least 64 identities.
 10. Add `scripts/perf/verify-spec-cycle-log.py`. It must start an uninstrumented
    cache-warm process, rotate the log, then start an instrumented Qwen4Exp MTP
@@ -99,7 +102,8 @@ disabled-path contract.
 
 ## Critical files & anchors
 
-- `common/speculative.h` - new narrow cycle-record query and completion contract.
+- `common/speculative-cycle.cpp` - phase membership, replay records, row serialization and independent timing aggregates.
+- `common/speculative.h` - cycle-record query and completion contract.
 - `common/speculative.cpp:1576-1680` - `common_speculative_impl_draft_mtp` state and initialization.
 - `common/speculative.cpp:2313-2415` - non-chained MTP host sampling loop and probability stop.
 - `common/speculative.cpp:2438-2451` - MTP `accept` receives the accepted count.
@@ -136,7 +140,9 @@ file, and assigns the measured launch request IDs. Expected evidence:
 - a fixture with draft participants `{A,B}` and verify participants `{A,C}`
   preserves distinct phase IDs, membership, counts, times, and synchronization
   overhead; each phase contributes once to its own aggregate despite repeated
-  row references, and unselected proposals have no verify phase;
+  row references. A proposal cleared by `n_min` has no verify phase. A replay
+  fixture with two verification passes counts one draft, two verifies and
+  one cycle, with null aggregate verify duration and additive residual;
 - each probability-stop row ends with a non-emitted attempted probability;
 - probability stops followed by `n_min` clearing, `n_max` clamping, or loss of
   implementation selection retain the entire attempted stream and its final

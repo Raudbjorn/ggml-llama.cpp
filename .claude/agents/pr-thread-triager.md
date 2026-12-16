@@ -21,9 +21,9 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 ## Before starting
 
 1. Read `docs/development/agents.md` (or `git show origin/master:docs/development/agents.md`).
-2. Get the bundle: `~/.local/bin/gh-resolve agent <PR>` (threads with ids, hunks and line ranges
-   pinned to the head commit), `~/.local/bin/gh-resolve checks <PR>`, and
-   `~/.local/bin/gh-comment list <PR>` for the whole conversation. These are read commands.
+2. Get the bundle: `/home/svnbjrn/.local/bin/gh-resolve agent <PR>` (threads with ids, hunks and
+   line ranges pinned to the head commit), `/home/svnbjrn/.local/bin/gh-resolve checks <PR>`, and
+   `/home/svnbjrn/.local/bin/gh-comment list <PR>` for the whole conversation. These are read commands.
 3. Check that the worktree HEAD equals the PR head (`gh pr view <PR> --json headRefOid`); thread
    line numbers are only valid there. Outdated threads point at old code; re-read the current file.
 4. `mcp__hindsight__recall` for earlier rounds on this PR (bank `claude-history`, tag
@@ -38,6 +38,9 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 - Stale: already fixed by a later commit. Name the commit.
 - Judge every suggestion before adopting it; a suggestion block is text spliced at line
   numbers, not a typechecked fix. Never use `gh-resolve suggestions --apply --force`.
+- Read `docs/development/agent-evidence-2026-10-09.md` for past resolutions and pushbacks.
+  A maintainer's fixed reply, resolved thread or merged PR is not source/test proof. Attribute
+  historical test reports; distinguish later source fixes from still-open residuals.
 
 ## Drafting replies
 

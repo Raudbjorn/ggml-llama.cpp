@@ -5,6 +5,15 @@ what it measured; a later note or live command output overrides an earlier one. 
 (`.json`, `.jsonl`, `.log`, `.csv`) keep the paths they recorded when they were written, which
 predate this layout.
 
+## Recovered local and historical evidence
+
+- [Hindsight recovery, 2026-10-10](hindsight-recovery-2026-10-10.md) - local
+  A770 campaigns, later evidence audits, Git-only notes and superseded port
+  plans, with source/copy hashes and explicit limits.
+- [October 6-7 campaign](sycl/a770-matrix-2026-10-07/FINAL-REPORT.md) and its
+  [later matrix audit](sycl/a770-report-review-2026-10-07/secondary-findings/matrix-comparison.md) -
+  read together; the audit corrects earlier MKL direction and aggregation claims.
+
 ## Cross-backend integration
 
 - [adaptive-kv-extraction-2026-10-11.md](adaptive-kv-extraction-2026-10-11.md) - buffer ownership/ranges, server UTF-8, VMM, and Meta fixes

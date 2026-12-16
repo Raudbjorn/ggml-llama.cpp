@@ -95,10 +95,10 @@ the transactional preflight, proposal identity, or RNG guarantees below.
    `slot.spec_draft` with an accepted prefix plus correction, clear/invalidate
    its distributions even if vector length happens to match. A new acceptance
    attempt uses exact-match until a fresh proposal ID and distributions are made.
-   Cache repair of a completed distribution decision instead materializes its
-   already selected prefix and correction without another draw, preserving the
-   committed sampler/RNG state. Repair-only passes may record actual verification
-   work but do not increment exact-match attempts without actual sampling.
+   For checkpoint repair after a distribution decision, decode the seed and
+   committed draft prefix only. Keep the selected correction outside KV as the
+   next sampled token. Preserve the committed sampler and RNG state without
+   another draw. Record repair work without incrementing exact-match attempts.
 10. Extend the P04 selected cycle row with versioned `q_records`: proposal ID,
    draft index/token, sparse token/probability pairs, probability sum, and schema
    version. The verifier rejects missing, duplicate, corrupt, or cross-proposal
@@ -179,6 +179,8 @@ Expected evidence:
   untouched and restart the old whole-block exact-match path;
 - consumed and replay-replaced proposals cannot reuse stale distributions,
   including same-length correction replacement;
+- repair after zero or partial acceptance preserves the selected tokens and
+  subsequent RNG draws against a clone taken at commit, with no new acceptance;
 - baseline and enabled P04 logs report accepted/drafted totals for the same six
   requests and the report records their acceptance ratio;
 - subprocess-environment fixtures prove enabled variable mapping and baseline
