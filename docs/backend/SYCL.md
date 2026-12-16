@@ -988,6 +988,56 @@ compiler flags, so metadata can describe the selected build.
    Then benchmark with your preferred tool, such as `llama-bench`.
    For graph activity details (including reuse), set `GGML_SYCL_DEBUG=1` and look for `[SYCL-GRAPH]` messages.
 
+### A770 benchmark runtime guardrails
+
+Checks that belong in front of any timed Arc A770 campaign, especially with
+CPU-offloaded MoE experts:
+
+- **Host CPU SIMD.** A bare `-DGGML_NATIVE=OFF` without explicit x86 ISA flags
+  builds the generic baseline CPU backend (no AVX2/FMA/AVX-512), which slows
+  every expert layer computed on the host in a split-MoE placement. For
+  single-host benchmarking build with `-DGGML_NATIVE=ON`; for portable binaries
+  use `-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON`
+  (`GGML_NATIVE=ON` is incompatible with `GGML_BACKEND_DL=ON`, see
+  `ggml/src/ggml-cpu/CMakeLists.txt`). Confirm the active ISA in the ggml-cpu
+  startup log before timing.
+- **Resizable BAR.** Intel's Arc setup guide requires UEFI, Above 4G Decoding
+  and Resizable BAR on a PCIe x16 slot; confirm ReBAR is active (BIOS/kernel
+  log) before benchmarking host-offloaded transfers.
+- **Large single allocations.** The Level Zero default single-allocation cap
+  is 4 GiB; see `UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS` above (older stacks
+  know the same control as `UR_L0_USE_RELAXED_ALLOCATION_LIMITS`).
+- **JIT cache age.** The persistent kernel cache evicts entries unused for
+  more than `SYCL_CACHE_THRESHOLD` days (Intel's documented default: 7). A
+  campaign resumed after a week or more re-pays the cold JIT compile; warm the
+  cache before timed pairs and record warm/cold state in the manifest.
+
+Attribution tools (diagnostic runs only, never during headline timing):
+
+- **VTune 2026**: `vtune -collect xpu-offload` replaces the deprecated
+  `gpu-offload` collection for unified CPU/GPU offload traces. The toolkit
+  bundles VTune 2026.6; install standalone 2026.7 for Min/Median/Max kernel
+  times and the Int8/FP8/TF32 XMX instruction classes.
+- **unitrace** (`intel/pti-gpu`): lightweight Level Zero + SYCL kernel/host
+  timeline (`unitrace -d -h --chrome-device-logging --chrome-sycl-logging`).
+  Useful on xe where VTune driver collectors show gaps; it adds large host
+  overhead on tight loops, so use it strictly for attribution.
+- **IGC shader dumps**: `IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=<dir>`
+  exposes `grf_count` and `spill_size` per kernel -- the ground truth for
+  register-spill questions (Q4_K small-batch row pairing, 256-GRF TILE, turbo
+  V decode).
+- **xe sysfs telemetry**: instantaneous clocks and throttle reasons under
+  `/sys/bus/pci/devices/<bdf>/tile0/gt0/freq0/` (`cur_freq`,
+  `throttle/reasons`) without xpu-smi.
+
+Paired throughput gates: the ship gate needs a paired 95% CI clearing zero at
+the measured run-to-run noise, not a fixed pair count. Start with rotated
+fresh-process pairs (drop the first as warmup, alternate A/B order), compute
+the empirical paired SD, and expand the pair count when it exceeds ~1.5%
+(e.g. n=6 -> n=10 for a 3% ship gate, n=15-20 before clearing a marginal 2%
+regression) or eliminate host contention and re-confirm in a second session.
+`scripts/bench-a770-fork-unique.py` automates the paired runs. Drop any launch
+containing a GPU reset or a missing row; never mix i915 and xe arms.
 
 ### Scheduler input-copy synchronization
 
