@@ -111,8 +111,9 @@ static void mkl_fa_init_softmax_state(
 // The tile spans absolute rows [q0, q0 + q_rows). Score buffers
 // (KQ_f32/S_f16) are indexed RELATIVE to the tile; the persistent state
 // (VKQ_accum/KQ_max/KQ_sum) and mask are indexed by ABSOLUTE row.
-// For each row: find local max → rescale previous VKQ_accum →
-// compute exp(s - max) → write S_f16 → update running max/sum.
+// Parallel mode assigns a group to each row. Lane zero owns persistent
+// state, so the broadcast needs no cross-lane ordering of global loads.
+template<bool parallel>
 static void mkl_fa_online_softmax_chunk(
     dpct::queue_ptr stream,
     float * __restrict KQ_f32,
@@ -128,13 +129,15 @@ static void mkl_fa_online_softmax_chunk(
     float logit_softcap, int64_t wg_size,
     const sycl::event & dep_event) {
 
-    const int64_t wg = ((q_rows + wg_size - 1) / wg_size) * wg_size;
+    const int64_t wg = parallel ? q_rows * wg_size : ((q_rows + wg_size - 1) / wg_size) * wg_size;
+    const int stride = parallel ? (int)wg_size : 1;
 
     stream->submit([&](sycl::handler & cgh) {
         cgh.depends_on(dep_event);
         cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
             [=](sycl::nd_item<1> item) {
-                int jc_rel = item.get_global_id(0);
+                const int lane = parallel ? item.get_local_id(0) : 0;
+                const int jc_rel = parallel ? item.get_group(0) : item.get_global_id(0);
                 if (jc_rel >= q_rows) return;
                 int jc_abs = q0 + jc_rel;
 
@@ -157,9 +160,7 @@ static void mkl_fa_online_softmax_chunk(
                     m_stride = mask_row_stride;
                 }
 
-                // Row-wise local maximum (softcap before mask)
-                float local_max = -1e30f;
-                for (int i = 0; i < chunk_size; i++) {
+                auto score = [&](int i) {
                     float s = KQ_row[i];
                     if (logit_softcap != 0.0f) {
                         s = logit_softcap * sycl::tanh(s);
@@ -168,16 +169,25 @@ static void mkl_fa_online_softmax_chunk(
                         s += (float)mask_h[q_row * m_stride
                             + (chunk_start + i)];
                     }
+                    return s;
+                };
+
+                float local_max = -1e30f;
+                for (int i = lane; i < chunk_size; i += stride) {
+                    float s = score(i);
                     if (s > local_max) local_max = s;
                 }
 
-                // Rescale previous accumulator by exp(old_max - new_max)
-                float old_max = KQ_max[jc_abs];
+                float old_max = lane == 0 ? KQ_max[jc_abs] : 0.0f;
+                if constexpr (parallel) {
+                    local_max = sycl::reduce_over_group(item.get_group(), local_max, sycl::maximum<float>());
+                    old_max = sycl::group_broadcast(item.get_group(), old_max);
+                }
                 float new_max = (old_max > local_max) ? old_max : local_max;
                 float rescale = (old_max < -1e29f) ? 1.0f
                     : sycl::native::exp(old_max - new_max);
 
-                for (int v = 0; v < DV; v++) {
+                for (int v = lane; v < DV; v += stride) {
                     vkq[v] *= rescale;
                 }
 
@@ -186,47 +196,47 @@ static void mkl_fa_online_softmax_chunk(
                 sycl::half * __restrict S_row = S_f16
                     + jc_rel * (int64_t)chunk_size;
 
-                for (int i = 0; i < chunk_size; i++) {
-                    float s = KQ_row[i];
-                    if (logit_softcap != 0.0f) {
-                        s = logit_softcap * sycl::tanh(s);
-                    }
-                    if (mask_h) {
-                        s += (float)mask_h[q_row * m_stride
-                            + (chunk_start + i)];
-                    }
-                    float val = sycl::native::exp(s - new_max);
+                for (int i = lane; i < chunk_size; i += stride) {
+                    float val = sycl::native::exp(score(i) - new_max);
                     S_row[i] = sycl::half(val);
                     local_sum += val;
                 }
 
-                KQ_sum[jc_abs] = KQ_sum[jc_abs] * rescale + local_sum;
-                KQ_max[jc_abs] = new_max;
+                if constexpr (parallel) {
+                    local_sum = sycl::reduce_over_group(item.get_group(), local_sum, sycl::plus<float>());
+                }
+                if (lane == 0) {
+                    KQ_sum[jc_abs] = KQ_sum[jc_abs] * rescale + local_sum;
+                    KQ_max[jc_abs] = new_max;
+                }
             });
     });
 }
 
-// Write one GQA group's normalized output to its destination head.
-static void mkl_fa_normalize_head(
+// Scatter one or all query heads sharing this KV head.
+static void mkl_fa_normalize_heads(
     dpct::queue_ptr stream,
     float * __restrict dst_batch,
     const float * __restrict VKQ_accum,
     const float * __restrict KQ_sum,
-    int iqh, int n_queries, int DV, int n_q_heads,
-    int64_t src_offset, int64_t wg_size) {
+    int kvh_base_head, int first_group, int n_groups, int n_queries, int DV, int n_q_heads,
+    int64_t wg_size) {
 
-    const int64_t wg = ((n_queries + wg_size - 1) / wg_size) * wg_size;
+    const size_t wg = ((n_queries + wg_size - 1) / wg_size) * wg_size;
 
     stream->submit([&](sycl::handler & cgh) {
-        cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
-            [=](sycl::nd_item<1> item) {
-                int jc = item.get_global_id(0);
+        cgh.parallel_for(sycl::nd_range<2>({(size_t)n_groups, wg}, {1, (size_t)wg_size}),
+            [=](sycl::nd_item<2> item) {
+                int jc = item.get_global_id(1);
                 if (jc >= n_queries) return;
 
-                int     ksum_idx = (int)(src_offset / DV) + jc;
-                float   inv_sum  = 1.0f / KQ_sum[ksum_idx];
-                const float * __restrict src = VKQ_accum
-                    + src_offset + jc * (int64_t)DV;
+                const int iqg = first_group + item.get_global_id(0);
+                const int iqh = kvh_base_head + iqg;
+                const int row = iqg * n_queries + jc;
+                // A fully masked row has zero numerator and denominator. Return zero.
+                const float sum = KQ_sum[row];
+                const float inv_sum = sum == 0.0f ? 0.0f : 1.0f / sum;
+                const float * __restrict src = VKQ_accum + (int64_t)row * DV;
                 // Interleaved dst layout (matching TILE):
                 // rows alternate between heads, then increment query.
                 // offset = (query * n_q_heads + head) * DV
@@ -401,7 +411,17 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     static int q_tile_env = ggml_sycl_get_env("GGML_SYCL_MKL_FA_Q_TILE", MKL_FA_Q_TILE);
     const int q_tile_rows = std::max(1, std::min(q_tile_env, n_query_rows));
 
+    static const bool parallel = ggml_sycl_get_env("GGML_SYCL_MKL_FA_PARALLEL", 0) == 1;
+    static const bool accumulate = ggml_sycl_get_env("GGML_SYCL_MKL_FA_ACCUMULATE", 0) == 1;
+    static const bool combine_heads = ggml_sycl_get_env("GGML_SYCL_MKL_FA_COMBINE_HEADS", 0) == 1;
+    const auto softmax = parallel ? mkl_fa_online_softmax_chunk<true> : mkl_fa_online_softmax_chunk<false>;
     const int64_t wg_size = MKL_FA_WG_SIZE;
+
+    if (ggml_sycl_fattn_profile_enabled()) {
+        fprintf(stderr, "GGML_SYCL_MKL_FA: parallel=%d accumulate=%d combine_heads=%d "
+                "q_tokens=%d kv_tokens=%d q_tile=%d\n",
+                parallel, accumulate, combine_heads, n_queries, n_kv, q_tile_rows);
+    }
 
     // --- Debug output (gated by GGML_SYCL_MKL_FA_DEBUG=1) ---
     static int mkl_call_count = 0;
@@ -502,7 +522,9 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
 
     KQ_f32.alloc((size_t)q_tile_rows * chunk_size);
     S_f16.alloc((size_t)q_tile_rows * chunk_size);
-    VKQ_chunk.alloc((size_t)q_tile_rows * DV);
+    if (!accumulate) {
+        VKQ_chunk.alloc((size_t)q_tile_rows * DV);
+    }
     VKQ_accum.alloc((size_t)n_query_rows * DV);
     KQ_max.alloc(n_query_rows);
     KQ_sum.alloc(n_query_rows);
@@ -595,7 +617,7 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                     // Online softmax over this chunk for this query tile
                     {
                         MKL_TAKE_TIME(t0);
-                        mkl_fa_online_softmax_chunk(stream,
+                        softmax(stream,
                             KQ_f32_ptr, S_f16_ptr,
                             KQ_max_ptr, KQ_sum_ptr, VKQ_accum_ptr,
                             q0, q_rows, n_queries, DV,
@@ -607,7 +629,8 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                         MKL_ACCUM(softmax_time_us, t0);
                     }
 
-                    // GEMM: VKQ_chunk = S × V_chunk
+                    // The online rescale has already adjusted the accumulator for this tile.
+                    float * accum = VKQ_accum_ptr + (int64_t)q0 * DV;
                     {
                         MKL_TAKE_TIME(t0);
                         vkq_done = gemm(*stream,
@@ -616,17 +639,18 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                             alpha,
                             V_chunk_f16_ptr, DV,
                             S_f16_ptr, this_chunk,
-                            beta,
-                            VKQ_chunk_ptr, DV,
+                            accumulate ? 1.0f : beta,
+                            accumulate ? accum : VKQ_chunk_ptr, DV,
                             std::vector<sycl::event>{*stream->ext_oneapi_get_last_event()});
                         MKL_ACCUM(gemm_vkq_time_us, t0);
                     }
-                    // VKQ_accum[q0..] += VKQ_chunk
-                    {
+                    if (accumulate) {
+                        // oneMKL may use an internal queue. Order scratch reuse and normalization.
+                        stream->ext_oneapi_submit_barrier({vkq_done});
+                    } else {
                         const int64_t n_total = (int64_t)q_rows * DV;
                         const int64_t wg = ((n_total + wg_size - 1) / wg_size)
                             * wg_size;
-                        float * accum = VKQ_accum_ptr + (int64_t)q0 * DV;
                         stream->submit([&](sycl::handler & cgh) {
                             cgh.depends_on(vkq_done);
                             cgh.parallel_for(sycl::nd_range<1>(wg, wg_size),
@@ -642,13 +666,11 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
             }
 
             // 4. Normalize and scatter each GQA head to dst
-            for (int iqg = 0; iqg < gqa_ratio; iqg++) {
-                int     iqh        = kvh_base_head + iqg;
-                int64_t src_offset = (int64_t)iqg * n_queries * DV;
-                mkl_fa_normalize_head(stream,
+            const int groups = combine_heads ? gqa_ratio : 1;
+            for (int iqg = 0; iqg < gqa_ratio; iqg += groups) {
+                mkl_fa_normalize_heads(stream,
                     dst_batch, VKQ_accum_ptr, KQ_sum_ptr,
-                    iqh, n_queries, DV, n_q_heads,
-                    src_offset, wg_size);
+                    kvh_base_head, iqg, groups, n_queries, DV, n_q_heads, wg_size);
             }
         }
     }
@@ -661,7 +683,7 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
         double total_mb = (double)(
             (int64_t)q_tile_rows * chunk_size * sizeof(float)      // KQ_f32
           + (int64_t)q_tile_rows * chunk_size * sizeof(sycl::half) // S_f16
-          + (int64_t)q_tile_rows * DV * sizeof(float)              // VKQ_chunk
+          + (accumulate ? 0 : (int64_t)q_tile_rows * DV * sizeof(float)) // VKQ_chunk
           + (int64_t)n_query_rows * DV * sizeof(float)             // VKQ_accum
           + (int64_t)n_query_rows * sizeof(float)                  // KQ_max
           + (int64_t)n_query_rows * sizeof(float)                  // KQ_sum
