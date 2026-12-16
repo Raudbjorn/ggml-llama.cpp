@@ -3,6 +3,8 @@
 //   norm -> normalize -> FWHT(signs1, butterfly, 1/sqrt(128)*signs2) -> Viterbi over bitshift trellis
 //   -> backtrack -> recon-norm correction * alpha -> bitpack (LOW-bit prefix + 128 k-bit symbols).
 // Decode: state_t = L-bit window at bit offset k*t; value = cb[state_t] * norm (rotated domain).
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,7 +183,14 @@ static double rel_mse_after_inverse(const float * src, const float * y_rot) {
 }
 
 int main(int argc, char ** argv) {
-    const int N = argc > 1 ? atoi(argv[1]) : 2000;
+    char * end = NULL;
+    errno = 0;
+    const long count = argc > 1 ? strtol(argv[1], &end, 10) : 2000;
+    if (argc > 2 || errno || count <= 0 || count > INT_MAX || (end && *end)) {
+        fprintf(stderr, "usage: %s [positive group count]\n", argv[0]);
+        return 1;
+    }
+    const int N = (int) count;
     const tcq_cfg * cfgs[2] = {&CFG3, &CFG2};
     for (int ci = 0; ci < 2; ci++) {
         const tcq_cfg * c = cfgs[ci];
@@ -200,6 +209,7 @@ int main(int argc, char ** argv) {
             float ys[GS]; if (c->k == 3) scalar_roundtrip(C3, 8, src, ys); else scalar_roundtrip(C2, 4, src, ys); mse_scalar += rel_mse_after_inverse(src, ys);
         }
         printf("%s: N=%d  full-vs-reduced-backtrace bitstream mismatches=%d  decode/viterbi state mismatches=%d\n", c->name, N, mismatches, state_mismatch);
+        if (mismatches || state_mismatch) return 1;
         printf("%s: rel-MSE  tcq=%.5f  scalar-LM=%.5f  ratio=%.3f (%.2f dB)\n", c->name, mse_tcq / N, mse_scalar / N, (mse_tcq / N) / (mse_scalar / N), 10.0 * log10((mse_scalar / N) / (mse_tcq / N)));
         // throughput (reduced mode)
         float src[GS]; for (int i = 0; i < GS; i++) src[i] = nrand();
@@ -209,10 +219,27 @@ int main(int argc, char ** argv) {
         printf("%s: CPU encode (1 core, -O2): %.1f us/group, %.0f groups/s\n", c->name, 1e6 * sec / R, R / sec);
     }
     // dump test vectors for the GPU spike: 4096 groups of raw input + turbo3_tcq qs/norm
-    { FILE * f = fopen("tcq_vectors.bin", "wb"); const int NV = 4096;
-      for (int n = 0; n < NV; n++) { float src[GS]; for (int i = 0; i < GS; i++) src[i] = nrand() * (0.5f + (float) urand());
-        uint8_t q[49]; uint16_t nn; tcq_encode_group(&CFG3, src, 1.0f, 1, q, &nn);
-        fwrite(src, 4, GS, f); fwrite(q, 1, 49, f); fwrite(&nn, 2, 1, f); }
-      fclose(f); printf("wrote tcq_vectors.bin (%d groups: 512B src + 49B qs + 2B norm each)\n", NV); }
+    const int NV = 4096;
+    FILE * f = fopen("tcq_vectors.bin", "wb");
+    if (!f) {
+        perror("opening tcq_vectors.bin");
+        return 1;
+    }
+    int n;
+    for (n = 0; n < NV; n++) {
+        float src[GS];
+        for (int i = 0; i < GS; i++) src[i] = nrand() * (0.5f + (float) urand());
+        uint8_t q[49];
+        uint16_t nn;
+        tcq_encode_group(&CFG3, src, 1.0f, 1, q, &nn);
+        if (fwrite(src, sizeof(src), 1, f) != 1 || fwrite(q, sizeof(q), 1, f) != 1 ||
+            fwrite(&nn, sizeof(nn), 1, f) != 1) break;
+    }
+    const int failed = ferror(f) || n != NV;
+    if (fclose(f) != 0 || failed) {
+        fprintf(stderr, "failed to write tcq_vectors.bin (%d/%d groups buffered)\n", n, NV);
+        return 1;
+    }
+    printf("wrote tcq_vectors.bin (%d groups: 512B src + 49B qs + 2B norm each)\n", NV);
     return 0;
 }

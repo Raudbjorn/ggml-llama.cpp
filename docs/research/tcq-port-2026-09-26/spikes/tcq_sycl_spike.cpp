@@ -236,10 +236,39 @@ static sycl::event run_kernel_C(sycl::queue & q, const float * d_src, uint8_t * 
     });
 }
 
+// Nonnegative finite fp16 norms are ordered by their unsigned encodings.
+static constexpr bool norm_matches(uint16_t actual, uint16_t expected) {
+    return actual < 0x7c00 && expected < 0x7c00 && actual <= expected + 1 && expected <= actual + 1;
+}
+static_assert(norm_matches(0x3bff, 0x3c00) && norm_matches(0x3c01, 0x3c00));
+static_assert(!norm_matches(0x3c02, 0x3c00) && !norm_matches(0x7c00, 0x7bff));
+
 int main(int argc, char ** argv) {
-    FILE * f = fopen("tcq_vectors.bin", "rb"); if (!f) { puts("no vectors"); return 1; }
-    std::vector<rec> recs; { rec r; while (fread(r.src, 4, GS, f) == GS && fread(r.qs, 1, NB, f) == NB && fread(&r.norm, 2, 1, f) == 1) recs.push_back(r); } fclose(f);
-    const int N = (int) recs.size();
+    if (argc > 2 || (argc == 2 && (argv[1][0] < '1' || argv[1][0] > '7' || argv[1][1]))) {
+        fprintf(stderr, "usage: %s [kernel mask 1-7]\n", argv[0]);
+        return 1;
+    }
+    const int mode = argc > 1 ? argv[1][0] - '0' : 7;
+    constexpr int N = 4096;
+    FILE * f = fopen("tcq_vectors.bin", "rb");
+    if (!f) {
+        perror("opening tcq_vectors.bin");
+        return 1;
+    }
+    std::vector<rec> recs(N);
+    for (auto & r : recs) {
+        if (fread(r.src, sizeof(r.src), 1, f) != 1 || fread(r.qs, sizeof(r.qs), 1, f) != 1 ||
+            fread(&r.norm, sizeof(r.norm), 1, f) != 1) {
+            fprintf(stderr, "expected %d complete records in tcq_vectors.bin\n", N);
+            fclose(f);
+            return 1;
+        }
+    }
+    const bool invalid = fgetc(f) != EOF || ferror(f);
+    if (fclose(f) != 0 || invalid) {
+        fprintf(stderr, "trailing data or read error in tcq_vectors.bin\n");
+        return 1;
+    }
     sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()}};
     printf("device: %s  sub-group sizes:", q.get_device().get_info<sycl::info::device::name>().c_str());
     for (auto s : q.get_device().get_info<sycl::info::device::sub_group_sizes>()) printf(" %zu", s); printf("\n");
@@ -250,12 +279,16 @@ int main(int argc, char ** argv) {
     float * d_s1 = sycl::malloc_device<float>(GS, q); q.memcpy(d_s1, TURBO_WHT_SIGNS1, GS * 4).wait();
     float * d_s2 = sycl::malloc_device<float>(GS, q); q.memcpy(d_s2, TURBO_WHT_SIGNS2, GS * 4).wait();
     std::vector<uint8_t> hqs((size_t) N * NB); std::vector<sycl::half> hnorm(N);
-    auto verify = [&](const char * name) {
+    auto verify = [&](const char * name, auto fn) {
+        q.memset(d_qs, 0, hqs.size()).wait();
+        q.memset(d_norm, 0xff, N * sizeof(sycl::half)).wait();
+        fn(N).wait_and_throw();
         q.memcpy(hqs.data(), d_qs, hqs.size()).wait(); q.memcpy(hnorm.data(), d_norm, N * 2).wait();
         int bad_qs = 0, bad_norm = 0;
         for (int n = 0; n < N; n++) { if (memcmp(&hqs[(size_t) n * NB], recs[n].qs, NB) != 0) bad_qs++;
-            uint16_t nb; memcpy(&nb, &hnorm[n], 2); if (nb != recs[n].norm) bad_norm++; }
-        printf("%s: %d groups, bitstream mismatches vs CPU ref: %d, fp16 norm mismatches: %d\n", name, N, bad_qs, bad_norm);
+            uint16_t nb; memcpy(&nb, &hnorm[n], 2); if (!norm_matches(nb, recs[n].norm)) bad_norm++; }
+        printf("%s: %d groups, bitstream mismatches vs CPU ref: %d, invalid or >1 ulp fp16 norms: %d\n", name, N, bad_qs, bad_norm);
+        return bad_qs == 0 && bad_norm == 0;
     };
     auto timeit = [&](const char * name, auto fn, int ngroups, int reps) {
         fn(ngroups).wait(); double best = 1e9, bestk = 1e9;
@@ -264,18 +297,24 @@ int main(int argc, char ** argv) {
             const double kus = (ev.get_profiling_info<sycl::info::event_profiling::command_end>() - ev.get_profiling_info<sycl::info::event_profiling::command_start>()) * 1e-3; if (kus < bestk) bestk = kus; }
         printf("  %-20s groups=%5d  wall=%9.1f us  kernel=%9.1f us  (%.2f us/group kernel)\n", name, ngroups, best, bestk, bestk / ngroups);
     };
-    const int mode = argc > 1 ? atoi(argv[1]) : 7;
     auto A  = [&](int n) { return run_kernel_A(q, d_src, d_qs, d_norm, d_cb, d_s1, d_s2, n); };
     auto B32 = [&](int n) { return run_kernel_B<32>(q, d_src, d_qs, d_norm, d_cb, d_s1, d_s2, n); };
     auto B16 = [&](int n) { return run_kernel_B<16>(q, d_src, d_qs, d_norm, d_cb, d_s1, d_s2, n); };
     auto C  = [&](int n) { return run_kernel_C(q, d_src, d_qs, d_norm, d_cb, d_s1, d_s2, n); };
-    if (mode & 1) { q.memset(d_qs, 0, hqs.size()).wait(); A(N).wait(); verify("kernel A (512-WI, barriers)");
-        timeit("A  prefill-like", A, N, 5); timeit("A  decode-like x16", A, 16, 20); timeit("A  decode-like x8", A, 8, 20); }
-    if (mode & 2) { q.memset(d_qs, 0, hqs.size()).wait(); B32(N).wait(); verify("kernel B (sub-group 32)");
+    if ((mode & 1) && !verify("kernel A (512-WI, barriers)", A)) return 1;
+    if ((mode & 2) && !verify("kernel B (sub-group 32)", B32)) return 1;
+    if ((mode & 2) && !verify("kernel B (sub-group 16)", B16)) return 1;
+    if ((mode & 4) && !verify("kernel C (64-WI per block)", C)) return 1;
+
+    if (mode & 1) {
+        timeit("A  prefill-like", A, N, 5); timeit("A  decode-like x16", A, 16, 20); timeit("A  decode-like x8", A, 8, 20);
+    }
+    if (mode & 2) {
         timeit("B32 prefill-like", B32, N, 5); timeit("B32 decode-like x16", B32, 16, 20);
-        q.memset(d_qs, 0, hqs.size()).wait(); B16(N).wait(); verify("kernel B (sub-group 16)");
-        timeit("B16 prefill-like", B16, N, 5); timeit("B16 decode-like x16", B16, 16, 20); }
-    if (mode & 4) { q.memset(d_qs, 0, hqs.size()).wait(); C(N).wait(); verify("kernel C (64-WI per block)");
-        timeit("C  prefill-like", C, N, 5); timeit("C  decode-like x16", C, 16, 20); timeit("C  decode-like x8", C, 8, 20); }
+        timeit("B16 prefill-like", B16, N, 5); timeit("B16 decode-like x16", B16, 16, 20);
+    }
+    if (mode & 4) {
+        timeit("C  prefill-like", C, N, 5); timeit("C  decode-like x16", C, 16, 20); timeit("C  decode-like x8", C, 8, 20);
+    }
     return 0;
 }
