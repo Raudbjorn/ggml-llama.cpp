@@ -174,8 +174,11 @@ if (LLAMA_BUILD_TOOLS)
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
     # mtmd-debug tool
-    add_executable(llama-mtmd-debug debug/mtmd-debug.cpp)
-    set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)
-    target_link_libraries(llama-mtmd-debug PRIVATE llama-common mtmd Threads::Threads)
-    target_compile_features(llama-mtmd-debug PRIVATE cxx_std_17)
+    # debug/mtmd-debug.cpp is pruned in some fork builds; only define the tool when present
+    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/debug/mtmd-debug.cpp)
+        add_executable(llama-mtmd-debug debug/mtmd-debug.cpp)
+        set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)
+        target_link_libraries(llama-mtmd-debug PRIVATE llama-common mtmd Threads::Threads)
+        target_compile_features(llama-mtmd-debug PRIVATE cxx_std_17)
+    endif()
 endif()
