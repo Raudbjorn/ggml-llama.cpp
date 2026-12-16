@@ -201,6 +201,91 @@ class ProductCampaignTests(unittest.TestCase):
             ],
         )
 
+    def test_parses_current_graph_profile_records(self) -> None:
+        # The current ggml-sycl.cpp emitter inserts replay_calls/gen_rerecords
+        # after graph_calls and drops prepare_us; the legacy-only regex parsed
+        # this format to an empty record list, silently blanking graph reports.
+        logs = (
+            "GGML_SYCL_GRAPH_PROFILE: graph_calls=3 replay_calls=125 "
+            "gen_rerecords=1 direct_calls=0 nodes=16384 "
+            "record_us=2000 finalize_calls=1 finalize_us=20 "
+            "update_calls=127 update_fallbacks=0 update_us=3000 submit_us=400 "
+            "wait_us=500000 direct_enqueue_us=0\n"
+        )
+        self.assertEqual(
+            HARNESS._parse_graph_profile_records(logs),
+            [
+                {
+                    "graph_calls": 3,
+                    "replay_calls": 125,
+                    "gen_rerecords": 1,
+                    "direct_calls": 0,
+                    "nodes": 16384,
+                    "record_us": 2000,
+                    "finalize_calls": 1,
+                    "finalize_us": 20,
+                    "update_calls": 127,
+                    "update_fallbacks": 0,
+                    "update_us": 3000,
+                    "submit_us": 400,
+                    "wait_us": 500000,
+                    "direct_enqueue_us": 0,
+                }
+            ],
+        )
+
+    def test_parses_mixed_legacy_and_current_graph_profile_records(self) -> None:
+        legacy = (
+            "GGML_SYCL_GRAPH_PROFILE: graph_calls=128 direct_calls=0 nodes=16384 "
+            "prepare_us=100 record_us=2000 finalize_calls=1 finalize_us=20 "
+            "update_calls=127 update_fallbacks=0 update_us=3000 submit_us=400 "
+            "wait_us=500000 direct_enqueue_us=0\n"
+        )
+        current = (
+            "GGML_SYCL_GRAPH_PROFILE: graph_calls=2 replay_calls=126 "
+            "gen_rerecords=0 direct_calls=0 nodes=16384 "
+            "record_us=1500 finalize_calls=1 finalize_us=15 "
+            "update_calls=126 update_fallbacks=0 update_us=2500 submit_us=350 "
+            "wait_us=480000 direct_enqueue_us=0\n"
+        )
+        records = HARNESS._parse_graph_profile_records(
+            "noise before\n" + legacy + "noise between\n" + current + "noise after\n"
+        )
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["prepare_us"], 100)
+        self.assertNotIn("replay_calls", records[0])
+        self.assertNotIn("gen_rerecords", records[0])
+        self.assertEqual(records[1]["replay_calls"], 126)
+        self.assertEqual(records[1]["gen_rerecords"], 0)
+        self.assertNotIn("prepare_us", records[1])
+
+    def test_graph_replay_summary_aggregates_per_arm(self) -> None:
+        samples = {
+            "baseline": [
+                {"graph_profile_records": [
+                    {"graph_calls": 2, "replay_calls": 100, "direct_calls": 0},
+                ]},
+                {"graph_profile_records": [
+                    {"graph_calls": 1, "replay_calls": 50, "direct_calls": 3},
+                ]},
+            ],
+            "candidate": [
+                # Legacy record: no replay counter; share reads 0, not a guess.
+                {"graph_profile_records": [
+                    {"graph_calls": 128, "direct_calls": 0},
+                ]},
+            ],
+        }
+        summary = HARNESS._graph_replay_summary(samples)
+        self.assertEqual(summary["baseline"]["graph_calls"], 3)
+        self.assertEqual(summary["baseline"]["replay_calls"], 150)
+        self.assertEqual(summary["baseline"]["direct_calls"], 3)
+        self.assertAlmostEqual(summary["baseline"]["replay_share"], 150.0 / 156.0)
+        self.assertEqual(summary["candidate"]["replay_calls"], 0)
+        self.assertEqual(summary["candidate"]["replay_share"], 0.0)
+        empty = HARNESS._graph_replay_summary({"baseline": [{"graph_profile_records": []}]})
+        self.assertEqual(empty["baseline"]["replay_share"], 0.0)
+
     def test_product_argv_uses_supported_no_warmup_flag(self) -> None:
         argv = HARNESS._product_bench_argv(
             Path("/tmp/bin"), "model.gguf", ("f16", "f16"), 0
@@ -391,6 +476,98 @@ class ProductCampaignTests(unittest.TestCase):
         )
         self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 2)
         self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], 2)
+
+    def _noisy_paired_cell(self, adaptive_expansion: bool) -> dict:
+        calls = {"baseline": 0, "candidate": 0}
+
+        def fake_run(argv, env_extra, timeout_s, cwd=None):
+            del argv, timeout_s, cwd
+            arm = "candidate" if env_extra else "baseline"
+            rep = calls[arm]
+            calls[arm] += 1
+            base_pp = 100.0 + rep
+            base_tg = 20.0 + rep
+            if arm == "candidate":
+                # Alternating +12%/+8% gives a paired SD of ~2.2% (> 1.5%);
+                # tg128 stays a constant +10% (SD 0).
+                delta = 0.12 if rep % 2 else 0.08
+                return bench_result(base_pp * (1.0 + delta), base_tg * 1.10)
+            return bench_result(base_pp, base_tg)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            HARNESS, "check_sole_tenancy"
+        ), mock.patch.object(HARNESS, "run", side_effect=fake_run):
+            return HARNESS.run_product_cell(
+                bin_dir=Path(td),
+                model_path="model.gguf",
+                kv=("q8_0", "q8_0"),
+                depth=0,
+                baseline_env={},
+                candidate_env={"TEST_ARM": "candidate"},
+                repetitions=HARNESS.DEFAULT_PRODUCT_REPETITIONS,
+                timeout_s=5,
+                samples_dir=Path(td) / "samples",
+                cell_idx=1,
+                adaptive_expansion=adaptive_expansion,
+            )
+
+    def test_adaptive_expansion_grows_noisy_paired_cell(self) -> None:
+        cell = self._noisy_paired_cell(adaptive_expansion=True)
+        self.assertTrue(cell["valid"])
+        self.assertEqual(cell["repetitions"], HARNESS.ADAPTIVE_EXPANDED_REPETITIONS)
+        expansion = cell["adaptive_expansion"]
+        self.assertIsNotNone(expansion)
+        self.assertEqual(
+            expansion["initial_repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS
+        )
+        self.assertEqual(expansion["trigger_metric"], "pp512")
+        self.assertGreater(expansion["trigger_paired_stddev_pct"], 1.5)
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 10)
+        self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], 10)
+
+    def test_adaptive_expansion_keeps_quiet_cell_at_initial_pairs(self) -> None:
+        calls = {"baseline": 0, "candidate": 0}
+
+        def fake_run(argv, env_extra, timeout_s, cwd=None):
+            del argv, timeout_s, cwd
+            arm = "candidate" if env_extra else "baseline"
+            rep = calls[arm]
+            calls[arm] += 1
+            base_pp = 100.0 + rep
+            base_tg = 20.0 + rep
+            if arm == "candidate":
+                # A constant ratio keeps the paired SD at ~0 for both metrics.
+                return bench_result(base_pp * 1.10, base_tg * 1.10)
+            return bench_result(base_pp, base_tg)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            HARNESS, "check_sole_tenancy"
+        ), mock.patch.object(HARNESS, "run", side_effect=fake_run):
+            cell = HARNESS.run_product_cell(
+                bin_dir=Path(td),
+                model_path="model.gguf",
+                kv=("q8_0", "q8_0"),
+                depth=0,
+                baseline_env={},
+                candidate_env={"TEST_ARM": "candidate"},
+                repetitions=HARNESS.DEFAULT_PRODUCT_REPETITIONS,
+                timeout_s=5,
+                samples_dir=Path(td) / "samples",
+                cell_idx=1,
+                adaptive_expansion=True,
+            )
+
+        self.assertTrue(cell["valid"])
+        self.assertEqual(cell["repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
+        self.assertIsNone(cell["adaptive_expansion"])
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 6)
+
+    def test_adaptive_expansion_disabled_keeps_noisy_cell_at_initial_pairs(self) -> None:
+        cell = self._noisy_paired_cell(adaptive_expansion=False)
+        self.assertTrue(cell["valid"])
+        self.assertEqual(cell["repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
+        self.assertIsNone(cell["adaptive_expansion"])
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 6)
 
     def test_missing_required_row_invalidates_whole_cell(self) -> None:
         for missing_metric in ("pp512", "tg128"):
