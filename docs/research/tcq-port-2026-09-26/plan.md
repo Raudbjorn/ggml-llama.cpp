@@ -1,14 +1,14 @@
-# TCQ KV cache (turbo3_tcq / turbo2_tcq) CPU + SYCL + Vulkan port — Implementation Plan
+# TCQ KV cache (turbo3_tcq / turbo2_tcq) CPU + SYCL + Vulkan port - Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add `GGML_TYPE_TURBO3_TCQ` (3.25 bpv) and `GGML_TYPE_TURBO2_TCQ` (2.25 bpv) trellis-coded KV cache types to Raudbjorn/ggml-llama.cpp with a CPU reference codec, SYCL kernels for the Intel Arc A770 (SET_ROWS Viterbi encoder, dequant, flash-attention VEC), Vulkan shaders (same set, ANV), tests at every layer, and an A770 quality/speed gate.
 
-**Architecture:** The codec is Madreag/turbo3-cuda's TCQ (origin spiritbuun): per 128-element group, L2-normalize, fixed FWHT, Viterbi over a 512-state (256-state) bitshift trellis with GLA-trained codebooks, recon-norm correction, 6-bit prefix + 128 k-bit symbols. Decode is a 9-bit (8-bit) sliding-window lookup, so every dequant/FA kernel is a small mirror of the existing turbo3 kernel with a different element decoder. The encoder uses the reduced 64-entry backtrace (spec §2.3) so it fits in SLM/shared memory with no global scratch. The graph-side WHT-on-Q / inverse-WHT-on-output machinery is reused unchanged by making TCQ types members of `ggml_type_is_turbo()`.
+**Architecture:** The codec is Madreag/turbo3-cuda's TCQ (origin spiritbuun): per 128-element group, L2-normalize, fixed FWHT, Viterbi over a 512-state (256-state) bitshift trellis with GLA-trained codebooks, recon-norm correction, 6-bit prefix + 128 k-bit symbols. Decode is a 9-bit (8-bit) sliding-window lookup, so every dequant/FA kernel is a small mirror of the existing turbo3 kernel with a different element decoder. The encoder uses the reduced 64-entry backtrace (spec section 2.3) so it fits in SLM/shared memory with no global scratch. The graph-side WHT-on-Q / inverse-WHT-on-output machinery is reused unchanged by making TCQ types members of `ggml_type_is_turbo()`.
 
 **Tech Stack:** C (ggml-base), C++17 SYCL / DPC++ (oneAPI 2026.0, Level Zero driver 26.35, A770 = DG2, sub-group 16 = `WARP_SIZE`), GLSL 4.50 compute (Vulkan, ANV, subgroup 32 for set_rows pipelines), llama.cpp test-backend-ops, the fork's CPU-vs-SYCL harness and quality gate.
 
-**Spec:** `docs/research/tcq-port-2026-09-26/spec.md` (read it first; §5 is the gap table this plan executes). Validated reference code: `docs/research/tcq-port-2026-09-26/spikes/`.
+**Spec:** `docs/research/tcq-port-2026-09-26/spec.md` (read it first; section 5 is the gap table this plan executes). Validated reference code: `docs/research/tcq-port-2026-09-26/spikes/`.
 
 ## Global Constraints
 
@@ -32,7 +32,7 @@ Input classes the spec implies but no existing test covers; each is pinned to a 
 2. **Bad alpha env values** (`TURBO_TCQ_ALPHA=abc`, `=0`, `=-1`, `=1e9`): ignored with a warning, never applied. Pinned: Task 1 step 7 (`check_tcq_alpha_parse`).
 3. **Multi-group heads** (D = 256 and 512, two/four blocks per row, `ib` and `j0` arithmetic): pinned: Task 2 step 4 registrations (ne0 = 256, 512), Task 6 step 6 (harness d = 256).
 4. **Forbidden K/V pairing** (`turbo3_tcq` K with `turbo3` V): must be rejected by `ggml_sycl_get_best_fattn_kernel`, reported as SKIP by the harness, and never dispatched. Pinned: Task 6 step 6 (`probe_flash_attn` mixed case expects SKIP).
-5. **Non-identity and out-of-range row ids** in SET_ROWS (KV cache writes scatter rows; dst_row ≥ ne1 must be a no-op): pinned: Task 2 step 4 (`init_set_rows_row_ids` randomizes ids) and Task 4 step 5.
+5. **Non-identity and out-of-range row ids** in SET_ROWS (KV cache writes scatter rows; dst_row >= ne1 must be a no-op): pinned: Task 2 step 4 (`init_set_rows_row_ids` randomizes ids) and Task 4 step 5.
 
 ---
 
@@ -41,13 +41,13 @@ Input classes the spec implies but no existing test covers; each is pinned to a 
 | Area | Create | Modify |
 | --- | --- | --- |
 | core | `ggml/src/ggml-turbo-tcq-codebooks.h` | `ggml/include/ggml.h`, `ggml/src/ggml-common.h`, `ggml/src/ggml.c`, `ggml/src/ggml-quants.h`, `ggml/src/ggml-turbo-quant.c` |
-| CPU | — | `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/ops.cpp` |
-| llama/tools | — | `src/llama-kv-cache.cpp`, `src/llama-graph.cpp`, `src/llama-context.cpp`, `common/arg.cpp`, `tools/llama-bench/llama-bench.cpp`, `docs/KV-cache-quantization.md` |
+| CPU | - | `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/ops.cpp` |
+| llama/tools | - | `src/llama-kv-cache.cpp`, `src/llama-graph.cpp`, `src/llama-context.cpp`, `common/arg.cpp`, `tools/llama-bench/llama-bench.cpp`, `docs/KV-cache-quantization.md` |
 | SYCL | `ggml/src/ggml-sycl/template-instances/fattn-vec-instance-{turbo3_tcq-turbo3_tcq,turbo2_tcq-turbo2_tcq,turbo3_tcq-turbo2_tcq,turbo2_tcq-turbo3_tcq,turbo3_tcq-f16,f16-turbo3_tcq,q8_0-turbo3_tcq,turbo3_tcq-q8_0}.cpp` | `turbo-quant.hpp` (element decoders), `set_rows.cpp`, `convert.cpp`, `cpy.cpp`, `fattn-common.hpp`, `fattn-vec.hpp`, `fattn.cpp`, `fattn-xmx.cpp` (optional), `ggml-sycl.cpp` |
 | Vulkan | `vulkan-shaders/dequant_turbo3_tcq.comp`, `vulkan-shaders/dequant_turbo2_tcq.comp`, `vulkan-shaders/tcq_codebooks.glsl` | `vulkan-shaders/types.glsl`, `fa_types.glsl`, `dequant_funcs.glsl`, `copy_to_quant.comp`, `flash_attn_dequant.glsl`, `vulkan-shaders-gen.cpp`, `ggml-vulkan.cpp` |
-| tests | — | `tests/test-turbo-quant.c`, `tests/test-quantize-fns.cpp`, `tests/test-backend-ops.cpp`, `tests/test-sycl-turbo-correctness.cpp`, `scripts/turbo-quality-gate.sh` |
+| tests | - | `tests/test-turbo-quant.c`, `tests/test-quantize-fns.cpp`, `tests/test-backend-ops.cpp`, `tests/test-sycl-turbo-correctness.cpp`, `scripts/turbo-quality-gate.sh` |
 
-Effort (one engineer, A770 on the desk): Task 0 0.5 d · Task 1 1.5 d · Task 2 0.5 d · Task 3 1 d · Task 4 2 d · Task 5 0.5 d · Task 6 3 d · Task 7 1 d (optional) · Task 8 4–5 d · Task 9 2 d · Task 10 2–3 d (optional). ≈ 15–17 working days without the optional tasks.
+Effort (one engineer, A770 on the desk): Task 0 0.5 d, Task 1 1.5 d, Task 2 0.5 d, Task 3 1 d, Task 4 2 d, Task 5 0.5 d, Task 6 3 d, Task 7 1 d (optional), Task 8 4-5 d, Task 9 2 d, Task 10 2-3 d (optional). ~ 15-17 working days without the optional tasks.
 
 ---
 
@@ -61,7 +61,7 @@ Effort (one engineer, A770 on the desk): Task 0 0.5 d · Task 1 1.5 d · Task 2 
 - [ ] **Step 1: Confirm the working tree is no longer mid-merge**
 
 Run: `cd /mnt/mrgr/ggml-llama.cpp && git status --short | awk '$1=="UU"||$1=="AA"' | wc -l && grep -rl '^<<<<<<< ' ggml/src/ggml-sycl ggml/src/ggml-vulkan src tests | wc -l`
-Expected: `0` and `0`. If not, stop: the merge of `origin/master` into `feature/turboquant-kv-cache` must land first (spec §5). Do not start on either parent.
+Expected: `0` and `0`. If not, stop: the merge of `origin/master` into `feature/turboquant-kv-cache` must land first (spec section 5). Do not start on either parent.
 
 - [ ] **Step 2: Branch**
 
@@ -117,7 +117,7 @@ git commit -m "docs: TCQ port baseline (turbo3/q8_0 PPL + bench on A770, base sh
 
 ---
 
-### Task 1: Core codec — types, codebooks, CPU reference, unit tests
+### Task 1: Core codec - types, codebooks, CPU reference, unit tests
 
 **Files:**
 - Create: `ggml/src/ggml-turbo-tcq-codebooks.h`
@@ -693,7 +693,7 @@ Traits after `[GGML_TYPE_TURBO4_0]`:
         .nrows                    = 1,
     },
 ```
-Definitions after `ggml_vec_dot_turbo4_0_f32` (the chunked generic impl dequantizes through `to_float`; block 128 ≤ `GGML_TQ_DOT_CHUNK` 256):
+Definitions after `ggml_vec_dot_turbo4_0_f32` (the chunked generic impl dequantizes through `to_float`; block 128 <= `GGML_TQ_DOT_CHUNK` 256):
 ```c
 static void ggml_vec_dot_turbo3_tcq_f32(int n, float * GGML_RESTRICT s, size_t bs,
                                         const void * GGML_RESTRICT vx, size_t bx,
@@ -744,7 +744,7 @@ git commit -m "cpu: TCQ KV types in type_traits_cpu, SET_ROWS K/V side from op_p
 ### Task 3: llama layer, CLI names, docs
 
 **Files:**
-- Modify: `src/llama-kv-cache.cpp` (all literal `TURBO3_0 || TURBO4_0 || TURBO2_0` triples: ~L109, 141, 158–159, 573, 584, 598, 629, 1926, 1960, 2000, 2053; `cpy_k` ~L2033, `cpy_v` ~L2084), `src/llama-graph.cpp` (~L2634–2635, 2712–2713, 2908, 2925, 3041, 3057, 3243, 3258), `src/llama-context.cpp` (~L4506–4508, 4526, 4544), `common/arg.cpp` (~L323), `tools/llama-bench/llama-bench.cpp` (~L602 and ~L628, both parsers), `docs/KV-cache-quantization.md`
+- Modify: `src/llama-kv-cache.cpp` (all literal `TURBO3_0 || TURBO4_0 || TURBO2_0` triples: ~L109, 141, 158-159, 573, 584, 598, 629, 1926, 1960, 2000, 2053; `cpy_k` ~L2033, `cpy_v` ~L2084), `src/llama-graph.cpp` (~L2634-2635, 2712-2713, 2908, 2925, 3041, 3057, 3243, 3258), `src/llama-context.cpp` (~L4506-4508, 4526, 4544), `common/arg.cpp` (~L323), `tools/llama-bench/llama-bench.cpp` (~L602 and ~L628, both parsers), `docs/KV-cache-quantization.md`
 
 **Interfaces:**
 - Consumes: `ggml_type_is_turbo()` now including TCQ (Task 1).
@@ -805,7 +805,7 @@ cmake --build $BUILD --target llama-cli llama-perplexity
 $BUILD/bin/llama-cli -m /path/to/Qwen3-1.7B-Q8_0.gguf -ngl 0 -fa on -ctk turbo3_tcq -ctv turbo3_tcq -n 32 -no-cnv -p "The capital of Iceland is"
 for kv in turbo3 turbo3_tcq; do $BUILD/bin/llama-perplexity -m /path/to/Qwen3-1.7B-Q8_0.gguf -f $WIKI -c 512 --chunks 2 -ngl 0 -fa on -ctk $kv -ctv $kv 2>&1 | grep "Final estimate"; done
 ```
-Expected: coherent completion; `turbo3_tcq` PPL ≤ `turbo3` PPL on the two chunks (first quality signal; CPU-only so it is slow: budget ~10 min).
+Expected: coherent completion; `turbo3_tcq` PPL <= `turbo3` PPL on the two chunks (first quality signal; CPU-only so it is slow: budget ~10 min).
 
 - [ ] **Step 6: Commit**
 
@@ -819,12 +819,12 @@ git commit -m "llama: route TCQ KV types through the turbo graph path; -ctk/-ctv
 ### Task 4: SYCL SET_ROWS Viterbi encoder (kernel C)
 
 **Files:**
-- Modify: `ggml/src/ggml-sycl/turbo-quant.hpp` (device helpers, next to `turbo3_dequant_element` ~L147), `ggml/src/ggml-sycl/set_rows.cpp` (new kernel after `set_rows_sycl_turbo2`, dispatch cases in `set_rows_sycl` switch ~L586), `ggml/src/ggml-sycl/ggml-sycl.cpp` (SET_ROWS supports_op ~L5809–5820)
+- Modify: `ggml/src/ggml-sycl/turbo-quant.hpp` (device helpers, next to `turbo3_dequant_element` ~L147), `ggml/src/ggml-sycl/set_rows.cpp` (new kernel after `set_rows_sycl_turbo2`, dispatch cases in `set_rows_sycl` switch ~L586), `ggml/src/ggml-sycl/ggml-sycl.cpp` (SET_ROWS supports_op ~L5809-5820)
 - Test: `tests/test-sycl-turbo-correctness.cpp` (`probe_set_rows_turbo` gains a byte-exact mode; the `[2]` loop gains the TCQ types), `tests/test-backend-ops.cpp` (already has the cases)
 
 **Interfaces:**
 - Consumes: `TURBO3_TCQ_CODEBOOK`, `TURBO2_TCQ_CODEBOOK`, `TURBO_WHT_SIGNS1/2`, `ggml_turbo_tcq_alpha`, `WARP_SIZE` (16), `block_turbo{3,2}_tcq`.
-- Produces: device helpers in `turbo-quant.hpp` used by Tasks 5–7: `template <int K_BITS> float tcq_codebook(int state)` and `template <int K_BITS, int L_BITS> int tcq_state_at(const uint8_t * qs, int t)`; `template <typename TIdx, typename block_t, int K_BITS, int L_BITS> void set_rows_sycl_tcq(...)`; SYCL SET_ROWS accepts TCQ dst types.
+- Produces: device helpers in `turbo-quant.hpp` used by Tasks 5-7: `template <int K_BITS> float tcq_codebook(int state)` and `template <int K_BITS, int L_BITS> int tcq_state_at(const uint8_t * qs, int t)`; `template <typename TIdx, typename block_t, int K_BITS, int L_BITS> void set_rows_sycl_tcq(...)`; SYCL SET_ROWS accepts TCQ dst types.
 
 - [ ] **Step 1: Write the failing harness probe** (in `tests/test-sycl-turbo-correctness.cpp`)
 
@@ -883,7 +883,7 @@ extern "C" float ggml_turbo_tcq_alpha(int is_v);   // libggml-base
 // TCQ (trellis-coded) SET_ROWS: Viterbi encoder, 64 work-items per 128-element group.
 // Work-item j owns predecessor block j (= state & 63) and its NOUT successor states j | (o << 6).
 // Per step: one min over the NOUT contiguous predecessor costs, NOUT successor costs, one barrier.
-// Backtrace: 64 bytes per step in SLM (exact, see spec §2.3). Bit-exact vs the CPU reference on the
+// Backtrace: 64 bytes per step in SLM (exact, see spec section 2.3). Bit-exact vs the CPU reference on the
 // A770 (spikes/tcq_sycl_spike.cpp, kernel C: 0.44 us/group throughput, ~90 us per launch latency).
 template <typename TIdx, typename block_t, int K_BITS, int L_BITS>
 static void set_rows_sycl_tcq(ggml_backend_sycl_context & ctx,
@@ -1065,7 +1065,7 @@ git commit -m "sycl: TCQ SET_ROWS Viterbi encoder (64 work-items per group, SLM 
 ### Task 5: SYCL dequant paths (GET_ROWS, CPY, to_fp16/to_fp32)
 
 **Files:**
-- Modify: `ggml/src/ggml-sycl/turbo-quant.hpp` (next to `turbo3_dequant_element` ~L147), `ggml/src/ggml-sycl/convert.cpp` (kernels ~L660–700, `dequantize_turbo_nc_sycl` ~L720, three switches ~L816/909/964), `ggml/src/ggml-sycl/cpy.cpp` (~L188 `cpy_blck_turbo3_0_f32`, `ggml_cpy_turbo3_0_f32_sycl` ~L280, dispatch ~L1371), `ggml/src/ggml-sycl/ggml-sycl.cpp` (GET_ROWS / CPY supports_op lists — find with `grep -n "GGML_TYPE_TURBO4_0" ggml/src/ggml-sycl/ggml-sycl.cpp`)
+- Modify: `ggml/src/ggml-sycl/turbo-quant.hpp` (next to `turbo3_dequant_element` ~L147), `ggml/src/ggml-sycl/convert.cpp` (kernels ~L660-700, `dequantize_turbo_nc_sycl` ~L720, three switches ~L816/909/964), `ggml/src/ggml-sycl/cpy.cpp` (~L188 `cpy_blck_turbo3_0_f32`, `ggml_cpy_turbo3_0_f32_sycl` ~L280, dispatch ~L1371), `ggml/src/ggml-sycl/ggml-sycl.cpp` (GET_ROWS / CPY supports_op lists - find with `grep -n "GGML_TYPE_TURBO4_0" ggml/src/ggml-sycl/ggml-sycl.cpp`)
 
 **Interfaces:**
 - Consumes: `tcq_codebook<K_BITS>`, `tcq_state_at<K_BITS, L_BITS>` from `turbo-quant.hpp` (Task 4 step 3a).
@@ -1141,9 +1141,9 @@ Launcher `ggml_cpy_turbo3_tcq_f32_sycl` = copy of `ggml_cpy_turbo3_0_f32_sycl` w
     } else if (src0->type == GGML_TYPE_TURBO3_TCQ && src1->type == GGML_TYPE_F32) {
         ggml_cpy_turbo3_tcq_f32_sycl(src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
 ```
-(same for turbo2_tcq). Same-type TCQ→TCQ copies go through the existing raw-bytes path if the fork has one for turbo; otherwise add `src0->type == src1->type && ggml_type_is_turbo_tcq(src0->type)` to that branch.
+(same for turbo2_tcq). Same-type TCQ->TCQ copies go through the existing raw-bytes path if the fork has one for turbo; otherwise add `src0->type == src1->type && ggml_type_is_turbo_tcq(src0->type)` to that branch.
 
-- [ ] **Step 5: supports_op lists** — add both TCQ types wherever `GGML_TYPE_TURBO4_0` appears in the GET_ROWS and CPY cases of `ggml_backend_sycl_device_supports_op`.
+- [ ] **Step 5: supports_op lists** - add both TCQ types wherever `GGML_TYPE_TURBO4_0` appears in the GET_ROWS and CPY cases of `ggml_backend_sycl_device_supports_op`.
 
 - [ ] **Step 6: Run**
 
@@ -1167,12 +1167,12 @@ git commit -m "sycl: TCQ dequant for get_rows/cpy/to_fp16 (window decode + codeb
 
 **Files:**
 - Create: 8 instance files under `ggml/src/ggml-sycl/template-instances/` (listed in File structure)
-- Modify: `ggml/src/ggml-sycl/fattn-common.hpp` (new K-dot/V-dequant before `get_vec_dot_KQ` ~L895; dispatch cases ~L908/L934), `ggml/src/ggml-sycl/fattn-vec.hpp` (predicates ~L94–96; extern decls after ~L767), `ggml/src/ggml-sycl/fattn.cpp` (`FATTN_VEC_CASE` list under `GGML_SYCL_TURBO_QUANT` ~L95+; `ggml_sycl_get_best_fattn_kernel` ~L294–340 and the XMX gate)
+- Modify: `ggml/src/ggml-sycl/fattn-common.hpp` (new K-dot/V-dequant before `get_vec_dot_KQ` ~L895; dispatch cases ~L908/L934), `ggml/src/ggml-sycl/fattn-vec.hpp` (predicates ~L94-96; extern decls after ~L767), `ggml/src/ggml-sycl/fattn.cpp` (`FATTN_VEC_CASE` list under `GGML_SYCL_TURBO_QUANT` ~L95+; `ggml_sycl_get_best_fattn_kernel` ~L294-340 and the XMX gate)
 - Test: `tests/test-sycl-turbo-correctness.cpp` section `[5]`; `tests/test-backend-ops.cpp` FA cases from Task 2
 
 **Interfaces:**
 - Consumes: `tcq_state_at<K_BITS, L_BITS>` and `tcq_codebook<K_BITS>` from `turbo-quant.hpp` (Task 4 step 3a; `fattn-common.hpp` already includes `turbo-quant.hpp`), `ggml_sycl_mad`, `make_half2`, `make_float2`, `ggml_sycl_get_max_cpy_bytes`.
-- Produces: `vec_dot_fattn_vec_KQ_turbo3_tcq<D, nthreads>`, `vec_dot_fattn_vec_KQ_turbo2_tcq<D, nthreads>`, `dequantize_V_turbo3_tcq<T, ne>`, `dequantize_V_turbo2_tcq<T, ne>`, instantiated `ggml_sycl_flash_attn_ext_vec_case<D, K, V>` for the 8 pairs x D∈{128,256,512}.
+- Produces: `vec_dot_fattn_vec_KQ_turbo3_tcq<D, nthreads>`, `vec_dot_fattn_vec_KQ_turbo2_tcq<D, nthreads>`, `dequantize_V_turbo3_tcq<T, ne>`, `dequantize_V_turbo2_tcq<T, ne>`, instantiated `ggml_sycl_flash_attn_ext_vec_case<D, K, V>` for the 8 pairs x D in {128,256,512}.
 
 - [ ] **Step 1: Failing harness probes** (section `[5]`, under `LLAMA_TEST_TURBO_FA=1`)
 
@@ -1184,9 +1184,9 @@ git commit -m "sycl: TCQ dequant for get_rows/cpy/to_fp16 (window decode + codeb
                 probe_flash_attn(cpu, sycl, tcq, nm, 256, n_q, path, Exp::GATE, /*force=*/false);
             }
 ```
-and one mixed-type case that must SKIP (Review Focus 4): build the FA graph with K = `GGML_TYPE_TURBO3_TCQ`, V = `GGML_TYPE_TURBO3_0`; the probe's supports walk must report unsupported → `skip(...)`. If `probe_flash_attn` takes a single `kv_type`, add an overload with `(k_type, v_type)`; the expectation is `Exp::GATE` on a SKIP outcome, so wrap: run it, assert the printed verdict is SKIP.
+and one mixed-type case that must SKIP (Review Focus 4): build the FA graph with K = `GGML_TYPE_TURBO3_TCQ`, V = `GGML_TYPE_TURBO3_0`; the probe's supports walk must report unsupported -> `skip(...)`. If `probe_flash_attn` takes a single `kv_type`, add an overload with `(k_type, v_type)`; the expectation is `Exp::GATE` on a SKIP outcome, so wrap: run it, assert the printed verdict is SKIP.
 
-- [ ] **Step 2: Run (expect unsupported)** — `LLAMA_TEST_TURBO_FA=1 $BUILD/bin/test-sycl-turbo-correctness 2>&1 | grep -E "tcq"` → SKIP lines.
+- [ ] **Step 2: Run (expect unsupported)** - `LLAMA_TEST_TURBO_FA=1 $BUILD/bin/test-sycl-turbo-correctness 2>&1 | grep -E "tcq"` -> SKIP lines.
 
 - [ ] **Step 3: `fattn-common.hpp`** (insert before `get_vec_dot_KQ`)
 
@@ -1302,7 +1302,7 @@ Dispatch cases:
 
 - [ ] **Step 4: `fattn-vec.hpp`**
 
-Predicates (~L94–96):
+Predicates (~L94-96):
 ```cpp
     constexpr bool K_is_tcq   = (type_K == GGML_TYPE_TURBO3_TCQ || type_K == GGML_TYPE_TURBO2_TCQ);
     constexpr bool V_is_tcq   = (type_V == GGML_TYPE_TURBO3_TCQ || type_V == GGML_TYPE_TURBO2_TCQ);
@@ -1399,10 +1399,10 @@ git commit -m "sycl: TCQ flash-attention VEC path (window-decode K-dot and V-deq
 
 ### Task 7 (optional): SYCL XMX tile-loader kinds
 
-**Files:** `ggml/src/ggml-sycl/fattn-xmx.cpp` (enum ~L22, `xmx_load_kv` ~L24–42, `kv_kind` lambda ~L229, `submit_xmx` switch ~L215), `ggml/src/ggml-sycl/fattn.cpp` (remove the `!ggml_type_is_turbo_tcq` XMX exclusion from Task 6).
+**Files:** `ggml/src/ggml-sycl/fattn-xmx.cpp` (enum ~L22, `xmx_load_kv` ~L24-42, `kv_kind` lambda ~L229, `submit_xmx` switch ~L215), `ggml/src/ggml-sycl/fattn.cpp` (remove the `!ggml_type_is_turbo_tcq` XMX exclusion from Task 6).
 
 - [ ] Add `XMX_TCQ3 = 5, XMX_TCQ2 = 6` to `xmx_kv_kind`; two `else if constexpr` branches in `xmx_load_kv` returning `sycl::half(turbo3_tcq_dequant_element(b, d % 128, (float) b->norm))` / `turbo2_tcq_dequant_element`; two `case` lines in `kv_kind`; two `submit_xmx<D, Br, Bc, XMX_TCQ3, XMX_TCQ3>` / `XMX_TCQ2` cases.
-- [ ] Run: `GGML_SYCL_FA_XMX=1 LLAMA_TEST_TURBO_FA=1 $BUILD/bin/test-sycl-turbo-correctness 2>&1 | grep -E "tcq|XMX"` → PASS on the XMX route; `llama-bench` A/B XMX vs VEC for `turbo3_tcq` at `-d 8192` (record; VEC is expected to remain faster as it does for scalar turbo).
+- [ ] Run: `GGML_SYCL_FA_XMX=1 LLAMA_TEST_TURBO_FA=1 $BUILD/bin/test-sycl-turbo-correctness 2>&1 | grep -E "tcq|XMX"` -> PASS on the XMX route; `llama-bench` A/B XMX vs VEC for `turbo3_tcq` at `-d 8192` (record; VEC is expected to remain faster as it does for scalar turbo).
 - [ ] Commit: `git commit -am "sycl: TCQ kinds for the opt-in XMX flash-attention tile loader"`.
 
 ---
@@ -1411,13 +1411,13 @@ git commit -m "sycl: TCQ flash-attention VEC path (window-decode K-dot and V-deq
 
 **Files:**
 - Create: `ggml/src/ggml-vulkan/vulkan-shaders/tcq_codebooks.glsl`, `dequant_turbo3_tcq.comp`, `dequant_turbo2_tcq.comp`
-- Modify: `vulkan-shaders/types.glsl` (after the turbo2 block ~L1897), `fa_types.glsl` (ids L8–12, `fa_block_elems`), `dequant_funcs.glsl` (after the turbo3 section ~L775), `copy_to_quant.comp` (new `#if defined(SET_ROWS) && defined(DATA_A_TURBO3_TCQ)` main after the turbo4 main), `flash_attn_dequant.glsl` (views, macros, switch cases), `vulkan-shaders-gen.cpp` (~L841–897 and the `dst` list ~L902), `ggml-vulkan.cpp` (pipeline registrations ~L5466–5636, `ggml_vk_get_cpy_pipeline` ~L9125, SET_ROWS dispatch sizing ~L12383, supports_op ~L18392–18530)
+- Modify: `vulkan-shaders/types.glsl` (after the turbo2 block ~L1897), `fa_types.glsl` (ids L8-12, `fa_block_elems`), `dequant_funcs.glsl` (after the turbo3 section ~L775), `copy_to_quant.comp` (new `#if defined(SET_ROWS) && defined(DATA_A_TURBO3_TCQ)` main after the turbo4 main), `flash_attn_dequant.glsl` (views, macros, switch cases), `vulkan-shaders-gen.cpp` (~L841-897 and the `dst` list ~L902), `ggml-vulkan.cpp` (pipeline registrations ~L5466-5636, `ggml_vk_get_cpy_pipeline` ~L9125, SET_ROWS dispatch sizing ~L12383, supports_op ~L18392-18530)
 - Test: `tests/test-backend-ops.cpp` cases from Task 2 run with `-b Vulkan0`
 
 **Interfaces:**
 - Produces: GLSL `block_turbo3_tcq`, `block_turbo2_tcq`, `QUANT_K_TURBO3_TCQ`, `TCQ3_CB[512]`, `TCQ2_CB[256]`, `tcq3_state(qs, t)`, pipelines `dequant_turbo3_tcq`, `get_rows_turbo3_tcq{,_f32}`, `set_rows_<src>_turbo3_tcq<itype>`, `cpy_turbo3_tcq_f32` (and turbo2_tcq set).
 
-- [ ] **Step 1: Failing tests** — `$BUILD_VK/bin/test-backend-ops test -b Vulkan0 -o SET_ROWS 2>&1 | grep -i tcq` → not supported.
+- [ ] **Step 1: Failing tests** - `$BUILD_VK/bin/test-backend-ops test -b Vulkan0 -o SET_ROWS 2>&1 | grep -i tcq` -> not supported.
 
 - [ ] **Step 2: Codebooks as GLSL** (generated; do not hand-edit)
 
@@ -1732,7 +1732,7 @@ Switch cases in `dequantize4()` for both K and V: `case GGML_TYPE_TURBO3_TCQ: FA
     string_to_spv("get_rows_turbo3_tcq_f32", "get_rows_quant.comp", merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"DATA_A_TURBO3_TCQ", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
     string_to_spv("cpy_turbo3_tcq_f32", "copy_from_quant.comp", {{"DATA_A_TURBO3_TCQ", "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
 ```
-(+ turbo2_tcq set), and `"turbo3_tcq", "turbo2_tcq"` appended to the `dst` list at ~L902 (generates `set_rows_<src>_turbo3_tcq<itype>`). `ggml-vulkan.cpp`: one `ggml_vk_create_pipeline` line per array mirroring the `TURBO3_0` line (`pipeline_dequant` with `{128,1,1}`, `pipeline_get_rows`/`_f32` with `{1024,1,1}`, `pipeline_set_rows*` inside the macro with `{1, 1, 1}, {1}, 1, true, true, 32u`, `pipeline_cpy_quant_f32` with `{(uint32_t)ggml_blck_size(GGML_TYPE_TURBO3_TCQ), 1, 1}`); `ggml_vk_get_cpy_pipeline` `case GGML_TYPE_TURBO3_TCQ: case GGML_TYPE_TURBO2_TCQ:`; SET_ROWS dispatch sizing: extend the `dst->type == GGML_TYPE_TURBO2_0 || ...` condition (~L12383) with the two TCQ types (`ne = ne / 128`, one work-group of 64 threads per block) and set `param1 = ggml_turbo_tcq_alpha(is_v)` for TCQ; supports_op: FA `fa_kv_ok` cases, GET_ROWS cases, SET_ROWS `% 128` rule (`ggml_type_is_turbo(op->type)`) and type list, CPY cases (src TCQ → f32).
+(+ turbo2_tcq set), and `"turbo3_tcq", "turbo2_tcq"` appended to the `dst` list at ~L902 (generates `set_rows_<src>_turbo3_tcq<itype>`). `ggml-vulkan.cpp`: one `ggml_vk_create_pipeline` line per array mirroring the `TURBO3_0` line (`pipeline_dequant` with `{128,1,1}`, `pipeline_get_rows`/`_f32` with `{1024,1,1}`, `pipeline_set_rows*` inside the macro with `{1, 1, 1}, {1}, 1, true, true, 32u`, `pipeline_cpy_quant_f32` with `{(uint32_t)ggml_blck_size(GGML_TYPE_TURBO3_TCQ), 1, 1}`); `ggml_vk_get_cpy_pipeline` `case GGML_TYPE_TURBO3_TCQ: case GGML_TYPE_TURBO2_TCQ:`; SET_ROWS dispatch sizing: extend the `dst->type == GGML_TYPE_TURBO2_0 || ...` condition (~L12383) with the two TCQ types (`ne = ne / 128`, one work-group of 64 threads per block) and set `param1 = ggml_turbo_tcq_alpha(is_v)` for TCQ; supports_op: FA `fa_kv_ok` cases, GET_ROWS cases, SET_ROWS `% 128` rule (`ggml_type_is_turbo(op->type)`) and type list, CPY cases (src TCQ -> f32).
 
 - [ ] **Step 8: Run**
 
@@ -1743,7 +1743,7 @@ $BUILD_VK/bin/test-backend-ops test -b Vulkan0 -o FLASH_ATTN_EXT 2>&1 | grep -E 
 $BUILD_VK/bin/test-backend-ops test -b Vulkan0 -o CPY 2>&1 | grep -E "tcq|Backend"; $BUILD_VK/bin/test-backend-ops test -b Vulkan0 -o GET_ROWS 2>&1 | grep -E "tcq|Backend"
 GGML_VK_VISIBLE_DEVICES=0 $BUILD_VK/bin/llama-cli -m $MODEL -ngl 99 -fa on -ctk turbo3_tcq -ctv turbo3_tcq -n 64 -no-cnv -p "Write one sentence about Reykjavik."
 ```
-Expected: SET_ROWS TCQ cases OK (NMSE ≤ 1e-4: bitstreams equal to CPU), FA/CPY/GET_ROWS OK, coherent text. If ANV rejects the 37 KB shared allocation or a 64-thread group with required subgroup 32, drop `32u` for the TCQ set_rows pipelines (use the default) and switch `wg_sum` to a plain shared-memory tree.
+Expected: SET_ROWS TCQ cases OK (NMSE <= 1e-4: bitstreams equal to CPU), FA/CPY/GET_ROWS OK, coherent text. If ANV rejects the 37 KB shared allocation or a 64-thread group with required subgroup 32, drop `32u` for the TCQ set_rows pipelines (use the default) and switch `wg_sum` to a plain shared-memory tree.
 
 - [ ] **Step 9: Commit**
 
@@ -1758,7 +1758,7 @@ git commit -m "vulkan: TCQ KV types (Viterbi set_rows, dequant/get_rows/cpy, fus
 
 **Files:** `scripts/turbo-quality-gate.sh` (stage 1 gains a `turbo3_tcq` arm), `docs/research/tcq-port-2026-09-26/results.md` (new), `docs/KV-cache-quantization.md`
 
-- [ ] **Step 1: Correctness gates green** — `TURBO_QUALITY_STRICT=1 LLAMA=$BUILD/bin CORRECTNESS_BIN=$BUILD/bin/test-sycl-turbo-correctness MODEL=$MODEL WIKI=$WIKI bash scripts/turbo-quality-gate.sh` → all PASS.
+- [ ] **Step 1: Correctness gates green** - `TURBO_QUALITY_STRICT=1 LLAMA=$BUILD/bin CORRECTNESS_BIN=$BUILD/bin/test-sycl-turbo-correctness MODEL=$MODEL WIKI=$WIKI bash scripts/turbo-quality-gate.sh` -> all PASS.
 
 - [ ] **Step 2: PPL + KLD (mean and tail) on the A770**
 
@@ -1789,11 +1789,11 @@ for kv in q8_0 turbo3 turbo3_tcq turbo2 turbo2_tcq; do
   $BUILD/bin/llama-bench -m $MODEL -ngl 99 -fa 1 -ctk $kv -ctv $kv -p 512,4096 -n 128 -d 0,8192,32768 -r 3
 done
 ```
-Report prefill and decode as a table with % vs turbo3 and q8_0 at each depth; state the kernel-latency model from spec §4 next to the measured deltas.
+Report prefill and decode as a table with % vs turbo3 and q8_0 at each depth; state the kernel-latency model from spec section 4 next to the measured deltas.
 
-- [ ] **Step 5: Decision** — TCQ ships default-visible only if, on at least two of the three models, mean KLD improves ≥ 10% vs turbo3 AND 99.0% KLD does not regress by more than 10% AND decode at 8K depth is within 15% of turbo3. Otherwise it ships as documented opt-in with the measured trade-off. Write the verdict and all tables into `docs/research/tcq-port-2026-09-26/results.md`.
+- [ ] **Step 5: Decision** - TCQ ships default-visible only if, on at least two of the three models, mean KLD improves >= 10% vs turbo3 AND 99.0% KLD does not regress by more than 10% AND decode at 8K depth is within 15% of turbo3. Otherwise it ships as documented opt-in with the measured trade-off. Write the verdict and all tables into `docs/research/tcq-port-2026-09-26/results.md`.
 
-- [ ] **Step 6: Gate script** — add a stage-1 arm `-ctk turbo3_tcq -ctv turbo3_tcq` with the same 600 s timeout and a `PPL(turbo3_tcq) <= PPL(turbo3) * 1.01` check.
+- [ ] **Step 6: Gate script** - add a stage-1 arm `-ctk turbo3_tcq -ctv turbo3_tcq` with the same 600 s timeout and a `PPL(turbo3_tcq) <= PPL(turbo3) * 1.01` check.
 
 - [ ] **Step 7: Commit + PR**
 
@@ -1811,7 +1811,7 @@ PR body: what was measured (tables), what the harness proves (bit-exact bitstrea
 
 - [ ] Port the `observe_key_row` / `observe_value_row` hook; instead of accumulating second moments, write each 128-block after `x /= ||x||; FWHT(x)` as raw float32 to `kv-K.f32` / `kv-V.f32` (cap at 200k rows per side; 100 MB each).
 - [ ] Fetch spiritbuun's trainers: `curl -sLO https://huggingface.co/datasets/spiritbuun/turboquant-tcq-kv-cache/resolve/main/training-scripts/tcq_train_vectorized.py` (and `compute_centroids.py`, `tcq_train_v2.py`); run with `k, L = 3, 9`, `n_elements = 128`, `sigma = 1/sqrt(128)`, initial coset codebook from the fork's `TURBO_CENTROIDS_3BIT`, on `kv-K.f32` and `kv-V.f32` separately (spiritbuun's later design uses separate K/V codebooks).
-- [ ] Export with `export_c_codebook` into `ggml-turbo-tcq-codebooks.h` (K codebook only in v1, since one table is shared; separate K/V tables need the `pad` byte tag from spec §6.2), rebuild, rerun Task 9 steps 2–4, keep whichever codebook wins on mean AND 99.0% KLD, document provenance.
+- [ ] Export with `export_c_codebook` into `ggml-turbo-tcq-codebooks.h` (K codebook only in v1, since one table is shared; separate K/V tables need the `pad` byte tag from spec section 6.2), rebuild, rerun Task 9 steps 2-4, keep whichever codebook wins on mean AND 99.0% KLD, document provenance.
 
 ---
 
@@ -1824,7 +1824,7 @@ each dispatch must carry. It does not replace the skill.
 ### Workspace, branch, build directories
 
 - **One worktree for the whole plan.** SYCL and Vulkan build trees are heavy (a full JIT build
-  is ~10–20 min, the FA instance files recompile on every `fattn-*.hpp` edit) and a build
+  is ~10-20 min, the FA instance files recompile on every `fattn-*.hpp` edit) and a build
   directory belongs to one source tree, so do not create a worktree per task. Create
   `feat/tcq-kv` from the merge-resolved commit with `superpowers:using-git-worktrees` once
   (Task 0 step 2), then every implementer works in that worktree.
@@ -1834,7 +1834,7 @@ each dispatch must carry. It does not replace the skill.
 - `.superpowers/` is not in the fork's `.gitignore` as of 2026-09-26: add it in Task 0
   (`echo '.superpowers/' >> .gitignore`, committed with the baseline) so the ledger never
   shows up in `git status` for implementers.
-- Ledger first line: `# SDD ledger — plan: docs/research/tcq-port-2026-09-26/plan.md`.
+- Ledger first line: `# SDD ledger - plan: docs/research/tcq-port-2026-09-26/plan.md`.
   Spec for rulings: `docs/research/tcq-port-2026-09-26/spec.md` (the plan header names it).
 
 ### Environment block for every dispatch that builds or runs GPU tests
@@ -1860,17 +1860,17 @@ Strictly serial (the skill forbids parallel implementers, and every task here ed
 headers or the same test files):
 
 ```
-0 → 1 → 2 → 3 → 4 → 5 → 6 → [7] → 8 → 9 → [10]
+0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> [7] -> 8 -> 9 -> [10]
 ```
 
-- 1–3 are pure CPU/llama-layer work and must finish before any backend task (they define the
+- 1-3 are pure CPU/llama-layer work and must finish before any backend task (they define the
   ids, structs, traits, predicates, `op_params[1]`, and the CLI names every later task uses).
-- 4 → 5 → 6 must stay in that order: 5 consumes the `turbo-quant.hpp` helpers 4 adds, 6
+- 4 -> 5 -> 6 must stay in that order: 5 consumes the `turbo-quant.hpp` helpers 4 adds, 6
   consumes 5's element decoders.
-- 8 (Vulkan) depends only on 1–3; if the SYCL chain is blocked on a GPU hang or IGC problem,
-  the controller may run 8 before 4–6 (ledger the reordering as a ruling).
+- 8 (Vulkan) depends only on 1-3; if the SYCL chain is blocked on a GPU hang or IGC problem,
+  the controller may run 8 before 4-6 (ledger the reordering as a ruling).
 - 7 and 10 are optional; skip them unless the Task 9 verdict says TCQ ships.
-- 9 needs 4–6 (and 8 for Vulkan numbers). Its model choice and PPL runs take hours of GPU
+- 9 needs 4-6 (and 8 for Vulkan numbers). Its model choice and PPL runs take hours of GPU
   time; dispatch it last in a session, not at the end of a context window.
 
 ### Per-task dispatch table
@@ -1881,17 +1881,17 @@ code (turn count beats token price). Reviewer tier follows the diff's risk.
 
 | Task | Implementer | Reviewer | GPU | Wall-clock (build + tests) | Extra context the brief cannot know | Reviewer lens (copy into the constraints block) |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 baseline | sonnet | sonnet | yes | 30–60 min (two configures) | none | "no source changes; baseline.md must contain PPL and bench tables plus the base sha" |
-| 1 core codec | sonnet | sonnet | no | 20 min | `spikes/tcq_ref.c` is the validated oracle; the Task 1 code IS that code with ggml plumbing | ids 51/52/COUNT 53; block sizes 52/36; prefix `(init >> k) & 63`; tie-break lowest index; alpha parse rejects `≤0`, `≥10`, trailing garbage; `pad = 0` |
+| 0 baseline | sonnet | sonnet | yes | 30-60 min (two configures) | none | "no source changes; baseline.md must contain PPL and bench tables plus the base sha" |
+| 1 core codec | sonnet | sonnet | no | 20 min | `spikes/tcq_ref.c` is the validated oracle; the Task 1 code IS that code with ggml plumbing | ids 51/52/COUNT 53; block sizes 52/36; prefix `(init >> k) & 63`; tie-break lowest index; alpha parse rejects `<=0`, `>=10`, trailing garbage; `pad = 0` |
 | 2 CPU backend | sonnet | sonnet | no | 20 min (test-backend-ops link is slow) | Task 1 symbol names (`quantize_row_turbo{3,2}_tcq_ref`, `dequantize_row_turbo{3,2}_tcq`, `turbo_tcq_cpu_is_v`) | `vec_dot_type = GGML_TYPE_F32`; `op_params[1]` read at offset `sizeof(int32_t)`; FA test fills all qs bytes deterministically and leaves `pad` 0 |
-| 3 llama layer | sonnet | sonnet | CPU smoke only | 30–45 min (llama-cli + 2-chunk PPL) | `ggml_type_is_turbo()` now includes TCQ (Task 1); grep must come back empty | no literal triples remain; `cpy_k` writes `{128, 0}`, `cpy_v` writes `{128, 1}`; both llama-bench parsers updated |
-| 4 SYCL SET_ROWS | sonnet (opus if the first attempt reports IGC errors) | opus | yes | 45–90 min per build cycle | helpers go in `turbo-quant.hpp` (step 3a) so Tasks 5–7 can include them; `WARP_SIZE` is 16; kernel C in `spikes/tcq_sycl_spike.cpp` is the validated core | bitstream byte-exact vs CPU, norm within 1 fp16 ulp; `reqd_sub_group_size(WARP_SIZE)`; early return on out-of-range `dst_row` before any barrier; alpha comes from `ggml_turbo_tcq_alpha(is_v)` only |
+| 3 llama layer | sonnet | sonnet | CPU smoke only | 30-45 min (llama-cli + 2-chunk PPL) | `ggml_type_is_turbo()` now includes TCQ (Task 1); grep must come back empty | no literal triples remain; `cpy_k` writes `{128, 0}`, `cpy_v` writes `{128, 1}`; both llama-bench parsers updated |
+| 4 SYCL SET_ROWS | sonnet (opus if the first attempt reports IGC errors) | opus | yes | 45-90 min per build cycle | helpers go in `turbo-quant.hpp` (step 3a) so Tasks 5-7 can include them; `WARP_SIZE` is 16; kernel C in `spikes/tcq_sycl_spike.cpp` is the validated core | bitstream byte-exact vs CPU, norm within 1 fp16 ulp; `reqd_sub_group_size(WARP_SIZE)`; early return on out-of-range `dst_row` before any barrier; alpha comes from `ggml_turbo_tcq_alpha(is_v)` only |
 | 5 SYCL dequant | sonnet | sonnet | yes | 45 min | Task 4 helper signatures | three convert switches + cpy + supports_op all gain both types; nc template branch on `block_t` |
-| 6 SYCL FA VEC | opus | opus | yes | 60–120 min per build cycle (instance files) | `n_centroids_lut` must stay 0 for TCQ; `nthreads_KQ = 1` for turbo; 8 instance files × D 128/256/512; XMX opt-in excluded until Task 7 | no TCQ × scalar-turbo pairing reaches VEC; D ∈ {128, 256, 512} only; K-dot and V-dequant mirror the turbo3 thread mapping; harness `[5]` TCQ probes PASS, mixed case SKIP |
-| 7 XMX (optional) | sonnet | sonnet | yes | 45 min | `xmx_kv_kind` enum values 5/6 | only reachable under `GGML_SYCL_FA_XMX`; `kv_kind` returns −1 for anything else |
-| 8 Vulkan | opus | opus | yes (Vulkan0, ANV) | 60–120 min; shader compile errors are the expected first failures | GLSL in the plan is unverified; `$BUILD_VK`; ids 51u/52u must match `ggml.h`; required subgroup size 32 for set_rows pipelines, fallback described in step 8 | struct sizes 52/36 in std430; `fa_block_elems` returns 128 for both; SET_ROWS dispatch `ne/128` with a 64-thread group; `param1` carries alpha; supports_op lists updated for FA/GET_ROWS/SET_ROWS/CPY |
-| 9 gate | sonnet | sonnet (numbers), controller rules on the verdict | yes, hours | 3–6 h of GPU time | model paths from Task 0; the decision rule in step 5 is binding | tables complete for all five KV types × three models; alpha sweep recorded; results.md carries the verdict and the "Not claimed" list |
-| 10 retrain (optional) | opus | opus | CPU + long runs | days | spectralquant paths in spec §6; HF trainer URLs | codebook provenance documented; both K and V dumps ≥ 100k rows; header regenerated by the Task 1 script, never hand-edited |
+| 6 SYCL FA VEC | opus | opus | yes | 60-120 min per build cycle (instance files) | `n_centroids_lut` must stay 0 for TCQ; `nthreads_KQ = 1` for turbo; 8 instance files x D 128/256/512; XMX opt-in excluded until Task 7 | no TCQ x scalar-turbo pairing reaches VEC; D in {128, 256, 512} only; K-dot and V-dequant mirror the turbo3 thread mapping; harness `[5]` TCQ probes PASS, mixed case SKIP |
+| 7 XMX (optional) | sonnet | sonnet | yes | 45 min | `xmx_kv_kind` enum values 5/6 | only reachable under `GGML_SYCL_FA_XMX`; `kv_kind` returns -1 for anything else |
+| 8 Vulkan | opus | opus | yes (Vulkan0, ANV) | 60-120 min; shader compile errors are the expected first failures | GLSL in the plan is unverified; `$BUILD_VK`; ids 51u/52u must match `ggml.h`; required subgroup size 32 for set_rows pipelines, fallback described in step 8 | struct sizes 52/36 in std430; `fa_block_elems` returns 128 for both; SET_ROWS dispatch `ne/128` with a 64-thread group; `param1` carries alpha; supports_op lists updated for FA/GET_ROWS/SET_ROWS/CPY |
+| 9 gate | sonnet | sonnet (numbers), controller rules on the verdict | yes, hours | 3-6 h of GPU time | model paths from Task 0; the decision rule in step 5 is binding | tables complete for all five KV types x three models; alpha sweep recorded; results.md carries the verdict and the "Not claimed" list |
+| 10 retrain (optional) | opus | opus | CPU + long runs | days | spectralquant paths in spec section 6; HF trainer URLs | codebook provenance documented; both K and V dumps >= 100k rows; header regenerated by the Task 1 script, never hand-edited |
 
 Reviewers get the brief, the report, and the review package only. Do not hand them the spec
 or this section; the constraints column above is the lens.
@@ -1902,38 +1902,38 @@ Pairs that share an interface, and what to check:
 
 | Tasks | Interface | Check |
 | --- | --- | --- |
-| 1 ↔ 2 | `quantize_row_turbo{3,2}_tcq_ref`, `dequantize_row_turbo{3,2}_tcq`, `turbo_tcq_cpu_is_v` | names identical in `ggml-quants.h`, `ggml.c` traits, `ggml-cpu.c` traits, `ops.cpp` extern |
-| 1 ↔ 8 | type ids | `ggml.h` 51/52 == `fa_types.glsl` 51u/52u == `test-turbo-quant.c` static assert |
-| 3 ↔ 2/4/8 | `op_params[1] = is_v` | writer in `cpy_k`/`cpy_v`, readers in `ops.cpp`, `set_rows.cpp`, Vulkan dispatch all use byte offset `sizeof(int32_t)` |
-| 4 ↔ 5 ↔ 6 ↔ 7 | `tcq_codebook<K>`, `tcq_state_at<K, L>` | defined once in `turbo-quant.hpp` (Task 4 step 3a); no second definition in `set_rows.cpp`, `fattn-common.hpp`, `fattn-xmx.cpp` |
-| 2 ↔ 4/8 | `test_set_rows_tcq` tolerance 1e-4 | only valid because bitstreams are byte-exact; if a backend legitimately differs (tie-break), the reviewer must see a ruling, not a loosened bound |
-| 6 ↔ fattn.cpp | instance list | every `FATTN_VEC_CASE(D, K, V)` in `fattn.cpp` has an `extern DECL_FATTN_VEC_CASE` in `fattn-vec.hpp` and a definition in one instance file, and vice versa |
-| 1 ↔ 1 | Task 1 test vs Task 1 code | `check_tcq_roundtrip` calls `turbo_cpu_fwht_forward`, which Task 1 step 5 defines and step 4 declares |
+| 1 <-> 2 | `quantize_row_turbo{3,2}_tcq_ref`, `dequantize_row_turbo{3,2}_tcq`, `turbo_tcq_cpu_is_v` | names identical in `ggml-quants.h`, `ggml.c` traits, `ggml-cpu.c` traits, `ops.cpp` extern |
+| 1 <-> 8 | type ids | `ggml.h` 51/52 == `fa_types.glsl` 51u/52u == `test-turbo-quant.c` static assert |
+| 3 <-> 2/4/8 | `op_params[1] = is_v` | writer in `cpy_k`/`cpy_v`, readers in `ops.cpp`, `set_rows.cpp`, Vulkan dispatch all use byte offset `sizeof(int32_t)` |
+| 4 <-> 5 <-> 6 <-> 7 | `tcq_codebook<K>`, `tcq_state_at<K, L>` | defined once in `turbo-quant.hpp` (Task 4 step 3a); no second definition in `set_rows.cpp`, `fattn-common.hpp`, `fattn-xmx.cpp` |
+| 2 <-> 4/8 | `test_set_rows_tcq` tolerance 1e-4 | only valid because bitstreams are byte-exact; if a backend legitimately differs (tie-break), the reviewer must see a ruling, not a loosened bound |
+| 6 <-> fattn.cpp | instance list | every `FATTN_VEC_CASE(D, K, V)` in `fattn.cpp` has an `extern DECL_FATTN_VEC_CASE` in `fattn-vec.hpp` and a definition in one instance file, and vice versa |
+| 1 <-> 1 | Task 1 test vs Task 1 code | `check_tcq_roundtrip` calls `turbo_cpu_fwht_forward`, which Task 1 step 5 defines and step 4 declares |
 
-Self-consistency rows: Task 4's kernel reads `outs[u]` for `u ≤ 2*j+1 ≤ 127` (in range);
+Self-consistency rows: Task 4's kernel reads `outs[u]` for `u <= 2*j+1 <= 127` (in range);
 Task 8's shader declares `bt[128 * 64]` as `uint` (32 KB) and the plan's fallback text covers
 the shared-memory limit; Task 9's decision rule references numbers Task 9 produces.
 
 ### Rulings the controller will probably have to make
 
-Decide these when they arise, ledger each as `Ruling: … — why — cost if wrong`:
+Decide these when they arise, ledger each as `Ruling: ... - why - cost if wrong`:
 
-1. **`VARS_TO_STR6` missing** in `test-backend-ops.cpp` → build the `vars()` string by hand;
+1. **`VARS_TO_STR6` missing** in `test-backend-ops.cpp` -> build the `vars()` string by hand;
    cost if wrong: none (cosmetic).
-2. **Vulkan and SYCL cannot be configured in one build** → second build directory (Task 0
+2. **Vulkan and SYCL cannot be configured in one build** -> second build directory (Task 0
    step 3 already allows it); Task 8 dispatch carries `$BUILD_VK`.
-3. **Task 9 alpha sweep prefers a value other than 1.0** → change the defaults in
+3. **Task 9 alpha sweep prefers a value other than 1.0** -> change the defaults in
    `ggml_turbo_tcq_alpha` and document the calibration model; cost if wrong: a per-model
    quality regression elsewhere, reversible by env var.
 4. **D=256 SYCL FA hang gate** (harness `[7]`): if a TCQ probe at d=256 hangs, park d=256 for
    SYCL (ledger + docs), keep d=128 GATE; do not loosen Task 6's tests to hide it.
-5. **Reviewer flags the 128-barrier loop or the 32 KB Vulkan shared array as a defect** →
-   plan-mandated design; rule against the finding for v1 and record the spec §4 levers as
+5. **Reviewer flags the 128-barrier loop or the 32 KB Vulkan shared array as a defect** ->
+   plan-mandated design; rule against the finding for v1 and record the spec section 4 levers as
    deferred minors.
 6. **A backend produces a different equal-cost Viterbi path on degenerate input** (all-zero
-   or exactly tied groups) → bitstreams may legitimately differ; rule that tests compare
+   or exactly tied groups) -> bitstreams may legitimately differ; rule that tests compare
    decoded values for those inputs and bitstreams for random inputs. Cost if wrong: a real
-   tie-break bug hidden behind the exception — require the implementer to show the tied costs.
+   tie-break bug hidden behind the exception - require the implementer to show the tied costs.
 
 ### Stop conditions specific to this plan
 
@@ -1948,10 +1948,10 @@ Dispatch the whole-branch review on the most capable available model (fable in t
 harness) with the review package from `MERGE_BASE = git merge-base <merge-resolved-commit> HEAD`
 and the ledger's deferred-minor and parked lines. The PR body must end with a **Not claimed**
 section (user rule: what was not tested, what the verification does not prove, residual risk,
-new state/deps) — seed it from spec §8 and results.md. Then `superpowers:finishing-a-development-branch`.
+new state/deps) - seed it from spec section 8 and results.md. Then `superpowers:finishing-a-development-branch`.
 
 ## Self-review notes
 
-- Spec coverage: §5.1 → Task 1; §5.2 → Task 2; §5.5 → Task 3; §5.3 → Tasks 4–7; §5.4 → Task 8; §5.6 → tests in each task + Task 9; §6 (spectralquant reuse) → Task 10; §7 risk 1 → Tasks 9/10, risk 2 → Task 9 step 4 + spec §4 levers, risk 3 → spike variants A/B kept, risk 4 → Task 3 step 1 grep + explicit dispatch cases in Tasks 4/5/6/8, risk 5 → Task 0 step 1, risk 6 → harness ulp tolerance (Task 4), risk 7 → Task 8 step 8 fallback.
+- Spec coverage: section 5.1 -> Task 1; section 5.2 -> Task 2; section 5.5 -> Task 3; section 5.3 -> Tasks 4-7; section 5.4 -> Task 8; section 5.6 -> tests in each task + Task 9; section 6 (spectralquant reuse) -> Task 10; section 7 risk 1 -> Tasks 9/10, risk 2 -> Task 9 step 4 + spec section 4 levers, risk 3 -> spike variants A/B kept, risk 4 -> Task 3 step 1 grep + explicit dispatch cases in Tasks 4/5/6/8, risk 5 -> Task 0 step 1, risk 6 -> harness ulp tolerance (Task 4), risk 7 -> Task 8 step 8 fallback.
 - Names used consistently across tasks (both device helpers are defined once, in `turbo-quant.hpp`, by Task 4 step 3a): `tcq_state_at<K_BITS, L_BITS>`, `tcq_codebook<K_BITS>`, `turbo3_tcq_dequant_element`, `turbo2_tcq_dequant_element`, `set_rows_sycl_tcq<TIdx, block_t, K_BITS, L_BITS>`, `vec_dot_fattn_vec_KQ_turbo{3,2}_tcq<D, nthreads>`, `dequantize_V_turbo{3,2}_tcq<T, ne>`, `ggml_turbo_tcq_alpha(int is_v)`, `ggml_turbo_tcq_parse_alpha(const char *)`, `turbo_tcq_cpu_is_v`, `TURBO3_TCQ_CODEBOOK`, `TURBO2_TCQ_CODEBOOK`, GLSL `TCQ3_CB`, `TCQ2_CB`.
 - Code provenance: Task 1 codec and Task 4 kernel are the validated spike code with the fork's prologues; Task 6 K-dot/V-dequant mirror `vec_dot_fattn_vec_KQ_turbo3_0` / `dequantize_V_turbo3_0` line for line; Task 8 GLSL is untested (written from the turbo3 shader and the validated SYCL kernel) and is the part most likely to need iteration on ANV.
