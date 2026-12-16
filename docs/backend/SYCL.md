@@ -927,7 +927,9 @@ variant is provided; its correctness and performance remain unmeasured.
 | GGML_SYCL_MEMTRACE | 0 (default), 1, 2 | Enable record and output memory allocation diagnostics. Requires `-lv 4`. <br>0 -  Disable<br>1 - Basic memory info, including current and peak allocations, as well allocations from other sources, around 50 lines per model load.<br>2 - More verbose, logging around 900 specific allocations and deallocations. |
 | GGML_SYCL_MEMTRACE_STEP | 64 (default) or positive integer | With GGML_SYCL_MEMTRACE=1, the minimum growth in memory usage to trigger another log record. |
 | GGML_SYCL_MKL_FA_DIAG | 0 (default) or 1 | Enable output fingerprinting for MKL flash attention. Dumps the first 64 float output values for the first 6 FA calls with n_kv >= 1024, labeled with kernel type (MKL/TILE/VEC) for cross-kernel comparison. |
+| GGML_SYCL_MKL_FA_PARALLEL_SOFTMAX | 0 (default) or 1 | Select the work-group-per-row online softmax for MKL flash attention (port of upstream PR #28918): coalesced strided score loops and group reductions replace the one-work-item-per-row serial scan. Per-element math is unchanged; only the float summation order differs. Validated on A770 (xe, oneAPI 2026.2, Llama-3.1-8B Q4_K_M, q8_0 KV, graphs off): pp512 @ d8192 serial 209.45 -> parallel 620.83 t/s, n=6 rotated pairs, paired SD 0.76, 95% CI [+410.6, +412.2] t/s (2.96x); MKL FA correctness gate passes with the parallel path. Default remains serial pending a default-flip decision. |
 | GGML_SYCL_ENABLE_FUSION | 0 or 1 (default) | Enable the graph-compute fusions: top-k MoE gating (`ggml_sycl_fuse()`, topk-moe.cpp), every fusion matched through `ggml_sycl_can_fuse()` (fusion.cpp: RMS_NORM+MUL(+ADD), RMS_NORM+SCALE, ADD+ADD, UNARY+MUL, SSM_CONV(+ADD)+SILU, MUL_MAT+MUL_MAT+GLU mat-vec) and the gated-delta-net cache-copy fusion. The Q4_K FFN fusion (`GGML_SYCL_FFN_FUSION`) and L2_NORM batching are not gated by this flag. |
+| GGML_SYCL_FUSE_CONV_WINDOW | 0 or 1 (default) | Fuse four-tap recurrent convolution windows, rollback cache updates and SiLU into one kernel (`ggml_sycl_match_conv_window()`, ssm_conv.cpp). Other shapes use the existing kernels. Requires `GGML_SYCL_ENABLE_FUSION`. |
 | GGML_SYCL_ROPE_FUSION_PROFILE | 0 (default) or 1 | Count ROPE fusion candidates and rejection reasons per graph and print them to stderr at exit. Only the exact value `1` enables it. |
 | GGML_SYCL_MAX_WG_PER_CU | Integer 1-1024 (16 default) | Set the flash-attention resident work-group cap per Xe-core/SM. This is not a cap per SYCL compute unit/EU. Invalid values are ignored with a warning. |
 | GGML_SYCL_FFN_FUSION | 0 or 1 (default) | Enable fused dense Q4_K single-token SwiGLU. Promoted to default 2026-08-12 after a paired campaign against the fixed kernel; set to 0 to opt out. |
@@ -938,6 +940,7 @@ variant is provided; its correctness and performance remain unmeasured.
 | GGML_SYCL_USE_ASYNC_MEM_OP | 1 (default) or 0 | Use asynchronous USM allocation/free (`ext_oneapi_async_memory_alloc`) for temporary buffers when every device supports it; `GGML_SYCL_ENABLE_GRAPH=1` turns it on regardless. Requires a build with `GGML_SYCL_GRAPH=ON`. |
 | GGML_OP_OFFLOAD_MIN_BATCH | 32 (default) or integer | Minimum batch size at which an op whose weights are in host memory is offloaded to the SYCL device. |
 | GGML_SYCL_MMVQ_WIDE | 0 or 1 (1 default) | Use the wide-load variant of the reordered Q8_0 mat-vec kernel, which reads four contiguous dwords per operand instead of one value at a time. Set to 0 to fall back to the per-value loads. Only affects Q8_0 weights in the reordered layout. |
+| GGML_SYCL_MMVQ_ROW_PAIR_TUNE | 0 (default) or 1 | Opt-in Q4_K row-pairing experiment, acm-g10 only: one row per subgroup at N=4 and two at N=8 (the default pairs 3..4 columns and runs single-row at 8), in both the plain reordered MMVQ and the fused GLU variant. Tests whether the paired kernels' extra accumulators spill under the 128-GRF register file (the N=4/N=8 latency cliffs). Pair timing with `IGC_ShaderDumpEnable=1` spill dumps; the default policy stays unchanged until a paired campaign validates the flip. |
 | GGML_SYCL_XMX_GATHER_TYPES | decimal bitmask, all bits set (default) | Select which quantized weight formats may take the XMX dequant-GEMM paths, where the weights are dequantized inside the GEMM (gathered straight into the XMX tiles) instead of being written out to f16 and read back. This covers the grouped `MUL_MAT_ID` path used by MoE models, and the plain `MUL_MAT` path when built with `GGML_SYCL_F16=ON` (the plain path sits inside that build's f16 branch). Both compute in f16 on the XMX units regardless of `GGML_SYCL_F16`, so enabling them for `MUL_MAT_ID` trades some precision for speed relative to the per-expert library GEMM they replace. Mainly affects prompt processing; token generation is unaffected. One bit per format, so a format can be enabled or benchmarked on its own:<br>* 1: IQ4_NL<br>* 2: IQ3_S<br>* 4: IQ4_XS<br>* 8: IQ3_XXS<br>* 16: IQ2_XXS<br>* 32: IQ2_XS<br>* 64: IQ2_S<br>* 128: IQ1_S<br>* 256: IQ1_M<br>Set to 0 to disable the paths entirely and fall back to the library GEMM, which is the baseline to compare against. A format is only taken when the shape also fits (the weights must cover whole blocks, and the tile is only used while N is narrow), so setting a bit does not force the path. Formats outside this list are never affected by this variable. No effect when the selected build policy omits these kernels or the device has no matching kernel image, see [XMX gather GEMMs and DG2 AOT builds](#xmx-gather-gemms-and-dg2-aot-builds). |
 | GGML_SCHED_COPY_SYNC | 1 (default) or exactly 0 | Keep synchronous scheduler input copies by default. Set exactly `0` to opt into experimental stream-ordered copies where eligible. Read once per process. See [scheduler input-copy synchronization](#scheduler-input-copy-synchronization) for eligibility, lifetime, diagnostics, and validation limits. |
 | GGML_SYCL_SPARSE_FA | 0 (default) or 1 | Enable Sparse Flash-attention.|
@@ -952,6 +955,54 @@ variant is provided; its correctness and performance remain unmeasured.
 | SYCL_PI_LEVEL_ZERO_USE_COPY_ENGINE | alias | Older alias for UR_L0_USE_COPY_ENGINE, read by the adapter only when the UR name is unset. An explicit value here counts like one on the UR name for the xe default; if the UR name is present but empty next to a set alias, ggml-sycl copies the alias into it (the adapter would otherwise fail parsing the empty value). |
 | GGML_SYCL_USM_SYSTEM | 0 (default) or 1 | Enable experimental support for [USM system allocations](https://github.khronos.org/SYCL_Reference/iface/usm_basic_concept.html#system-allocations) for large GPU buffers. This requires enough host memory for model weights and caches, an Intel Xe2+ GPU such as BMG or newer and supported on Linux only, with CONFIG_DRM_XE_GPUSVM enabled. |
 | GGML_SYCL_Q8_KV_QUANTS_FIRST | 1 (default) or 0 | Store `q8_0` KV cache rows as 128 contiguous quant values followed by four fp16 scales, instead of four interleaved 34-byte `block_q8_0` records. Applies only to SYCL devices with `q8_0` K and V, 128-element heads and non-transposed V (flash attention on); every other cache keeps canonical blocks either way. Set to 0 to fall back. Read by `src/llama-kv-cache.cpp`. |
+
+### A770 benchmark runtime guardrails
+
+Checks that belong in front of any timed Arc A770 campaign, especially with
+CPU-offloaded MoE experts:
+
+- **Host CPU SIMD.** A bare `-DGGML_NATIVE=OFF` without explicit x86 ISA flags
+  builds the generic baseline CPU backend (no AVX2/FMA/AVX-512), which slows
+  every expert layer computed on the host in a split-MoE placement. For
+  single-host benchmarking build with `-DGGML_NATIVE=ON`; for portable binaries
+  use `-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON`
+  (`GGML_NATIVE=ON` is incompatible with `GGML_BACKEND_DL=ON`, see
+  `ggml/src/ggml-cpu/CMakeLists.txt`). Confirm the active ISA in the ggml-cpu
+  startup log before timing.
+- **Resizable BAR.** Intel's Arc setup guide requires UEFI, Above 4G Decoding
+  and Resizable BAR on a PCIe x16 slot; confirm ReBAR is active (BIOS/kernel
+  log) before benchmarking host-offloaded transfers.
+- **Large single allocations.** The Level Zero default single-allocation cap
+  is 4 GiB; see `UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS` above (older stacks
+  know the same control as `UR_L0_USE_RELAXED_ALLOCATION_LIMITS`).
+- **JIT cache age.** The persistent kernel cache evicts entries unused for
+  more than `SYCL_CACHE_THRESHOLD` days (Intel's documented default: 7). A
+  campaign resumed after a week or more re-pays the cold JIT compile; warm the
+  cache before timed pairs and record warm/cold state in the manifest.
+
+Attribution tools (diagnostic runs only, never during headline timing):
+
+- **VTune 2026**: `vtune -collect xpu-offload` replaces the deprecated
+  `gpu-offload` collection for unified CPU/GPU offload traces. The toolkit
+  bundles VTune 2026.6; install standalone 2026.7 for Min/Median/Max kernel
+  times and the Int8/FP8/TF32 XMX instruction classes.
+- **unitrace** (`intel/pti-gpu`): lightweight Level Zero + SYCL kernel/host
+  timeline (`unitrace -d -h --chrome-device-logging --chrome-sycl-logging`).
+  Useful on xe where VTune driver collectors show gaps; it adds large host
+  overhead on tight loops, so use it strictly for attribution.
+- **IGC shader dumps**: `IGC_ShaderDumpEnable=1 IGC_DumpToCustomDir=<dir>`
+  exposes `grf_count` and `spill_size` per kernel -- the ground truth for
+  register-spill questions (Q4_K N=4/N=8 row pairing, 256-GRF TILE, turbo
+  V decode).
+- **xe sysfs telemetry**: instantaneous clocks and throttle reasons under
+  `/sys/bus/pci/devices/<bdf>/tile0/gt0/freq0/` (`cur_freq`,
+  `throttle/reasons`) without xpu-smi.
+
+Paired throughput gates: `scripts/bench-a770-fork-unique.py` starts at 7
+rotated fresh-process pairs and expands to 11 when the empirical paired SD
+exceeds 1.5% (the ship gate needs a paired 95% CI clearing zero at the
+measured noise, not a fixed n). Drop any launch containing a GPU reset or a
+missing row; never mix i915 and xe arms.
 
 ### Scheduler input-copy synchronization
 
@@ -1053,6 +1104,34 @@ Two llama-level variables (`src/llama-kv-cache.cpp`) decide which KV types the k
   When unset, turbo2 V on models with at least 8 layers gets mode 7 (first and last two
   layers V=q8_0, the rest turbo2); `TURBO_LAYER_ADAPTIVE=0` opts out. A mode that would not
   change any turbo type logs a warning and is ignored.
+
+### Gated DeltaNet ingredient replay
+
+Hybrid Gated DeltaNet (GDN) models (Qwen3.5 / Ornith-style stacks) keep a fixed-size
+recurrent state per layer instead of a growing KV cache. Speculative decoding must roll
+that state back when draft tokens are rejected. The fork's `--gdn-replay` (or
+`LLAMA_GDN_REPLAY=1`) mechanism replaces per-step full-state snapshots with per-token
+"ingredients" -- the small (k, v, g, beta) inputs that produced each step -- captured by
+`ggml_gated_delta_net_ext(..., emit_mode=1)` and replayed through a normal `K=1` call from
+a checkpoint state. This cuts the speculative state reserve from O(K * S_v^2) to
+O(K * 4 * S_v) per head, plus two fixed full-state blocks (final state, and the pre-window
+checkpoint when `n_tokens > K`).
+
+The SYCL warp kernel (`ggml/src/ggml-sycl/gated_delta_net.cpp`) implements both emit
+modes, so `--gdn-replay` runs natively on the GPU with no CPU fallback. The ESIMD GDN
+kernel (`GGML_SYCL_ENABLE_ESIMD=1`, S_v=128, scalar gate) handles `emit_mode=0` only;
+ingredient calls always take the warp kernel. The gated-delta-net cache-copy fusion
+matches `emit_mode=0` graphs only -- ingredient tails are scattered by explicit copies.
+
+Verify with:
+
+```bash
+./build-sycl/bin/test-backend-ops -b SYCL0 -o GATED_DELTA_NET
+./build-sycl/bin/test-gdn-ingredient-replay SYCL
+```
+
+The second test runs the full capture -> checkpoint -> replay chain on the device and
+compares the reconstructed state against a from-scratch full-snapshot run.
 
 ## Compile-time Flags
 
