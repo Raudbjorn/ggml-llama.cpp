@@ -1674,7 +1674,29 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl(const void * vx, const void * vy,
     });
 }
 
-template <int ncols_dst, int rows_per_sg>
+enum class q4_k_geometry { standard, alternate_rows, unshared };
+
+template<int n, bool fused>
+static q4_k_geometry q4_k_mmvq_geometry() {
+    static_assert(n == 4 || n == 8);
+    static const bool swap_rows = n == 4 ? ggml_sycl_get_env("GGML_SYCL_Q4_K_ROWS_N4", 2) == 1 :
+                                         ggml_sycl_get_env("GGML_SYCL_Q4_K_ROWS_N8", 1) == 2;
+    static const bool unshared = n == 8 && ggml_sycl_get_env("GGML_SYCL_Q4_K_N8_UNSHARED", 0) == 1;
+    auto mode = q4_k_geometry::standard;
+    if ((swap_rows || unshared) &&
+        ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch == gpu_arch::intel_gpu_acm_g10) {
+        mode = swap_rows ? q4_k_geometry::alternate_rows : q4_k_geometry::unshared;
+    }
+    static const bool profile = ggml_sycl_get_env("GGML_SYCL_FFN_FUSION_PROFILE", 0) != 0;
+    if (profile) {
+        const int rows = mode == q4_k_geometry::alternate_rows ? (n == 4 ? 1 : 2) : (n == 4 ? 2 : 1);
+        fprintf(stderr, "GGML_SYCL_Q4_K_ROWS: n=%d rows=%d path=%s unshared=%d\n",
+                n, rows, fused ? "glu" : "mmvq", mode == q4_k_geometry::unshared);
+    }
+    return mode;
+}
+
+template <int ncols_dst, int rows_per_sg, bool shared_weights = true>
 static void reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl(
         const void * vx, const void * vy, float * dst,
         const int ncols, const int nrows,
@@ -1691,7 +1713,7 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl(
         cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                          [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              mul_mat_vec_q_reorder_ncols<reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K>, ncols_dst,
-                                                        /*has_fusion=*/ false, rows_per_sg>(
+                                                        /*has_fusion=*/ false, rows_per_sg, shared_weights>(
                                  vx, /*vgate=*/ nullptr, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst,
                                  /*glu_op=*/ GGML_GLU_OP_SWIGLU, nd_item);
                          });
@@ -1725,6 +1747,19 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols(
         const int ncols, const int nrows,
         const int stride_col_y_bytes, const int stride_col_dst,
         dpct::queue_ptr stream) {
+    if constexpr (ncols_dst == 4 || ncols_dst == 8) {
+        const auto mode = q4_k_mmvq_geometry<ncols_dst, false>();
+        if constexpr (ncols_dst == 8) {
+            if (mode == q4_k_geometry::unshared) {
+                return reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<8, 1, false>(
+                    vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+            }
+        }
+        if (mode == q4_k_geometry::alternate_rows) {
+            return reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<ncols_dst, ncols_dst == 4 ? 1 : 2>(
+                vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
+        }
+    }
     constexpr int rows_per_sg = ncols_dst >= 3 && ncols_dst <= 4 ? 2 : 1;
     reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl<ncols_dst, rows_per_sg>(vx, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, stream);
 }
@@ -3421,7 +3456,8 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     }
 }
 
-template <typename reorder_vec_dot_q_sycl, int ncols_dst, int rows_per_sg>
+template <typename reorder_vec_dot_q_sycl, int ncols_dst, int rows_per_sg,
+          bool shared_weights = reorder_vec_dot_shared_weights<reorder_vec_dot_q_sycl::gtype>::value>
 static void launch_mul_mat_vec_q_reorder_glu_impl(const void * vx, const void * vgate, const void * vy, float * dst,
                                              const int ncols, const int nrows, const int stride_col_y_bytes,
                                              const int stride_col_dst, const ggml_glu_op glu_op,
@@ -3438,7 +3474,7 @@ static void launch_mul_mat_vec_q_reorder_glu_impl(const void * vx, const void * 
         cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
                          [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              mul_mat_vec_q_reorder_ncols<reorder_vec_dot_q_sycl, ncols_dst, /*has_fusion=*/ true,
-                                                        rows_per_sg>(
+                                                        rows_per_sg, shared_weights>(
                                  vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op,
                                  nd_item);
                          });
@@ -3450,6 +3486,19 @@ static void launch_mul_mat_vec_q_reorder_glu(const void * vx, const void * vgate
                                              const int ncols, const int nrows, const int stride_col_y_bytes,
                                              const int stride_col_dst, const ggml_glu_op glu_op,
                                              dpct::queue_ptr stream) {
+    if constexpr (reorder_vec_dot_q_sycl::gtype == GGML_TYPE_Q4_K && (ncols_dst == 4 || ncols_dst == 8)) {
+        const auto mode = q4_k_mmvq_geometry<ncols_dst, true>();
+        if constexpr (ncols_dst == 8) {
+            if (mode == q4_k_geometry::unshared) {
+                return launch_mul_mat_vec_q_reorder_glu_impl<reorder_vec_dot_q_sycl, 8, 1, false>(
+                    vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream);
+            }
+        }
+        if (mode == q4_k_geometry::alternate_rows) {
+            return launch_mul_mat_vec_q_reorder_glu_impl<reorder_vec_dot_q_sycl, ncols_dst, ncols_dst == 4 ? 1 : 2>(
+                vx, vgate, vy, dst, ncols, nrows, stride_col_y_bytes, stride_col_dst, glu_op, stream);
+        }
+    }
     // A770 only benefits from Q5_K row pairing from six columns, beyond the fusion cutoff.
     if constexpr (reorder_vec_dot_q_sycl::gtype == GGML_TYPE_Q5_K && ncols_dst >= 3) {
         if (!ggml_sycl_q5_k_mmvq_reuse(ggml_sycl_get_device())) {

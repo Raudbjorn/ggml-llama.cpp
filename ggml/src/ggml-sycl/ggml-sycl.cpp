@@ -5757,18 +5757,37 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
         return false;
     }
 
-    // Reuse the same graph, scale and split-buffer checks for the single-token Q4_K fast path.
-    if (act->ne[1] == 1 && wg->type == GGML_TYPE_Q4_K && wu->type == GGML_TYPE_Q4_K &&
-        ggml_sycl_mul_mat_vec_q_fused_swiglu(ctx, wg, wu, glu)) {
+    const bool q4_k_decode = act->ne[1] == 1 && wg->type == GGML_TYPE_Q4_K && wu->type == GGML_TYPE_Q4_K;
+    static const bool profile = ggml_sycl_get_env("GGML_SYCL_FFN_FUSION_PROFILE", 0) != 0;
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    static const bool prefer_esimd = ggml_sycl_get_env("GGML_SYCL_Q4_K_ESIMD_FIRST", 0) == 1;
+    const bool esimd_first = prefer_esimd && q4_k_decode &&
+        ggml_sycl_info().devices[ctx.device].hw_info.arch == gpu_arch::intel_gpu_acm_g10;
+    auto try_esimd = [&] {
+        if (g_ggml_sycl_enable_esimd && wu->type == wg->type && act->ne[1] == 1 &&
+            ggml_sycl_supports_reorder_esimd(wu->type) &&
+            ggml_sycl_mul_mat_glu_dmmv_esimd(ctx, glu, gate, up, wu, wg, act)) {
+            if (profile && q4_k_decode) {
+                fprintf(stderr, "GGML_SYCL_Q4_K_GLU: path=esimd\n");
+            }
+            return true;
+        }
+        return false;
+    };
+    if (esimd_first && try_esimd()) {
+        return true;
+    }
+#endif
+
+    if (q4_k_decode && ggml_sycl_mul_mat_vec_q_fused_swiglu(ctx, wg, wu, glu)) {
+        if (profile) {
+            fprintf(stderr, "GGML_SYCL_Q4_K_GLU: path=mmvq\n");
+        }
         return true;
     }
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    // single-column same-type K-quant or Q8_0 pairs take the ESIMD kernel, as the unfused mul-mats
-    // would via DMMV; if the reorder layout could not be installed, fall through to mmvq
-    if (g_ggml_sycl_enable_esimd && wu->type == wg->type && act->ne[1] == 1 &&
-        ggml_sycl_supports_reorder_esimd(wu->type) &&
-        ggml_sycl_mul_mat_glu_dmmv_esimd(ctx, glu, gate, up, wu, wg, act)) {
+    if (!esimd_first && try_esimd()) {
         return true;
     }
 #endif
