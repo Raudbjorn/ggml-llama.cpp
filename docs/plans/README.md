@@ -105,8 +105,9 @@ acyclic.
 ## Recommended execution order
 
 1. Run P01, P02, P03, P04, P05, P08, and P09 independently or in parallel.
-2. After P04, run P06. After both P04 and the P01 re-baseline, run P10. After
-   P03, run P11. After P08, run P12.
+2. After P04, run P06. P10 needs P04, the P01 re-baseline and resolution of
+   the [position-zero calibration blocker](../research/kmic68-a770-pcum-ramp.md).
+   After P03, run P11. After P08, run P12.
 3. After P06, run P07.
 
 The order controls prerequisites, not ownership: every plan remains an
