@@ -16,7 +16,9 @@ weights, not the KV cache.
 
 Already integrated or evaluated, not revisited here: TheTom lineage to pin
 80007e715 (PR 51), Madreag/turbo3-cuda TCQ (CUDA only), sarashin65 MoE cache,
-FellypeMelo SYCL TurboQuant, EngramHalo, Starrzan (`starrzan-fork-eval-2026-09-27.md`).
+FellypeMelo SYCL TurboQuant, EngramHalo, and the
+[Starrzan evaluation](https://github.com/Raudbjorn/ggml-llama.cpp/blob/45015b7339c093f78ad187adac0eec0070861f0f/docs/research/sycl/starrzan-fork-eval-2026-09-27.md)
+in the SYCL recovery archive.
 
 ## A. TheTom/llama-cpp-turboquant since our pin (80007e715, 2026-09-04)
 
