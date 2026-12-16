@@ -1,7 +1,10 @@
 # TCQ (Trellis-Coded Quantization) KV cache on Intel Arc A770 - feasibility spec
 
 Date: 2026-09-26. Author: Claude Fable 5.1 (spike for svnbjrn). Status: spike complete, verdict below.
-Companion documents: `plan.md` (implementation plan), `spikes/` (validated reference code).
+See the [corrected implementation plan](plan.md) and [standalone checks](spikes/README.md).
+The merge state, estimates and A770 timings below describe September 2026
+(i915 era). Recheck the target branch before porting, especially the type IDs
+in section 5 and the SYCL dispatch rules.
 
 ## 1. Verdict
 
@@ -20,7 +23,7 @@ Two corrections to the premise before anything else:
    skip, `__launch_bounds__`, `__expf`, L2 prefetch) measured on 4 NVIDIA GPUs
    against TheTom's base CUDA implementation (README lines 25 and 151 of
    Madreag/turbo3-cuda). None of it is TCQ, and none of it transfers to SYCL/Vulkan
-   (the fork already has its own LUT trick in `fattn-vec.hpp`). TCQ is a separate,
+   (the SYCL VEC centroid LUT is disabled at `555f53b17`). TCQ is a separate,
    quality-only feature that Madreag ported from spiritbuun in PR #1.
 2. **TCQ's own claim is quality per bit, paid for with encode compute.** Numbers
    from the two sources (both NVIDIA, both Qwen3.5-era 27B):
@@ -45,7 +48,7 @@ Two corrections to the premise before anything else:
    on Qwen3.5-27B rotated KV activations; Llama-3.1-8B / Mistral-7B / Qwen3-1.7B
    transfer is unverified).
 
-If that trade is not attractive, stop here. If it is, the plan is executable.
+The proposed trade still needs the integrated quality and speed tests in Task 9.
 
 ## 2. What TCQ actually is (as shipped in Madreag/turbo3-cuda @ 369a73549)
 
@@ -121,13 +124,13 @@ Quantization for KV Cache at 2-3 Bits"). Madreag ported the CUDA kernels (PR #1,
 19 Bugbot findings). The codebook header carries "If you copy these codebooks,
 credit spiritbuun!" - keep that line. llama.cpp is MIT; both forks are MIT.
 
-## 3. Evidence produced by this spike (all reproducible from `spikes/`)
+## 3. Standalone spike evidence (historical A770 results on i915)
 
 | Check | Result |
 | --- | --- |
 | CPU reference encoder/decoder (`tcq_ref.c`), 2000 random groups per type | full-vs-reduced backtrace bitstreams identical: 0 mismatches (3-bit and 2-bit); decoded state sequence equals Viterbi state sequence: 0 mismatches |
-| Quality on synthetic N(0,1) data vs the fork's scalar Lloyd-Max centroids with recon-norm correction | rel-MSE 0.0217 vs 0.0337 (**1.90 dB**, 3-bit); 0.0802 vs 0.1184 (**1.69 dB**, 2-bit) - the classic TCQ granular gain, consistent with spiritbuun's ~40% KLD claim |
-| Cross-check vs spiritbuun's numpy Viterbi (`tcq_train_vectorized.py`, same codebook, same rotated input) | 0 / 512 state-sequence mismatches -> `tcq_ref.c` is an exact oracle for the trellis |
+| Quality on a synthetic scale mixture (each N(0,1) draw multiplied by an independent uniform factor in `[0.5, 1.5)`) vs the fork's scalar Lloyd-Max centroids with recon-norm correction | rel-MSE 0.0217 vs 0.0337 (**1.90 dB**, 3-bit); 0.0802 vs 0.1184 (**1.69 dB**, 2-bit). This measures reconstruction error only. |
+| Cross-check vs spiritbuun's numpy Viterbi (`tcq_train_vectorized.py`, same codebook, same rotated input) | 0 / 512 state-sequence mismatches. The revised checker follows the sequential fp32 norm computation. |
 | CPU encode throughput, one Zen4 core, `-O2`, scalar | 47.4 us/group (3-bit), 26.2 us/group (2-bit) |
 | SYCL kernel A (CUDA-style 512 work-items, 128 barriers, reduced SLM backtrace) on A770 | bit-exact on 4096/4096 groups (1 norm off by 1 fp16 ulp: summation order); 1.19 us/group at 4096 groups; 120 us kernel time for 16 groups |
 | SYCL kernel B (one sub-group per group, registers + shuffles, no barriers) | bit-exact; 1.35 us/group; 363 us for 16 groups (slower: 16 dependent shuffles per step) |
@@ -137,7 +140,7 @@ Kernel C is the design to port. Intel work-group barriers are cheap enough that 
 register-resident design loses; what matters is not recomputing the 8x-redundant
 block minima.
 
-## 4. Cost model on the A770 (kernel time only, integrated numbers must be measured)
+## 4. Cost model on the A770 (i915 kernel timings, integrated numbers must be measured)
 
 Per token, per attention layer, a model with 8 KV heads and D=128 issues two
 SET_ROWS ops (K, V) of 8 groups each. Llama-3.1-8B / Mistral-7B: 32 layers.
@@ -167,10 +170,10 @@ SYCL/Vulkan turbo code). 89 files are unmerged, including `ggml-sycl/fattn-commo
 merge, not from either parent.** Anchors below are given as function/symbol names,
 which survive the merge; line numbers are from a3d5603d1 where given.
 
-Both lineages have `GGML_TYPE_COUNT = 51`. TCQ takes ids **51** (`TURBO3_TCQ`) and
-**52** (`TURBO2_TCQ`). The fork preserves serialized type ids (comment in `ggml.h`,
-`_Static_assert` in `tests/test-turbo-quant.c`, hard-coded ids in
-`vulkan-shaders/fa_types.glsl`): all three get the two new ids.
+**Historical IDs only.** Both September lineages had `GGML_TYPE_COUNT = 51`.
+The proposed IDs 51 and 52 now belong to TURBO5_0 and TURBO6_0 on the PR
+base `51c97cfa4`, where COUNT is 55. Allocate fresh IDs on the target and
+update the enum, count, tests and shaders together as described in Task 1.
 
 ### 5.1 Core (`ggml/`)
 
@@ -188,7 +191,7 @@ Both lineages have `GGML_TYPE_COUNT = 51`. TCQ takes ids **51** (`TURBO3_TCQ`) a
 | Item | Exists | Needed |
 | --- | --- | --- |
 | `type_traits_cpu` (from_float, vec_dot, vec_dot_type=F32) | `ggml-cpu.c` L467-481 | two entries; `vec_dot` is a 5-line wrapper over `ggml_vec_dot_turbo_f32_impl` (generic over `to_float`, chunked) |
-| SET_ROWS group-size global | `ops.cpp` L5324-5332 via `ggml_type_is_turbo` | covered once the predicate includes TCQ (TCQ is 128-only; the group-size value is ignored) |
+| SET_ROWS group-size global | `ops.cpp` L5324-5332 via `ggml_type_is_turbo` | exclude fixed-size TCQ from the global, select K/V alpha locally from the synchronized pair and pass it explicitly to the row encoder |
 | CPU flash attention with quantized K/V | generic (`kq_vec_dot`, `v_to_float`) L8765-8771 | works automatically once traits exist |
 
 ### 5.3 SYCL backend (`ggml/src/ggml-sycl/`)
@@ -196,10 +199,11 @@ Both lineages have `GGML_TYPE_COUNT = 51`. TCQ takes ids **51** (`TURBO3_TCQ`) a
 | Item | Exists | Needed |
 | --- | --- | --- |
 | SET_ROWS encoder | `set_rows_sycl_turbo3<TIdx>` (128-WI cooperative kernel: norm, FWHT, nearest centroid, pack, recon norm) + dispatch switch in `set_rows_sycl` | `set_rows_sycl_turbo3_tcq<TIdx>` = kernel C with the fork's index/stride prologue; alpha and is_v from op_params |
-| dequant for GET_ROWS / CPY / to_fp16 | `convert.cpp`: `dequantize_row_turbo3_0_sycl`, `dequantize_turbo_nc_sycl<block_turbo3_0, QK_TURBO3>` (needs a per-element `turbo3_dequant_element(blk, j, norm)`); `cpy.cpp` `ggml_cpy_turbo3_0_f32_sycl` | `tcq3_dequant_element(blk, j, norm)` + the three registrations per type |
+| GET_ROWS | `getrows.cpp` has its own `ggml_sycl_op_get_rows` dispatch | two F32 pair decoders, `get_rows_sycl_f32` cases with `qr = 1`, matching support checks and explicit tests |
+| dequant for CPY / to_fp16 | `convert.cpp`: `dequantize_row_turbo3_0_sycl`, `dequantize_turbo_nc_sycl<block_turbo3_0, QK_TURBO3>` (needs a per-element `dequantize_turbo3_0(blk, j, norm)`); `cpy.cpp` `ggml_cpy_turbo3_0_f32_sycl` | `turbo3_tcq_dequant_element(blk, j, norm)` + the three registrations per type |
 | FA VEC K-dot / V-dequant | `fattn-common.hpp`: `vec_dot_fattn_vec_KQ_turbo3_0<D, nthreads>`, `dequantize_V_turbo3_0<T, ne>`, dispatch in `get_vec_dot_KQ()` / `get_dequantize_V()` L895-940 | mirror both with 9-bit window decode; dispatch cases |
-| FA VEC kernel plumbing | `fattn-vec.hpp` L94-130: `K_is_turbo` / `V_is_turbo` predicates, `n_centroids_lut` (8-entry LUT trick, turbo3/turbo2 only), `nthreads_KQ = 1` for turbo, `turbo_V_div`, `V_rows_per_thread = 4` | add TCQ to the predicates; `n_centroids_lut = 0` for TCQ (512-entry LUT does not fit the trick); optional 2 KB SLM codebook |
-| FA instances | `template-instances/fattn-vec-instance-<K>-<V>.cpp` (GLOB'd by CMake), `EXTERN_DECL_FATTN_VEC_CASE` list in `fattn-vec.hpp` L764+, `FATTN_VEC_CASE` list in `fattn.cpp` L95+ under `GGML_SYCL_TURBO_QUANT` | 8 new instance files (D 128/256/512 each): tcq3xtcq3, tcq2xtcq2, tcq3xtcq2, tcq2xtcq3, tcq3xf16, f16xtcq3, q8_0xtcq3, tcq3xq8_0 (mirrors the existing turbo matrix; D=64 impossible: block is 128) |
+| FA VEC kernel plumbing | `fattn-vec.hpp` at `555f53b17` uses `n_centroids_lut = 0` and `nthreads_KQ = min(D/4, warp_size)` for quantized K | extend the turbo predicates and keep the LUT disabled. TCQ K uses 16 lanes with 4/8/16 Q pairs per lane at D=128/256/512 |
+| FA instances | `template-instances/fattn-vec-instance-<K>-<V>.cpp`, extern declarations in `fattn-vec.hpp` and `FATTN_VEC_CASES_TURBO_D` in `fattn.cpp` | 12 ordered pairs at D=128/256/512. Four TCQ-only pairs plus F16 and canonical Q8_0 with each TCQ type in both orders, including Q8_0 K with TCQ2 V |
 | FA kernel selection | `ggml_sycl_get_best_fattn_kernel`: turbo -> VEC only, `K->ne[0] % 128 == 0`, cross-type rules, XMX opt-in | extend predicates; TCQ never mixes with scalar turbo (Madreag rule), may mix with f16/q8_0 |
 | XMX FA (opt-in) | `fattn-xmx.cpp` `xmx_kv_kind` {F16, Q8_0, TURBO2/3/4} with `xmx_dequant_elem<KIND>` | add TCQ3/TCQ2 kinds (2 lines each) - optional, gated like the rest |
 | supports_op | `ggml-sycl.cpp` L5809-5820 SET_ROWS type list + `% 128` rule; GET_ROWS / CPY lists; FA via `ggml_sycl_flash_attn_ext_supported` | add the two types |
@@ -218,10 +222,10 @@ A770 reports `VK_KHR_cooperative_matrix`, subgroup sizes 8-32 with
 | Item | Exists | Needed |
 | --- | --- | --- |
 | GLSL block struct, `QUANT_K/R`, `A_TYPE` | `types.glsl` L1874-1897 (`block_turbo3_0`) | `block_turbo3_tcq { float16_t norm; uint8_t qs[49]; uint8_t pad; }` (std430 size 52), `QUANT_K_TURBO3_TCQ 128`, `QUANT_R 1`, same for tcq2 |
-| type ids for shaders | `fa_types.glsl` L8-12 hard-coded 43-47, `fa_block_elems()` | add 51u/52u and block-elems cases |
+| type ids for shaders | `fa_types.glsl` L8-12 hard-coded 43-47, `fa_block_elems()` | use the fresh Task 1 IDs and add block-elems cases |
 | dequant shader (to_fp16 for mul_mat fallback) | `dequant_turbo3_0.comp` (128 threads, 1 elem each) | `dequant_turbo3_tcq.comp`: same shape with window decode |
 | `dequantize()` for get_rows / copy_from_quant | `dequant_funcs.glsl` `#if defined(DATA_A_TURBO3_0)` L729 | TCQ case (2 consecutive elements) |
-| SET_ROWS encoder | `copy_to_quant.comp` `#if defined(SET_ROWS) && defined(DATA_A_TURBO3_0)` main (128 threads, subgroup ops, `wht[128]`, `sg_acc`, `gnrm`) L411-512; pipeline created with `{1,1,1}` spec + required subgroup size 32 (L5614-5616); dispatch sizing `ne/128` at L12383 | 64-thread Viterbi main (kernel C in GLSL: `shared float cost[512], cost_b[512]; shared uint bt[128*64]` ~ 37 KB, `barrier()` per step), pipeline registration, dispatch sizing (still one WG per 128-element block) |
+| SET_ROWS encoder | `copy_to_quant.comp` `#if defined(SET_ROWS) && defined(DATA_A_TURBO3_0)` main (128 threads, subgroup ops, `wht[128]`, `sg_acc`, `gnrm`) L411-512; pipeline created with `{1,1,1}` spec + required subgroup size 32 (L5614-5616); dispatch sizing `ne/128` at L12383 | 64-thread Viterbi main (kernel C in GLSL: `shared float cost[512], cost_b[512]; shared uint bt[128*64]` ~ 37 KB, `barrier()` per step), validate the entire destination row ID before the first barrier. Enable only with sufficient shared memory and subgroup size 32 (one WG per 128-element block) |
 | FA fused dequant | `flash_attn_dequant.glsl` `FA_DEQUANT4_TURBO3_0(BUF)` macro + aliased `K_PACKED_*`/`V_PACKED_*` buffer views + `dequantize4()` switch | `FA_DEQUANT4_TURBO3_TCQ` (4 consecutive states from 3 bytes), buffer views, switch cases, block-bytes: `fa_block_bytes` lambda (L3910) already returns `ggml_type_size(t)` = 52/36 |
 | host registrations | `pipeline_dequant[]`, `pipeline_get_rows[]`, `pipeline_get_rows_f32[]`, `pipeline_set_rows*[]`, `pipeline_cpy_quant_f32[]` (L5466-5636), `ggml_vk_get_cpy_pipeline` switch (L9125), supports_op FA/GET_ROWS/SET_ROWS/CPY lists (L18392-18530), shaders-gen entries (L841-897, dst list L902) | one line per array per type, mirroring the turbo3 lines |
 
@@ -278,7 +282,7 @@ of the port: TCQ's codebook assumes the coordinate marginals the FWHT produces.
 | 3 | IGC compiler hazards on a barrier-in-loop kernel (the fork's history has IGC hangs/ICEs, `docs/backend/SYCL.md`) | low (kernel C compiled and ran clean on oneAPI 2026.0 / driver 26.35) / high | keep kernel A and B variants as fallbacks in the spike |
 | 4 | `ggml_type_is_turbo()` widening routes TCQ into layout-specific turbo code paths that lack a TCQ case | medium / high (silent garbage) | plan Task 3 audits every caller; SET_ROWS/CPY/GET_ROWS/FA dispatch switches get explicit TCQ cases or `GGML_ABORT` defaults |
 | 5 | Fork mid-merge; every target file has conflict markers today | certain / schedule | Task 0 waits for the resolved merge commit |
-| 6 | fp16 norm 1-ulp differences between CPU tree-sum and GPU reductions | certain / negligible | tests compare bitstreams byte-exact, norms within 1 ulp |
+| 6 | fp16 norm 1-ulp differences between sequential CPU sums and GPU reductions | certain / negligible | tests compare bitstreams byte-exact, norms within 1 ulp |
 | 7 | Vulkan shader with 37 KB shared memory limits occupancy on ANV | medium / low | pack backtrace to 3 bits (3 KB) in v2 |
 
 ## 8. Not claimed
