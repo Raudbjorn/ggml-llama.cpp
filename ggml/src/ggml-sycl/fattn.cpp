@@ -27,6 +27,29 @@
 #include <atomic>
 #include <cstdlib>
 
+#ifdef GGML_SYCL_TESTING
+// Pack every four-index combination, leaving the unused nibble set to catch leakage.
+static constexpr bool check_turbo3_v_indices(int offset) {
+    for (unsigned bits = 0; bits < 4096; ++bits) {
+        unsigned low = 0;
+        unsigned signs = offset ? 0x0f : 0xf0;
+        for (int j = 0; j < 4; ++j) {
+            const unsigned idx = (bits >> (3*j)) & 7;
+            low |= (idx & 3) << (2*j);
+            signs |= (idx >> 2) << (offset + j);
+        }
+        for (int j = 0; j < 4; ++j) {
+            if (turbo3_v_index(low, signs, offset, j) != ((bits >> (3*j)) & 7)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+static_assert(check_turbo3_v_indices(0));
+static_assert(check_turbo3_v_indices(4));
+#endif
+
 bool ggml_sycl_fa_large_grf_variants() {
     return GGML_SYCL_FA_LARGE_GRF_VARIANTS != 0;
 }
