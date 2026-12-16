@@ -127,8 +127,9 @@ timeout 180 ./build-sycl/bin/test-backend-ops -b SYCL0 -o SET_ROWS
 timeout 240 ctest --test-dir build-sycl -R 'test-qwen4exp-mtp' --output-on-failure
 ```
 
-On A770, stop the service, verify sole tenancy, name the driver/build/model, and
-run identical MTP requests with padding off, automatic, width 8, and oversized:
+On A770, stop the service, verify sole tenancy and name the driver/build/model.
+Run the dense Qwen3 target with `draft-simple` as the positive fixture. Compare
+identical requests with padding off, automatic, width 8 and oversized.
 
 ```bash
 timeout 1800 python3 scripts/perf/verify-padded-verify.py --server ./build-sycl/bin/llama-server --model /mnt/mrgr/models/Qwen3-1.7B-Q8_0.gguf --draft-model /mnt/mrgr/models/Qwen3-1.7B-Q8_0.gguf --prompts scripts/perf/prompts.jsonl --seed 123 --repeats 2 --modes off,auto,width:8,oversize --spec-args='--spec-type draft-simple --spec-draft-n-max 7' --report /tmp/p09-padded-verify.json
@@ -136,9 +137,12 @@ timeout 1800 python3 scripts/perf/verify-padded-verify.py --server ./build-sycl/
 
 Expected evidence:
 
-- the positive fixture executes padded rows and tagged verification steps;
-  exact Qwen4Exp is a separate recurrent-target fallback fixture;
-
+- both automatic and width-8 dense runs execute nonzero padded rows and
+  tagged verification steps. OFF and oversized runs execute zero padded rows;
+- separately repeat the mode comparison with the exact Qwen4Exp target and
+  its `draft-mtp` head. Require zero padded rows, a structured fallback reason
+  when enabled and token/count parity with its own OFF control. This recurrent
+  fallback cannot satisfy the dense gate;
 - off, auto, and width-8 modes emit identical target tokens and accepted/drafted
   totals;
 - padding logits occupy fixed scratch capacity but are invalid to sampler/API,
