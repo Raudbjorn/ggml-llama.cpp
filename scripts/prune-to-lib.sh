@@ -68,8 +68,9 @@ PRUNE_PATHS=(
     models
     requirements
     skills
-    # Root guidance and agent runbooks require development docs removed from the SDK.
+    # Agent runbooks and skills rely on guidance removed from the SDK.
     .claude/agents
+    .claude/skills
     .codex/agents
     AGENTS.md
     CLAUDE.md

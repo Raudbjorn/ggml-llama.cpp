@@ -9,9 +9,10 @@ quality gate.
 The branch is produced by `scripts/prune-to-lib.sh` from `master`. Never commit
 to it by hand - changes belong on `master`, then regenerate.
 
-Root guidance (`AGENTS.md`, `CLAUDE.md`) and project agent definitions in `.claude/agents/`
-and `.codex/agents/` are pruned with the development docs and skills they require. Use the full
-development checkout for those roles and instructions.
+The generator removes root guidance (`AGENTS.md`, `CLAUDE.md`), agent definitions
+(`.claude/agents/`, `.codex/agents/`) and development skills (`skills/`, `.claude/skills/`)
+alongside the development docs they require. It preserves unrelated client settings.
+Use the full development checkout for those roles and instructions.
 
 ## What LLAMA_DOWNLOAD=OFF means
 
