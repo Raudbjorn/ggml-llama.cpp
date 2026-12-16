@@ -20,6 +20,15 @@ if SPEC is None or SPEC.loader is None:
 HARNESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HARNESS)
 
+import bench_submission
+
+GRAPH_LOG = (
+    "GGML_SYCL_GRAPH_PROFILE: graph_calls=2 replay_calls=7 gen_rerecords=0 direct_calls=1 "
+    "nodes=500 record_us=42 finalize_calls=1 finalize_us=12 update_calls=1 "
+    "update_fallbacks=0 update_us=17 submit_us=100 wait_us=3000 direct_enqueue_us=25\n"
+)
+
+
 
 def bench_result(
     pp: float | None, tg: float | None, build_commit: str | None = None
@@ -200,6 +209,19 @@ class ProductCampaignTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_current_graph_profile_in_both_runners(self) -> None:
+        records = HARNESS._parse_graph_profile_records(GRAPH_LOG)
+        self.assertEqual(records, bench_submission.parse_server_log(GRAPH_LOG)["graph_profile_records"])
+        self.assertEqual(records[0]["replay_calls"], 7)
+        self.assertEqual(records[0]["gen_rerecords"], 0)
+        self.assertEqual(records[0]["replay_share"], 0.7)
+        self.assertNotIn("prepare_us", records[0])
+        empty = GRAPH_LOG.replace("calls=2", "calls=0").replace("calls=7", "calls=0").replace("calls=1", "calls=0")
+        self.assertIsNone(HARNESS._parse_graph_profile_records(empty)[0]["replay_share"])
+        self.assertEqual(HARNESS._parse_graph_profile_records(GRAPH_LOG.split("wait_us")[0]), [])
+        for arm, enabled in (("graph-on", "1"), ("graph-off", "0"), ("batch-16", "0"), ("batch-64", "0")):
+            self.assertEqual(bench_submission.arm_environment(arm, False)["GGML_SYCL_ENABLE_GRAPH"], enabled)
 
     def test_product_argv_uses_supported_no_warmup_flag(self) -> None:
         argv = HARNESS._product_bench_argv(
@@ -509,7 +531,7 @@ class ProductCampaignTests(unittest.TestCase):
             del argv, timeout_s, cwd
             result = bench_result(100.0, 20.0)
             result["stdout"] = prefix + result["stdout"]
-            result["stderr"] = f"TEST_ARM: {env_extra['TEST_ARM']}\n" + ("y" * 5000)
+            result["stderr"] = f"TEST_ARM: {env_extra['TEST_ARM']}\n" + ("y" * 5000) + "\n" + GRAPH_LOG
             return result
 
         with tempfile.TemporaryDirectory() as td, mock.patch.object(
@@ -532,6 +554,7 @@ class ProductCampaignTests(unittest.TestCase):
                 sample = json.loads(sample_path.read_text())
                 self.assertTrue(sample["stdout"].startswith(prefix))
                 self.assertGreater(len(sample["stderr"]), 5000)
+                self.assertEqual(sample["graph_profile_records"][0]["replay_calls"], 7)
                 self.assertEqual(sample["baseline_env"], {"TEST_ARM": "baseline"})
                 self.assertEqual(sample["candidate_env"], {"TEST_ARM": "candidate"})
 

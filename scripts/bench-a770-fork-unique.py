@@ -53,6 +53,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
+
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
 
 # Model paths are relative to MODELS_ROOT (default /mnt/mrgr); override the env var to relocate.
@@ -77,17 +80,6 @@ FA_PROFILE_RE = re.compile(
     r"combine_us=(?P<combine_us>\d+) gqa=(?P<gqa>\d+) "
     r"repeated_packed_kv_bytes=(?P<repeated_packed_kv_bytes>\d+)"
 )
-GRAPH_PROFILE_RE = re.compile(
-    r"GGML_SYCL_GRAPH_PROFILE: graph_calls=(?P<graph_calls>\d+) "
-    r"direct_calls=(?P<direct_calls>\d+) nodes=(?P<nodes>\d+) "
-    r"prepare_us=(?P<prepare_us>\d+) record_us=(?P<record_us>\d+) "
-    r"finalize_calls=(?P<finalize_calls>\d+) finalize_us=(?P<finalize_us>\d+) "
-    r"update_calls=(?P<update_calls>\d+) update_fallbacks=(?P<update_fallbacks>\d+) "
-    r"update_us=(?P<update_us>\d+) submit_us=(?P<submit_us>\d+) "
-    r"wait_us=(?P<wait_us>\d+) direct_enqueue_us=(?P<direct_enqueue_us>\d+)"
-)
-
-
 
 
 def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
@@ -611,14 +603,6 @@ def _parse_fa_profile_records(logs: str) -> list[dict[str, Any]]:
     return records
 
 
-def _parse_graph_profile_records(logs: str) -> list[dict[str, int]]:
-    """Parse aggregate SYCL graph lifecycle profile records."""
-    return [
-        {name: int(value) for name, value in match.groupdict().items()}
-        for match in GRAPH_PROFILE_RE.finditer(logs)
-    ]
-
-
 def _kv_bytes_per_element(kv_type: str) -> float:
     if kv_type == "f16":
         return 2.0
@@ -949,6 +933,7 @@ def run_product_cell(
                         "stderr": result.get("stderr", ""),
                         "fa_route_records": route_records,
                         "fa_profile_records": profile_records,
+                        "graph_profile_records": graph_profile_records,
                     },
                     sort_keys=True,
                 )
