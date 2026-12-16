@@ -223,6 +223,103 @@ class ProductCampaignTests(unittest.TestCase):
         for arm, enabled in (("graph-on", "1"), ("graph-off", "0"), ("batch-16", "0"), ("batch-64", "0")):
             self.assertEqual(bench_submission.arm_environment(arm, False)["GGML_SYCL_ENABLE_GRAPH"], enabled)
 
+    def test_gpu_fault_gate_handles_both_driver_orders(self) -> None:
+        for line in ("Fence expiration time out i915-0000:03:00.0", "xe: Timedout job",
+                     "xe: page fault", "fault response: unsuccessful (xe)", "i915 hung"):
+            self.assertRegex(line, HARNESS.DMESG_RE)
+        self.assertNotRegex("fixed a page fault", HARNESS.DMESG_RE)
+
+    def test_compare_rotates_fa_and_rejects_incomplete_campaigns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "model.gguf").write_bytes(b"gguf")
+            bench = root / "llama-bench"
+            bench.touch(mode=0o755)
+            provenance = {"repository_commit": {"returncode": 0, "stdout": "a" * 40},
+                          "sycl_ls": {"returncode": 0, "stdout": "Intel Arc A770"}}
+
+            def dmesg(path):
+                path.write_text("xe: Timedout job" if failure == "fault" and calls else "")
+                return 0
+
+            def simulate(argv, env, timeout_s):
+                parallel = int(env.get("GGML_SYCL_MKL_FA_PARALLEL", "0"))
+                tile = env["GGML_SYCL_ENABLE_MKL_FA"] == "0"
+                calls.append("tile" if tile else "parallel" if parallel else "serial")
+                self.assertEqual(bool(env.get("GGML_SYCL_FA_PROFILE")), len(calls) <= 3)
+                row = dict(n_prompt=512, n_gen=0, n_depth=8192, devices="SYCL0", flash_attn=1, moe_cache="off",
+                           n_gpu_layers=99, tensor_buft_overrides="none", n_threads=12, build_commit="a" * 9,
+                           type_k="q8_0", type_v="q8_0", avg_ts=100 + 10 * parallel if len(calls) > 3 else 1)
+                if len(calls) == 5:
+                    if failure == "placement":
+                        row["n_gpu_layers"] = 20
+                    if failure == "revision":
+                        row["build_commit"] = "b" * 9
+                    if failure == "skipped":
+                        row["n_prompt"] = 0
+                kv_tokens = 8192 if failure == "prefix" else 8704
+                route = "TILE" if tile else "MKL"
+                log = (f"GGML_SYCL_FA_ROUTE: route={route} phase=prefill q_tokens=512 head_dim=128 gqa=4 "
+                       f"type_k=q8_0 type_v=q8_0 k_quants_first=1 v_quants_first=1 kv_tokens={kv_tokens}\n")
+                if not tile and not (failure == "unavailable" and parallel):
+                    log += (f"GGML_SYCL_MKL_FA: parallel={parallel} accumulate=0 combine_heads=0 "
+                            f"q_tokens=512 kv_tokens={kv_tokens} q_tile=2048\n")
+                ok = not (failure == "nonzero" and len(calls) == 6)
+                return dict(ok=ok, returncode=0 if ok else 1, stdout=json.dumps([row]), stderr=log if "-v" in argv else "")
+
+            for failure in ("none", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault"):
+                out = root / failure
+                argv = [str(SCRIPT_PATH), "--campaign", "compare", "--experiment", "fa", "--bin-dir", td,
+                        "--model", str(root / "model.gguf"), "--out-dir", str(out), "--depths", "8192"]
+                calls = []
+                with self.subTest(failure=failure), mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(HARNESS.os.environ, {}, clear=True), \
+                     mock.patch.object(HARNESS, "check_sole_tenancy"), \
+                     mock.patch.object(HARNESS, "_capture_command", return_value={"stdout": "/drivers/xe"}), \
+                     mock.patch.object(HARNESS, "capture_dmesg", side_effect=dmesg), \
+                     mock.patch.object(HARNESS, "collect_product_provenance", return_value=provenance), \
+                     mock.patch.object(HARNESS, "run", side_effect=simulate):
+                    rc = HARNESS.main()
+                    summary = out / "compare.json"
+                    if failure == "none":
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(calls[:6], ["serial", "parallel", "tile", "parallel", "tile", "serial"])
+                        self.assertEqual(len(calls), 21)
+                        cell = json.loads(summary.read_text())["cells"][0]
+                        self.assertEqual(cell["paired"]["parallel"]["n"], 6)
+                        self.assertAlmostEqual(cell["paired"]["parallel"]["pct_mean"], 10)
+                        self.assertEqual(cell["tokens_per_second"]["serial"], [100] * 6)
+                    else:
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(summary.exists())
+
+    def test_compare_requires_profile_evidence(self) -> None:
+        decode = ("GGML_SYCL_FA_ROUTE: route=VEC phase=decode q_tokens=1 head_dim=128 gqa=4 "
+                  "type_k=q8_0 type_v=q8_0 k_quants_first=1 v_quants_first=1 kv_tokens=256\n")
+        tile = ("GGML_SYCL_FA_ROUTE: route=TILE phase=prefill q_tokens=512 head_dim=128 gqa=4 "
+                "type_k=q8_0 type_v=q8_0 k_quants_first=1 v_quants_first=1 kv_tokens=512\n")
+        for experiment, arm, log in (
+            ("graph", "graph", GRAPH_LOG),
+            ("grf", "large", tile + "GGML_SYCL_FA_GEOMETRY: route=TILE phase=prefill launches=3 grf=256"),
+            ("wg", "24", decode + "GGML_SYCL_FA_GEOMETRY: route=VEC phase=decode launches=3 max_wg_per_cu=24"),
+            ("kv", "quants", decode),
+            ("turbo3", "packed", decode.replace("type_v=q8_0", "type_v=turbo3") + "GGML_SYCL_TURBO3_V4: head_dim=128"),
+            ("moe4", "fused", "[SYCL] MUL_MAT_ID route=mmvq type=q4_K tokens=4 reordered=1"),
+            ("moe8", "stock", "[SYCL] MUL_MAT_ID route=host-grouped type=q4_K tokens=8"),
+            ("mmid", "device", "[SYCL] MUL_MAT_ID route=device-grouped type=q4_K tokens=512 reordered=1"),
+            ("mmid", "host", "[SYCL] MUL_MAT_ID ids_readback=64\n[SYCL] MUL_MAT_ID route=per-expert type=q4_K tokens=512"),
+            ("n4", "one", "GGML_SYCL_Q4_K_ROWS: n=4 rows=1 path=mmvq unshared=0"),
+            ("n8", "two", "GGML_SYCL_Q4_K_ROWS: n=8 rows=2 path=glu unshared=0"),
+            ("unshared", "unshared", "GGML_SYCL_Q4_K_ROWS: n=8 rows=1 path=mmvq unshared=1"),
+            ("ffn", "esimd", "GGML_SYCL_Q4_K_GLU: path=esimd\n"),
+        ):
+            sample = dict(stderr=log, graph_profile_records=HARNESS._parse_graph_profile_records(log),
+                          fa_route_records=HARNESS._parse_fa_route_records(log))
+            with self.subTest(experiment=experiment):
+                self.assertTrue(HARNESS._confirmed_dispatch(experiment, arm, 0, sample))
+                other = next(name for name in HARNESS.EXPERIMENTS[experiment][2] if name != arm)
+                self.assertFalse(HARNESS._confirmed_dispatch(experiment, other, 0, sample))
+
     def test_product_argv_uses_supported_no_warmup_flag(self) -> None:
         argv = HARNESS._product_bench_argv(
             Path("/tmp/bin"), "model.gguf", ("f16", "f16"), 0
