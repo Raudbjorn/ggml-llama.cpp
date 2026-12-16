@@ -264,13 +264,20 @@ class ProductCampaignTests(unittest.TestCase):
                 if not tile and not (failure == "unavailable" and parallel):
                     log += (f"GGML_SYCL_MKL_FA: parallel={parallel} accumulate=0 combine_heads=0 "
                             f"q_tokens=512 kv_tokens={kv_tokens} q_tile=2048\n")
+                if failure == "fit":
+                    self.assertEqual(bool(env.get("GGML_SYCL_MEMTRACE")), len(calls) <= 3)
+                    self.assertIn("-fitt", argv)
+                    log += "[SYCL-MEMTRACE] peak grew: allocated 345 MiB, peak  456 MiB\n"
+                    log += "[SYCL-MEMTRACE] buffer allocated 200 MiB, peak  300 MiB\n"
                 ok = not (failure == "nonzero" and len(calls) == 6)
                 return dict(ok=ok, returncode=0 if ok else 1, stdout=json.dumps([row]), stderr=log if "-v" in argv else "")
 
-            for failure in ("none", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault"):
+            for failure in ("none", "fit", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault"):
                 out = root / failure
                 argv = [str(SCRIPT_PATH), "--campaign", "compare", "--experiment", "fa", "--bin-dir", td,
                         "--model", str(root / "model.gguf"), "--out-dir", str(out), "--depths", "8192"]
+                if failure == "fit":
+                    argv += ["--fit-target", "3072", "--fit-ctx", "131072"]
                 calls = []
                 with self.subTest(failure=failure), mock.patch.object(sys, "argv", argv), \
                      mock.patch.dict(HARNESS.os.environ, {}, clear=True), \
@@ -281,8 +288,11 @@ class ProductCampaignTests(unittest.TestCase):
                      mock.patch.object(HARNESS, "run", side_effect=simulate):
                     rc = HARNESS.main()
                     summary = out / "compare.json"
-                    if failure == "none":
+                    if failure in ("none", "fit"):
                         self.assertEqual(rc, 0)
+                        if failure == "fit":
+                            diag = json.loads((out / "d8192-serial-rep0.json").read_text())
+                            self.assertEqual(diag["sycl_tracked_peak_mib"], 456)
                         self.assertEqual(calls[:6], ["serial", "parallel", "tile", "parallel", "tile", "serial"])
                         self.assertEqual(len(calls), 21)
                         cell = json.loads(summary.read_text())["cells"][0]
@@ -312,6 +322,7 @@ class ProductCampaignTests(unittest.TestCase):
             ("n8", "two", "GGML_SYCL_Q4_K_ROWS: n=8 rows=2 path=glu unshared=0"),
             ("unshared", "unshared", "GGML_SYCL_Q4_K_ROWS: n=8 rows=1 path=mmvq unshared=1"),
             ("ffn", "esimd", "GGML_SYCL_Q4_K_GLU: path=esimd\n"),
+            ("ffn", "mmvq", "GGML_SYCL_Q4_K_GLU: path=esimd\nGGML_SYCL_Q4_K_GLU: path=mmvq\n"),
         ):
             sample = dict(stderr=log, graph_profile_records=HARNESS._parse_graph_profile_records(log),
                           fa_route_records=HARNESS._parse_fa_route_records(log))

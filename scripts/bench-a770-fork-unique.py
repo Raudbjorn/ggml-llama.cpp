@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
+from bench_submission import DMESG_RE, parse_graph_profile_records as _parse_graph_profile_records
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
 
@@ -111,6 +111,8 @@ def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
         "GGML_SYCL_MMID_SCHED",
         "GGML_SYCL_IQ3_S_ESIMD",
         "GGML_SYCL_DEBUG",
+        "GGML_SYCL_MEMTRACE",
+        "GGML_SYCL_MEMTRACE_STEP",
         "GGML_SYCL_Q8_KV_QUANTS_FIRST",
         "LLAMA_ENABLE_INNERQ",
         "TURBO_LAYER_ADAPTIVE",
@@ -343,12 +345,6 @@ def bench_case(bin_dir: Path, model: str, kv: tuple[str, str], fa: str, p: int, 
 DEFAULT_PRODUCT_DEPTHS: tuple[int, ...] = (0, 2048, 4096, 8192, 16384)
 DEFAULT_PRODUCT_KV_TYPES: tuple[tuple[str, str], ...] = (("f16", "f16"), ("q8_0", "q8_0"))
 DEFAULT_PRODUCT_REPETITIONS: int = 6
-
-# Treat both the current i915 driver and the xe driver as Arc fault sources.
-DMESG_RE = re.compile(
-    r"^(?=.*\b(?:i915|xe)\b).*(?:reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|"
-    r"\b(?:page.?)?fault|device.?lost)", re.IGNORECASE
-)
 
 SOLE_TENANCY_EXIT = 70
 QK8_0 = 32
@@ -1047,7 +1043,9 @@ def _confirmed_dispatch(experiment: str, arm: str, depth: int, sample: dict[str,
         graph = records[0]
         return graph["replay_calls"] > 0 if arm == "graph" else graph["graph_calls"] == graph["replay_calls"] == 0
     if experiment == "ffn":
-        return f"GGML_SYCL_Q4_K_GLU: path={arm}\n" in log
+        # The first call can install the reorder with ESIMD even in the MMVQ arm.
+        paths = re.findall(r"GGML_SYCL_Q4_K_GLU: path=(\w+)", log)
+        return bool(paths) and paths[-1] == arm
     prompt = EXPERIMENTS[experiment][0]
     if experiment.startswith("moe") or experiment == "mmid":
         routes = re.findall(rf"MUL_MAT_ID route=([a-z-]+) type=\S+ tokens={prompt}\b", log)
@@ -1121,6 +1119,9 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
         print("cannot read kernel log", file=sys.stderr)
         return 1
     provenance = collect_product_provenance(bin_dir, bin_dir, common, None)
+    for name in ("libllama-bench-impl.so", "libllama-common.so", "libllama.so", "libggml-base.so", "libggml-cpu.so"):
+        if (bin_dir / name).is_file():
+            provenance["sha256"][str(bin_dir / name)] = _sha256_file(bin_dir / name)
     provenance.update(driver=driver, model=str(model), model_sha256=_sha256_file(model),
                       load_average=os.getloadavg(), experiment=ns.experiment)
     (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
@@ -1150,6 +1151,8 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
                 env = {**common, **{"GGML_SYCL_" + k: v for k, v in arms[arm].items()}}
                 if rep == 0:
                     env[f"GGML_SYCL_{profile}"] = "1"
+                    if ns.fit_target:
+                        env.update(GGML_SYCL_MEMTRACE="1", GGML_SYCL_MEMTRACE_STEP="1")
                 v = "turbo3" if arm == "mixed" or ns.experiment == "turbo3" else "q8_0"
                 argv = [str(bin_dir / "llama-bench"), "-m", str(model), "-dev", "SYCL0", *placement,
                         "--moe-cache", "off", "-fa", "on", "-ctk", "q8_0", "-ctv", v,
@@ -1164,6 +1167,9 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
                 sample.update(argv=argv, env=env, rep=rep, arm=arm, depth=depth,
                               graph_profile_records=_parse_graph_profile_records(sample["stderr"]),
                               fa_route_records=_parse_fa_route_records(sample["stderr"]))
+                if rep == 0 and ns.fit_target:
+                    peaks = re.findall(r"\[SYCL-MEMTRACE\].*? peak +(\d+) MiB", sample["stderr"])
+                    sample["sycl_tracked_peak_mib"] = max(map(int, peaks), default=None)
                 path = out / f"{tag}.json"
                 path.write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
                 after = out / "dmesg.after.txt"

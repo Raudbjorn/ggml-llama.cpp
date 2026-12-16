@@ -32,8 +32,13 @@ QUEUE_RELEASE_RE = re.compile(
     r"urQueueRelease\(compute\) NumTimesClosedFull (?P<full>\d+), "
     r"NumTimesClosedEarly (?P<early>\d+)"
 )
+# Treat both the current i915 driver and the xe driver as Arc fault sources.
+DMESG_RE = re.compile(
+    r"^(?=.*\b(?:i915|xe)\b).*(?:reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|"
+    r"\b(?:page.?)?fault|device.?lost)", re.IGNORECASE
+)
+
 FAULT_RE = re.compile(
-    r"i915.*(hang|reset|fault|wedg)|xe.*(hang|reset|fault|wedg)|"
     r"GPU HANG|device lost|CAT_ERROR|GT reset",
     re.IGNORECASE,
 )
@@ -232,7 +237,7 @@ def dmesg_faults(since: str) -> list[str]:
     )
     if result.returncode != 0:
         return [f"DMESG_UNAVAILABLE: {result.stderr.strip()}"]
-    return [line for line in result.stdout.splitlines() if FAULT_RE.search(line)]
+    return [line for line in result.stdout.splitlines() if DMESG_RE.search(line) or FAULT_RE.search(line)]
 
 
 def parse_graph_profile_records(text: str) -> list[dict[str, Any]]:
