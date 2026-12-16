@@ -7942,7 +7942,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 
         if (uses_library) {
             GGML_LOG_DEBUG("%s: disabling SYCL graphs due to uncapturable path in %s\n",
-                           ggml_op_name(node_op));
+                           __func__, ggml_op_name(node_op));
             return false;
         }
     }
