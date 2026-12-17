@@ -13,6 +13,8 @@
 #ifndef GGML_SYCL_BACKEND_HPP
 #define GGML_SYCL_BACKEND_HPP
 
+#include "argmax.hpp"
+#include "argsort.hpp"
 #include "binbcast.hpp"
 #include "col2im-1d.hpp"
 #include "comm.hpp"
@@ -47,8 +49,10 @@
 #include "set_rows.hpp"
 #include "ssm_conv.hpp"
 #include "softmax.hpp"
+#include "top_k.hpp"
 #include "topk-moe.hpp"
 #include "topk-radix.hpp"
+#include "tri.hpp"
 #include "tsembd.hpp"
 #include "upscale.hpp"
 #include "wkv.hpp"
