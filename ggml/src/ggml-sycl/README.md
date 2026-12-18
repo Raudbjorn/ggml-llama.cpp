@@ -24,19 +24,19 @@ See [docs/backend/SYCL.md](../../../docs/backend/SYCL.md) for build recipes, run
 - `xe-kmd.{hpp,cpp}`: Linux `xe` KMD runtime defaults and copy-engine guards.
 - `mem.{hpp,cpp}`: device memory queries (`zeMem` / SYCL aspects).
 - `comm.{hpp,cpp}`: dual-GPU (`N=2`) tensor-parallel allreduce (`ggml_backend_sycl_comm_*`) using pinned host staging and BF16 compression above 32K elements.
-- `dpct/`: Intel DPC++ compatibility helpers (`helper.hpp`, device manager, math helpers).
+- `dpct/`: Intel DPC++ compatibility helpers (`helper.hpp` for core SYCL/DPCT utilities; `mkl.hpp` for oneMKL GEMM wrappers included only by MKL callers).
 
 ### Matrix Multiplication, Quantization, and Weight Reordering
 - `dmmv.{hpp,cpp}`: dequantize-mul-mat-vec kernels (batch 1, including ESIMD paths in `esimd.hpp`).
 - `mmvq.{hpp,cpp}`: quantized matrix-vector kernels (batch 1-8), MoE `MUL_MAT_ID`, and fused SwiGLU/GEGLU kernels.
-- `mmq.{hpp,cpp}`: quantized tile matrix-multiply kernels (disabled in default routing; `MMQ` flag).
+- `mmq.{hpp,cpp}`: quantized tile matrix-multiply kernels (disabled in default routing; opt-in compilation via `GGML_SYCL_BUILD_MMQ=ON`).
 - `fused-gemm.{hpp,cpp}`, `gemm.hpp`, `xmx-gather.cmake`: XMX dequant-GEMM paths and mixed-target AOT gather prelink (`ggml-sycl-gather`).
 - `reorder.{hpp,cpp}`: lazy SoA weight reordering (`opt_for_reorder`, `opt_for_reorder_id`, `reorder_qw_*` for Q4_0, Q8_0, Q2_K, Q3_K, and sliced dense/MoE Q4_K/Q5_K/Q6_K).
 - `fwht.{hpp,cpp}`: Fast Walsh-Hadamard Transform helper for Hadamard-hinted `MUL_MAT`.
 - `dequantize.hpp`, `quantize.hpp`, `quants.hpp`, `vecdotq.hpp`, `convert.{hpp,cpp}`: shared quant formats, dot-product primitives, and `f16`/`f32` conversions.
 
 ### Flash Attention & TurboQuant
-- `fattn.{hpp,cpp}`, `fattn-common.hpp`: FA kernel family selection (`NONE`, `VEC`, `ONEDNN`, `TILE`, `XMX`) and shared attention helpers.
+- `fattn.{hpp,cpp}`, `fattn-common.hpp`: FA kernel family selection (`NONE`, `VEC`, `ONEDNN`, `TILE`, `XMX`, `MKL`) and shared attention helpers.
 - `fattn-vec.hpp`: decode-oriented register-tile vector FA kernel (supports TurboQuant KV).
 - `fattn-tile.{hpp,cpp}`: SLM-tiled prefill FA kernel.
 - `fattn-xmx.{hpp,cpp}`: experimental XMX/DPAS FA path (`GGML_SYCL_FA_XMX=1`).
@@ -64,6 +64,6 @@ See [docs/backend/SYCL.md](../../../docs/backend/SYCL.md) for build recipes, run
 
 ## Build and Maintenance Notes
 
-- `CMakeLists.txt` discovers sources via `file(GLOB GGML_SOURCES_SYCL "*.cpp")` without `CONFIGURE_DEPENDS`. Whenever you add or remove a `.cpp` file in this directory, re-run CMake configure (`cmake -B <build-dir> ...`) before building.
+- `CMakeLists.txt` discovers sources via `file(GLOB ... CONFIGURE_DEPENDS ...)` and gates unreachable TUs by default (`GGML_SYCL_BUILD_MMQ=OFF` excludes `mmq.cpp`; `GGML_SYCL_FA_ALL_QUANTS=OFF` compiles only the 3 standard same-type VEC instances plus the 21 TurboQuant VEC instances when `GGML_SYCL_TURBO_QUANT=ON`).
 - `GGML_SYCL_WARP_SIZE=16` is hardcoded for Intel targets (`CMakeLists.txt`). Do not assume a 32-wide subgroup when writing reductions or `[[sycl::reqd_sub_group_size(WARP_SIZE)]]` kernels.
 - `fused-gemm.cpp` has special-case object splitting and partial linking in `CMakeLists.txt` for mixed-target AOT XMX gather builds (`GGML_SYCL_XMX_GATHER`); keep unrelated ops out of that unit.

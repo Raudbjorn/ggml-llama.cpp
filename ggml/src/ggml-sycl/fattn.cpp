@@ -252,18 +252,6 @@ static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_t
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_F16,  GGML_TYPE_F16)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-    FATTN_VEC_CASES_TURBO_D(GGML_TYPE_TURBO2_0,GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_TURBO_D(GGML_TYPE_TURBO3_0,GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASES_TURBO_D(GGML_TYPE_TURBO4_0,GGML_TYPE_TURBO4_0)
-    // P3.2.2b0a1b4aab: post-auto-asymmetric K=q8_0 + V=turbo mix rows;
-    // already in the GGML_SYCL_FA_ALL_QUANTS matrix at :126/:136/:146
-    // for the macro-DEF branch, but the cheap-cut #else branch compiles
-    // only same-type K=V pairs, so the post-auto-asymmetric path needs
-    // its own row here. Dispatches require explicit -ctk q8_0 -ctv turbo
-    // (or auto-asymmetric K downgrade produces this pair at runtime).
-    FATTN_VEC_CASES_TURBO_D(GGML_TYPE_Q8_0,GGML_TYPE_TURBO2_0)
-    FATTN_VEC_CASES_TURBO_D(GGML_TYPE_Q8_0,GGML_TYPE_TURBO3_0)
-    FATTN_VEC_CASES_TURBO_D(GGML_TYPE_Q8_0,GGML_TYPE_TURBO4_0)
 #endif // GGML_SYCL_FA_ALL_QUANTS
 
 #ifdef GGML_SYCL_TURBO_QUANT
@@ -861,9 +849,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
-    }
-    if (V_is_turbo || K_is_turbo) {
-        return BEST_FATTN_KERNEL_NONE;
     }
     return BEST_FATTN_KERNEL_TILE;
 }

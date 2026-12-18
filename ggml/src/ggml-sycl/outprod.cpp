@@ -1,5 +1,6 @@
 #include "outprod.hpp"
 #include "convert.hpp"
+#include "dpct/mkl.hpp"
 
 void ggml_sycl_op_out_prod(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
