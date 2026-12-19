@@ -961,9 +961,13 @@ variant is provided; its correctness and performance remain unmeasured.
 Checks that belong in front of any timed Arc A770 campaign, especially with
 CPU-offloaded MoE experts:
 
-- **Host CPU SIMD.** A bare `-DGGML_NATIVE=OFF` without explicit x86 ISA flags
-  builds the generic baseline CPU backend (no AVX2/FMA/AVX-512), which slows
-  every expert layer computed on the host in a split-MoE placement. For
+- **Host CPU SIMD.** On an ordinary native x86 build `-DGGML_NATIVE=OFF` still
+  turns the default AVX2/FMA options on (`INS_ENB` in `ggml/CMakeLists.txt`), so
+  that build is not the generic baseline; AVX-512 stays off unless requested.
+  The generic baseline (no AVX2/FMA) applies when those options default off,
+  that is under cross-compilation or with `SOURCE_DATE_EPOCH` set, or when
+  they are disabled explicitly. It slows every expert layer computed on the
+  host in a split-MoE placement, so check which case a build is in. For
   single-host benchmarking build with `-DGGML_NATIVE=ON`; for portable binaries
   use `-DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON`
   (`GGML_NATIVE=ON` is incompatible with `GGML_BACKEND_DL=ON`, see

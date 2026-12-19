@@ -453,8 +453,22 @@ controlled execution.
 These commands are read-only. Use the pinned objects rather than moving
 branch names when reproducing the findings.
 
+Objects outside the fork's master history must be fetched first; a
+single-branch or shallow clone lacks them:
+
 ```bash
-git merge-base 2f623c660 refs/history-review/upstream-master-2026-10-11
+git fetch https://github.com/ggml-org/llama.cpp.git 5c8854fd88319125125dc4b836c98b1b215b0f23
+git fetch origin sync/upstream-llama.cpp-2026-08-16 docs-2 docs/refresh
+```
+
+The first line supplies the pinned upstream master, the second the August
+repair (`c1732e37f`) and the PR 102 / docs-refresh commits
+(`0686e0fe0`, `3f3eccfa1`, `5545bb69f`). These branches are where the objects
+were found at review time; if one has been deleted, fetch the object by its
+full ID from any remote that still holds it.
+
+```bash
+git merge-base 2f623c660 5c8854fd88319125125dc4b836c98b1b215b0f23
 git show -s --format='%H %P %aI %cI %s' 61eed0aac 54d02625c 4ce310f10 d37dd50bb 08d0baaca
 git diff 61eed0aac^ 61eed0aac -- ggml/include/ggml.h
 git diff ca41ef399 54d02625c -- tools/server/server-context.cpp
