@@ -118,6 +118,7 @@ int main(int argc, char ** argv) {
     const bool use_sycl = argc > 1 && strcmp(argv[1], "SYCL") == 0;
     ggml_backend_ptr backend;
     if (use_sycl) {
+        ggml_backend_load_all(); // registers SYCL0 when the backend is a dynamic module
         backend.ptr = ggml_backend_init_by_name("SYCL0", nullptr);
         if (!backend.get()) {
             fprintf(stderr, "FAIL: could not init SYCL0 backend\n");

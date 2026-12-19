@@ -1069,6 +1069,12 @@ bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
             return false;
         }
     }
+    // the kernel reads w while it writes the sum, the unfused MUL reads it after the ADD finished
+    const char * w_lo = (const char *) w->data;
+    const char * a_lo = (const char *) add->data;
+    if (w_lo < a_lo + ggml_nbytes(add) && a_lo < w_lo + ggml_nbytes(w)) {
+        return false;
+    }
     float eps = 0.0f;
     memcpy(&eps, rms->op_params, sizeof(float));
     if (!(eps >= 0.0f)) {

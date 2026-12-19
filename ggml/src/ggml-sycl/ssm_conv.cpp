@@ -431,6 +431,10 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             if (r.n_slots == GGML_SYCL_CONV_WINDOW_MAX_SLOTS) {
                 return false;
             }
+            // an inactive copy (ggml_build_forward_select) must not be executed by the fused kernel
+            if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                return false;
+            }
             // dst is a [state_cols * channels, n_seqs] view of the cache rows
             const ggml_tensor * dst = n->src[1];
             if (dst->type != GGML_TYPE_F32 || dst->ne[0] != state_cols * channels || dst->ne[1] != n_seqs ||

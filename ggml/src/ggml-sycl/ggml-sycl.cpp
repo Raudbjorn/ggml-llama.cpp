@@ -7786,6 +7786,22 @@ static ggml_backend_buffer_t ggml_backend_sycl_device_buffer_from_host_ptr(ggml_
     return nullptr;
 }
 
+// Mirror the launcher's prerequisites so unsupported nodes fall back to another backend instead of aborting.
+static bool ggml_sycl_gdn_supported(const ggml_tensor * op) {
+    // op param 1 = emit_mode: 0 full snapshots, 1 replay ingredients (both supported)
+    const int emit_mode = ggml_get_op_params_i32(op, 1);
+    if (emit_mode != 0 && emit_mode != 1) {
+        return false;
+    }
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    // the kernels only instantiate these state widths, and read q and k with one shared row stride;
+    // zero tokens would make them read a nonexistent first q/k row
+    const int64_t S_v = v->ne[0];
+    return (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && v->ne[2] > 0 && ggml_are_same_stride(q, k);
+}
+
 static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
@@ -8209,8 +8225,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_OPT_STEP_SGD:
             return true;
         case GGML_OP_GATED_DELTA_NET:
-            // op param 1 = emit_mode: 0 full snapshots, 1 replay ingredients (both supported)
-            return ggml_get_op_params_i32(op, 1) == 0 || ggml_get_op_params_i32(op, 1) == 1;
+            return ggml_sycl_gdn_supported(op);
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 &&
                    op->src[0]->type == GGML_TYPE_F32 &&
