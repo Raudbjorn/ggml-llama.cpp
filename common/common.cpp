@@ -1302,6 +1302,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+void common_moe_cache_apply_fit_selection(const common_moe_cache_params & moe_cache, llama_context_params & cparams) {
+    if (!moe_cache.fit_selected) {
+        return;
+    }
+    if (cparams.moe_cache_budget_mib == 0 && moe_cache.budget_mib > 0) {
+        cparams.moe_cache_budget_mib = moe_cache.budget_mib;
+    }
+    if (cparams.moe_cache_mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED && moe_cache.mode != COMMON_MOE_CACHE_MODE_OFF) {
+        cparams.moe_cache_mode = moe_cache.mode == COMMON_MOE_CACHE_MODE_AUTO
+            ? LLAMA_MOE_CACHE_MODE_AUTO
+            : LLAMA_MOE_CACHE_MODE_ON;
+    }
+}
+
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!common_params_should_fit_device_memory(params)) {
         return;
@@ -1356,6 +1370,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         std::copy(tensor_split_before.begin(), tensor_split_before.end(), params.tensor_split);
         std::copy(tbo_before.begin(), tbo_before.end(), params.tensor_buft_overrides.begin());
         params.moe_cache = moe_cache_before;
+    } else {
+        common_moe_cache_apply_fit_selection(params.moe_cache, cparams);
     }
 }
 

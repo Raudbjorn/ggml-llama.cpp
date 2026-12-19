@@ -52,6 +52,10 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
         int min_devices,
         size_t minimum_slab_bytes = 0);
 
+// Derive the per-device MiB budget from a feasible fit result (min cache_bytes / MiB).
+// Returns 0 when infeasible, empty, or below 1 MiB.
+size_t common_moe_cache_fit_derived_budget_mib(const common_moe_cache_fit_result & fit_res);
+
 enum common_params_fit_status {
     COMMON_PARAMS_FIT_STATUS_SUCCESS = 0, // found allocations that are projected to fit
     COMMON_PARAMS_FIT_STATUS_FAILURE = 1, // could not find allocations that are projected to fit

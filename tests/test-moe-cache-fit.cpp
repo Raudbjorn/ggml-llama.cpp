@@ -1,3 +1,4 @@
+#include "common.h"
 #include "fit.h"
 
 #include <cstdint>
@@ -160,6 +161,70 @@ int main() {
 
     expect(!common_moe_cache_plan_fit({}, one_pool, MiB, 0, 1).feasible,
             "an empty eligible device set should be rejected");
+
+    // Derived budget calculation and propagation into llama_context_params (#141)
+    {
+        common_moe_cache_fit_result res;
+        res.feasible = true;
+        res.devices = {
+            {0, 860, 0, 0, 12*MiB + 512*1024},
+            {1, 860, 0, 0, 7*MiB + 900*1024},
+        };
+        expect(common_moe_cache_fit_derived_budget_mib(res) == 7,
+                "derived budget should take the minimum per-device cache_bytes floored to MiB");
+
+        common_moe_cache_fit_result infeasible = res;
+        infeasible.feasible = false;
+        expect(common_moe_cache_fit_derived_budget_mib(infeasible) == 0,
+                "infeasible fit result should derive 0 MiB budget");
+
+        common_moe_cache_fit_result tiny;
+        tiny.feasible = true;
+        tiny.devices = {{0, 860, 0, 0, MiB - 1}};
+        expect(common_moe_cache_fit_derived_budget_mib(tiny) == 0,
+                "sub-MiB cache_bytes should derive 0 MiB budget");
+
+        common_moe_cache_params moe_auto;
+        moe_auto.mode         = COMMON_MOE_CACHE_MODE_AUTO;
+        moe_auto.budget_mib   = 7;
+        moe_auto.fit_selected = true;
+        llama_context_params cp_auto = llama_context_default_params();
+        cp_auto.moe_cache_mode       = LLAMA_MOE_CACHE_MODE_UNSPECIFIED;
+        cp_auto.moe_cache_budget_mib = 0;
+        common_moe_cache_apply_fit_selection(moe_auto, cp_auto);
+        expect(cp_auto.moe_cache_budget_mib == 7, "fit-selected budget should propagate to cparams");
+        expect(cp_auto.moe_cache_mode == LLAMA_MOE_CACHE_MODE_AUTO,
+                "fit-selected AUTO mode should propagate as AUTO");
+
+        common_moe_cache_params moe_soft = moe_auto;
+        moe_soft.mode = COMMON_MOE_CACHE_MODE_SOFT;
+        llama_context_params cp_soft = llama_context_default_params();
+        cp_soft.moe_cache_mode       = LLAMA_MOE_CACHE_MODE_UNSPECIFIED;
+        cp_soft.moe_cache_budget_mib = 16; // explicit user budget must be preserved
+        common_moe_cache_apply_fit_selection(moe_soft, cp_soft);
+        expect(cp_soft.moe_cache_budget_mib == 16, "explicit cparams budget must not be overwritten");
+        expect(cp_soft.moe_cache_mode == LLAMA_MOE_CACHE_MODE_ON,
+                "fit-selected SOFT mode should propagate as ON");
+
+        common_moe_cache_params moe_off = moe_auto;
+        moe_off.mode = COMMON_MOE_CACHE_MODE_OFF;
+        llama_context_params cp_off = llama_context_default_params();
+        cp_off.moe_cache_mode       = LLAMA_MOE_CACHE_MODE_UNSPECIFIED;
+        cp_off.moe_cache_budget_mib = 0;
+        common_moe_cache_apply_fit_selection(moe_off, cp_off);
+        expect(cp_off.moe_cache_mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED,
+                "OFF mode must not be promoted to ON");
+
+        common_moe_cache_params moe_unselected = moe_auto;
+        moe_unselected.fit_selected = false;
+        llama_context_params cp_unselected = llama_context_default_params();
+        cp_unselected.moe_cache_mode       = LLAMA_MOE_CACHE_MODE_UNSPECIFIED;
+        cp_unselected.moe_cache_budget_mib = 0;
+        common_moe_cache_apply_fit_selection(moe_unselected, cp_unselected);
+        expect(cp_unselected.moe_cache_budget_mib == 0 &&
+               cp_unselected.moe_cache_mode == LLAMA_MOE_CACHE_MODE_UNSPECIFIED,
+                "unselected fit must leave cparams untouched");
+    }
 
     if (failures != 0) {
         std::fprintf(stderr, "%d MoE cache fit tests failed\n", failures);
