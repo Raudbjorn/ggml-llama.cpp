@@ -2214,6 +2214,89 @@ static void dequantize_mul_mat_vec_tq3_1s_sycl(const void * vx, const float * y,
     });
 }
 
+static void mul_mat_vec_f32_sycl(const void * vx, const float * y, float * dst,
+                                 const int ncols, const int nrows, dpct::queue_ptr stream) {
+    const float * x = static_cast<const float *>(vx);
+    const bool vec4 = (ncols % 4 == 0) && (((uintptr_t) x % 16) == 0) && (((uintptr_t) y % 16) == 0);
+
+    // Multi-warp reduction for tiny-row matvecs (e.g., ffn_gate_inp_shexp with nrows == 1).
+    if (nrows <= 8 && ncols >= 512) {
+        constexpr int wg_size = 256;
+        constexpr int nwarps  = wg_size / WARP_SIZE;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> s_sum(sycl::range<1>(nwarps), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) nrows * wg_size), sycl::range<1>(wg_size)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int row = (int) it.get_group(0);
+                    const int tid = (int) it.get_local_id(0);
+                    float tmp = 0.0f;
+                    if (vec4) {
+                        const int n4 = ncols / 4;
+                        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) row * ncols);
+                        const sycl::float4 * y4 = reinterpret_cast<const sycl::float4 *>(y);
+                        for (int i = tid; i < n4; i += wg_size) {
+                            tmp += sycl::dot(x4[i], y4[i]);
+                        }
+                    } else {
+                        const float * xr = x + (size_t) row * ncols;
+                        for (int i = tid; i < ncols; i += wg_size) {
+                            tmp += xr[i] * y[i];
+                        }
+                    }
+                    auto sg = it.get_sub_group();
+                    tmp = sycl::reduce_over_group(sg, tmp, sycl::plus<float>());
+                    if (sg.get_local_linear_id() == 0) {
+                        s_sum[sg.get_group_linear_id()] = tmp;
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (tid < WARP_SIZE) {
+                        float v = (tid < nwarps) ? s_sum[tid] : 0.0f;
+                        v = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (tid == 0) {
+                            dst[row] = v;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+
+    // 4 rows per work-group (1 sub-group per row), vectorized float4 loads when aligned.
+    constexpr int rows_per_wg = 4;
+    const int n_wg = ceil_div(nrows, rows_per_wg);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_wg * rows_per_wg, WARP_SIZE),
+                              sycl::range<2>(rows_per_wg, WARP_SIZE)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int row  = (int) it.get_global_id(0);
+                const int lane = (int) it.get_local_id(1);
+                if (row >= nrows) {
+                    return;
+                }
+                float tmp = 0.0f;
+                if (vec4) {
+                    const int n4 = ncols / 4;
+                    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) row * ncols);
+                    const sycl::float4 * y4 = reinterpret_cast<const sycl::float4 *>(y);
+                    for (int i = lane; i < n4; i += WARP_SIZE) {
+                        tmp += sycl::dot(x4[i], y4[i]);
+                    }
+                } else {
+                    const float * xr = x + (size_t) row * ncols;
+                    for (int i = lane; i < ncols; i += WARP_SIZE) {
+                        tmp += xr[i] * y[i];
+                    }
+                }
+                tmp = sycl::reduce_over_group(it.get_sub_group(), tmp, sycl::plus<float>());
+                if (lane == 0) {
+                    dst[row] = tmp;
+                }
+            });
+    });
+}
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -2399,6 +2482,9 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
                     dequantize_mul_mat_vec_tq4_1s_sycl(src0_dd_i, src1_rot.get(), dst_dd_i, ne00, row_diff, stream);
                 }
             }
+            break;
+        case GGML_TYPE_F32:
+            mul_mat_vec_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_F16:
             convert_mul_mat_vec_f16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);

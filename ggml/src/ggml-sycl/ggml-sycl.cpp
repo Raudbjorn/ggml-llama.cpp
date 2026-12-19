@@ -4670,6 +4670,7 @@ static bool ggml_sycl_supports_dmmv(enum ggml_type type) {
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
+        case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
             return true;
@@ -5481,15 +5482,19 @@ static bool is_tq_weight(ggml_type type) {
 
 static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #ifdef GGML_SYCL_F16
-    // TQ rotations and dot products always consume f32 activations.
-    if (!is_tq_weight(src0->type) && !ggml_sycl_src1_f16_ok(dst)) {
+    // TQ rotations and F32 dot products always consume f32 activations directly.
+    if (src0->type != GGML_TYPE_F32 && !is_tq_weight(src0->type) && !ggml_sycl_src1_f16_ok(dst)) {
         return false;
     }
 #endif
+    if (src0->type == GGML_TYPE_F32 && (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst))) {
+        return false;
+    }
     // The F16/BF16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
     // a multiple of 2*DMMV_X. Quantized types use block-structured kernels that only
-    // need ne[0] % DMMV_X == 0.
-    const int64_t dmmv_x_required = (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) ?
+    // need ne[0] % DMMV_X == 0. Pure F32 handles any column count.
+    const int64_t dmmv_x_required = (src0->type == GGML_TYPE_F32) ? 1 :
+                                    (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) ?
                                     2*GGML_SYCL_DMMV_X : GGML_SYCL_DMMV_X;
     return ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1 &&
@@ -6135,7 +6140,7 @@ static int ggml_sycl_mul_mat_sibling_fused(ggml_backend_sycl_context & ctx, ggml
 
     int j = node_idx + 1;
     while (j < cgraph->n_nodes &&
-           (ggml_sycl_is_view_or_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+           (ggml_op_is_empty(cgraph->nodes[j]->op) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
         ++j;
     }
     if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT) {
@@ -8541,7 +8546,8 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     bool              use_sycl_graph = false;
     ggml_sycl_graph * graph          = nullptr;
 
-    if (g_ggml_sycl_enable_graph && ggml_sycl_fault_inject_target() == 0) {
+    static const int graph_min_nodes = ggml_sycl_get_env("GGML_SYCL_GRAPH_MIN_NODES", 200);
+    if (g_ggml_sycl_enable_graph && ggml_sycl_fault_inject_target() == 0 && cgraph->n_nodes >= graph_min_nodes) {
         if (!ggml_sycl_info().devices[sycl_ctx->device].graph_support) {
             if (sycl_ctx->graph_compatible != false) {
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] can not use graphs on device:%d\n", sycl_ctx->device);
