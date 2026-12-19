@@ -6124,6 +6124,102 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     return launched;
 }
 
+// Fused sibling dense mat-vecs sharing one F32 activation column (e.g., GDN wqkv + wqkv_gate,
+// or attention k + v), skipping view/no-op nodes between them. Returns nodes to skip or 0.
+static int ggml_sycl_mul_mat_sibling_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_SIBLING_MATVEC_FUSE", 1) != 0;
+    if (!enabled || !g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd) {
+        return 0;
+    }
+
+    int j = node_idx + 1;
+    while (j < cgraph->n_nodes &&
+           (ggml_sycl_is_view_or_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    // Do not steal the first operand of a subsequent {MUL_MAT, MUL_MAT, GLU} fusion.
+    if (ggml_sycl_can_fuse(cgraph, j, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
+        return 0;
+    }
+
+    ggml_tensor *       ma  = cgraph->nodes[node_idx];
+    ggml_tensor *       mb  = cgraph->nodes[j];
+    const ggml_tensor * wa  = ma->src[0];
+    const ggml_tensor * wb  = mb->src[0];
+    const ggml_tensor * act = ma->src[1];
+    if (act != mb->src[1]) {
+        return 0;
+    }
+    if (ggml_get_op_params_i32(ma, 1) != 0 || ggml_get_op_params_i32(mb, 1) != 0 ||
+        ggml_get_src_scale(ma, 0) != nullptr || ggml_get_src_scale(mb, 0) != nullptr) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(wa->buffer) || ggml_backend_buffer_is_sycl_split(wb->buffer)) {
+        return 0;
+    }
+    if (wa->type != wb->type || wa->ne[0] != wb->ne[0] || wa->ne[0] % QK_K != 0) {
+        return 0;
+    }
+    switch (wa->type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            break;
+        default:
+            return 0;
+    }
+    if (act->type != GGML_TYPE_F32 || ma->type != GGML_TYPE_F32 || mb->type != GGML_TYPE_F32 ||
+        act->ne[1] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
+        wa->ne[2] != 1 || wa->ne[3] != 1 || wb->ne[2] != 1 || wb->ne[3] != 1 ||
+        !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) || !ggml_is_contiguous(act) ||
+        !ggml_is_contiguous(ma) || !ggml_is_contiguous(mb)) {
+        return 0;
+    }
+    if (!can_use_dequantize_mul_mat_vec(wa, act, ma) || !can_use_dequantize_mul_mat_vec(wb, act, mb)) {
+        return 0;
+    }
+
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * ab = (const char *) a->data;
+        const char * bb = (const char *) b->data;
+        return ab < bb + ggml_nbytes(b) && bb < ab + ggml_nbytes(a);
+    };
+    if (overlaps(ma, act) || overlaps(mb, act) || overlaps(ma, mb)) {
+        return 0;
+    }
+
+    opt_for_reorder(&ctx, wa, act, ma, mul_mat_algo::DMMV);
+    opt_for_reorder(&ctx, wb, act, mb, mul_mat_algo::DMMV);
+    const auto * extra_a = static_cast<const ggml_tensor_extra_gpu *>(wa->extra);
+    const auto * extra_b = static_cast<const ggml_tensor_extra_gpu *>(wb->extra);
+    if (!extra_a || !extra_b || !extra_a->optimized_feature.reorder || !extra_b->optimized_feature.reorder) {
+        return 0;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, ma, /*num_src=*/2, " : fused sibling mat-vec (ESIMD)");
+    if (ggml_sycl_dequantize_mul_mat_vec_sibling_reorder_esimd(
+            wa->type, wa->data, (float *) ma->data, (int) wa->ne[1],
+            wb->data, (float *) mb->data, (int) wb->ne[1],
+            (const float *) act->data, (int) wa->ne[0], ctx.stream())) {
+        GGML_SYCL_DEBUG("[SYCL] SIBLING_MUL_MAT route=esimd type=%s nrows=%lld+%lld\n",
+                        ggml_type_name(wa->type), (long long) wa->ne[1], (long long) wb->ne[1]);
+        return j - node_idx;
+    }
+    return 0;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+    return 0;
+#endif
+}
+
 // Fused routed-MoE {mul_mat_id(gate), mul_mat_id(up), GLU} via ESIMD on reordered K-quant
 // slices: replaces five launches (2x q8_1 quant + 2x mmvq_id + glu) with one launch.
 static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
@@ -7732,6 +7828,14 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
             if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
                 i += 2;
                 continue;
+            }
+
+            if (node->op == GGML_OP_MUL_MAT) {
+                const int sibling_skip = ggml_sycl_mul_mat_sibling_fused(*sycl_ctx, cgraph, i);
+                if (sibling_skip > 0) {
+                    i += sibling_skip;
+                    continue;
+                }
             }
 
             if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {

@@ -2065,6 +2065,73 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
     }
 }
 
+template <ggml_type T>
+static void dequantize_mul_mat_vec_sibling_reorder_esimd(
+        const void * vx_a, float * dst_a, const int nrows_a,
+        const void * vx_b, float * dst_b, const int nrows_b,
+        const float * y, const int ncols, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    const int num_blocks_per_row = ncols / QK_K;
+    const int ng_a = (nrows_a + 1) / 2;
+    const int ng_b = (nrows_b + 1) / 2;
+    const int workgroups = ng_a + ng_b;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) workgroups * GGML_SYCL_DMMV_ESIMD_WG_SIZE),
+                              sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                using traits = ggml_sycl_esimd::esimd_reorder_q_traits<T>;
+                const int g = it.get_group(0);
+                if (g < ng_a) {
+                    const size_t nb = (size_t) nrows_a * num_blocks_per_row;
+                    const auto   p  = traits::make_ptrs(vx_a, nb);
+                    dequantize_mul_mat_vec_reorder_esimd_rows<T>(
+                        esimd_dmmv_row_pair_policy{ vx_a, dst_a }, y, num_blocks_per_row, nrows_a, p, p, lmem, it, g,
+                        0);
+                } else {
+                    const size_t nb = (size_t) nrows_b * num_blocks_per_row;
+                    const auto   p  = traits::make_ptrs(vx_b, nb);
+                    dequantize_mul_mat_vec_reorder_esimd_rows<T>(
+                        esimd_dmmv_row_pair_policy{ vx_b, dst_b }, y, num_blocks_per_row, nrows_b, p, p, lmem, it,
+                        g - ng_a, 0);
+                }
+            });
+    });
+}
+
+bool ggml_sycl_dequantize_mul_mat_vec_sibling_reorder_esimd(
+        enum ggml_type src0_type, const void * vx_a, float * dst_a, int nrows_a,
+        const void * vx_b, float * dst_b, int nrows_b, const float * y, int ncols, dpct::queue_ptr stream) {
+    if (ncols % QK_K != 0 || ((uintptr_t) vx_a % 16) != 0 || ((uintptr_t) vx_b % 16) != 0) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q2_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q3_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q4_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q5_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q6_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
 #endif // GGML_SYCL_DMMV_HAS_ESIMD
 
 template <typename block_t, float (*dequantize_fn)(const block_t *, int)>

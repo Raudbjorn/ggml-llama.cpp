@@ -50,4 +50,10 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(
     size_t expert_weight_stride, size_t dst_row_stride, size_t src1_row_stride, size_t ids_token_stride,
     size_t dst_token_stride, size_t src1_token_stride, dpct::queue_ptr stream);
 
+// Fused sibling dense mat-vec on two same-type reordered K-quant weights sharing one F32 activation
+// column (e.g. wqkv + wqkv_gate in GDN layers, or k + v projections).
+bool ggml_sycl_dequantize_mul_mat_vec_sibling_reorder_esimd(
+    enum ggml_type src0_type, const void * vx_a, float * dst_a, int nrows_a,
+    const void * vx_b, float * dst_b, int nrows_b, const float * y, int ncols, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_DMMV_HPP
