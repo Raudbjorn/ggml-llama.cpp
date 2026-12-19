@@ -56,13 +56,10 @@ namespace syclexp = sycl::ext::oneapi::experimental;
 #define GGML_COMMON_IMPL_SYCL
 #define SYCL_FLASH_ATTN //remove it to disable FLASH_ATTENTION in building.
 #define SYCL_FAST_FP16  //don't change. remove it will break fattn-tile.hpp building
-// GGML_SYCL_FA_ALL_QUANTS: default OFF. Defining this enables the
-// full mixed-K flash_attn_ext_vec<...,42/43,44,...> dispatch matrix
-// (see ASSUMPTIONS.md:553-583 and RALPH_TASKS.md:1237-1251).
-// Leave commented to keep the restricted default dispatch set in
-// fattn.cpp. To re-enable the full mixed-K FA matrix, uncomment the
-// line below.
-//#define GGML_SYCL_FA_ALL_QUANTS
+// GGML_SYCL_FA_ALL_QUANTS: default OFF. Enable it with the CMake option
+// -DGGML_SYCL_FA_ALL_QUANTS=ON, which both defines the macro and compiles
+// the full template-instances/fattn-vec*.cpp matrix. Defining the macro
+// alone leaves the mixed-type instances unbuilt (link errors).
 
 /* suppress warning spam */
 #pragma clang diagnostic push

@@ -1099,7 +1099,7 @@ Pass these via `CXXFLAGS` or add a one-off `#define` to enable a flag on the spo
 | DEBUG_SYCL_POOL | Enable device memory pool logging on teardown. Useful for profiling allocations. |
 | DEBUG_SYCL_MALLOC | Enable verbose per-call logging of device pool alloc/free operations. |
 | GGML_SYCL_SUPPORT_VMM | Support to building with VMM code. Defined automatically when the compiler provides `SYCL_EXT_ONEAPI_VIRTUAL_MEM`. |
-| GGML_SYCL_FA_ALL_QUANTS | Off by default (commented out in `ggml/src/ggml-sycl/common.hpp`). Widens flash-attention type coverage: mixed K/V types and q4_1/q5_0/q5_1 K/V. Without it, K/V types must match (except the turbo pairs in the [Arc flash-attention section](#intel-arc-a770--dg2-flash-attention-kv-cache)) and only f32/f16/bf16, q4_0, q8_0 and turbo K are accepted. |
+| GGML_SYCL_FA_ALL_QUANTS | Off by default; enable with the CMake option `-DGGML_SYCL_FA_ALL_QUANTS=ON` (it also compiles the full VEC instance matrix; defining the macro alone fails to link). Widens flash-attention type coverage: mixed K/V types and q4_1/q5_0/q5_1 K/V. Without it, K/V types must match (except the turbo pairs in the [Arc flash-attention section](#intel-arc-a770--dg2-flash-attention-kv-cache)) and only f32/f16/bf16, q4_0, q8_0 and turbo K are accepted. |
 
 ## Design Rule
 
