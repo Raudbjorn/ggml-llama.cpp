@@ -19,6 +19,56 @@ expect the oneAPI environment to be sourced first.
 | `turbo-quality-gate.sh` | Pre-push TurboQuant correctness, perplexity, and context-scaling gate. Strict mode rejects skips, XFAILs, and XPASSes. |
 | `bench-smem-m5.sh` | Apple M5 Max experiment comparing shared-memory pre-dequantization with a baseline at multiple context depths. It is not an A770 runner. |
 
+### A770 dispatch comparisons
+
+Use a clean Release JIT build of the checked-out revision with FP16, SYCL
+graphs and large-GRF variants enabled and oneDNN disabled. Source oneAPI.
+Check that Level Zero device 0 is the A770 on renderD128, stop any resident
+server for the run, and restore its prior state afterwards. Leave the xe
+copy-engine workaround in place. Use a fresh output directory per run.
+The comparison defaults to `SYCL_CACHE_PERSISTENT=1`. If device image
+lookup crashes in libsycl, rerun the whole comparison with
+`SYCL_CACHE_PERSISTENT=0`. Keep that setting fixed across arms.
+
+```bash
+python3 scripts/bench-a770-fork-unique.py --campaign compare \
+  --experiment fa --depths 8192 --bin-dir build-a770/bin \
+  --model "$DENSE" --out-dir results/dense-fa
+python3 scripts/bench-a770-fork-unique.py --campaign compare \
+  --experiment wg --depths 16384,32768,65536 --bin-dir build-a770/bin \
+  --model "$MOE" --fit-target 3072 --fit-ctx 131072 --out-dir results/moe-wg
+```
+
+| Experiment | Timed work | Comparison |
+|---|---|---|
+| `fa` | pp512 at depth >= 512 | Serial oneMKL, parallel oneMKL, native TILE |
+| `accumulate`, `combine` | pp512 at depth >= 512 | Serial oneMKL vs direct accumulation or combined normalization |
+| `grf` | pp512 at depth 0 | Multi-row TILE with 128 or 256 GRF |
+| `graph`, `ffn` | tg128 | Eager vs replay, or Q4_K MMVQ vs ESIMD-first gate/up |
+| `n4`, `n8`, `unshared` | pp4 or pp8 | Q4_K row count or N=8 weight reuse |
+| `moe2`, `moe4`, `moe8` | pp2, pp4 or pp8 | MoE stock vs batched MMVQ |
+| `mmid` | pp512 | Device vs host expert scheduling |
+| `wg` | tg64 | Explicit work-group caps 16, 24 and 32 |
+| `kv` | tg512 | Quants-first Q8, canonical Q8 and Q8/Turbo3 |
+| `turbo3` | tg512 | Scalar vs four-value V unpack with Q8/Turbo3 |
+
+Each arm starts with a separate untimed dispatch check. Six measured rounds
+rotate the process order. Each process runs one warmup and one timed shape
+with dynamic expert caching off. Graphs are off except for the replay arm.
+The fit arguments select an owned host copy and a minimum context. Verify
+that the chosen model supports the context and inspect the emitted layer
+count and tensor overrides. Fitted diagnostics record SYCL allocations
+in `sycl_tracked_peak_mib`. The tracker excludes other VRAM users.
+Prefix fill is excluded from the reported rate.
+Small prompts measure verification widths only. Use accepted output and
+elapsed request time to evaluate drafting.
+
+Inspect each launch JSON for stderr, the measured row and process wall time.
+`compare.json` reports throughput and paired percent changes with 95% Student
+t half-widths. A missing route, failed launch, mismatched build or placement,
+busy render node or changed fault log invalidates the run. Start again in
+a new directory after investigating. Keep raw provenance local until reviewed.
+
 ### MMVQ geometry sweep
 
 Source oneAPI, then run all phases with content-addressed build and result
@@ -88,6 +138,7 @@ are required so discarding sample 0 leaves two values for a Student-t interval.
 | `tool_bench.sh` | Shell entry point/wrapper for the benchmark tool workflow. |
 | `server-bench.py` | Measures throughput of a running OpenAI-compatible `llama-server` and writes console summaries and plots. |
 | `perf/bench_spec.py` | A770 SYCL speculative-decoding and KV-type HTTP benchmark harness. Launches `llama-server`, executes fixed prompts, and records request/server evidence. `MODE=ab` runs a paired A/B of two server builds (ABBA launches, sole-tenancy gate, paired 95% CIs). |
+| `perf/bench_spec_speed.py` | Explicit qualified stochastic experiment using the existing HTTP, tenancy, fault, and process-ownership helpers. Requires a frozen four-model manifest and independent distribution/route qualification; paired-block max-t analysis preserves within-launch correlations. Offline tests: `python3 -m unittest scripts.test_bench_spec_speed`. |
 | `perf/prompts.jsonl` | Normal prompt fixture for speculative-decoding comparisons. |
 | `perf/prompts_adversarial.jsonl` | Adversarial prompt fixture for proving the ngram-mod hard-off mechanism. |
 | `perf/FINDINGS.md` | Preserved interpretation and reproduction commands for the speculative-decoding experiments. |

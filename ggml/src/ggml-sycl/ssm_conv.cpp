@@ -386,6 +386,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         (concat->flags & GGML_TENSOR_FLAG_OUTPUT) || concat->ne[3] != 1 || !ggml_is_contiguous(concat)) {
         return false;
     }
+
     const ggml_tensor * state = concat->src[0];
     const ggml_tensor * xt    = concat->src[1];
     if (state->type != GGML_TYPE_F32 || xt->type != GGML_TYPE_F32 || !conv_window_f32_strides(state) ||
@@ -625,8 +626,6 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
     const int d_inner = m.concat->ne[1];
     const int n_t     = xt->ne[0];
     const int n_s     = m.concat->ne[2];
-
-    GGML_SYCL_DEBUG("ssm_conv_window: fused d_inner=%d n_t=%d n_s=%d slots=%d\n", d_inner, n_t, n_s, m.n_slots);
 
     GGML_ASSERT(m.conv->ne[0] == d_inner && m.conv->ne[1] == n_t && m.conv->ne[2] == n_s);
 

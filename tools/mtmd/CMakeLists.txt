@@ -17,22 +17,34 @@ endif()
 
 find_package(Threads REQUIRED)
 
+set(MTMD_CORE_SOURCES
+    mtmd.cpp
+    mtmd-audio.cpp
+    mtmd-image.cpp
+    mtmd.h
+    mtmd-internal.h
+    mtmd-helper.cpp
+    mtmd-helper-gen.cpp
+    mtmd-helper-common.h
+    mtmd-helper.h
+    mtmd-model.cpp
+    mtmd-subcontext.cpp
+    mtmd-graph.cpp
+    mtmd-subcontext.h
+    mtmd-impl.h
+    mtmd-model.h
+    mtmd-graph.h
+)
+
+if (MTMD_VIDEO_ENABLED)
+    list(APPEND MTMD_CORE_SOURCES mtmd-helper-video-ffmpeg.cpp)
+endif()
+
 add_library(mtmd
-            mtmd.cpp
-            mtmd-audio.cpp
-            mtmd-image.cpp
-            mtmd.h
-            mtmd-internal.h
-            mtmd-helper.cpp
-            mtmd-helper-gen.cpp
-            mtmd-helper-common.h
-            mtmd-helper.h
-            clip.cpp
-            clip.h
-            clip-impl.h
-            clip-model.h
-            clip-graph.h
+            ${MTMD_CORE_SOURCES}
             models/models.h
+            models/chatterbox-gen.cpp
+            models/chatterbox-spkenc.cpp
             models/cogvlm.cpp
             models/conformer.cpp
             models/deepseek4v.cpp
@@ -47,49 +59,85 @@ add_library(mtmd
             models/granite-speech.cpp
             models/granite4-vision.cpp
             models/hunyuanvl.cpp
+            models/hy-v4.cpp
+            models/inkling2v.cpp
             models/internvl.cpp
             models/kimivl.cpp
             models/kimik25.cpp
             models/nemotron-v2-vl.cpp
+            models/nemotron-omni.cpp
+            models/nemotron-transcribe.cpp
             models/muse-glimmer.cpp
+            models/muse-spark-audio.cpp
+            models/vibevoice-asr.cpp
             models/llama4.cpp
             models/llava.cpp
             models/minicpmv.cpp
             models/paddleocr.cpp
             models/pixtral.cpp
             models/qwen2vl.cpp
+            models/sensenova-u1.cpp
             models/minimax-m3.cpp
             models/qwen3vl.cpp
+            models/magevl.cpp
+            models/lfm3vl.cpp
+            models/lfm3a.cpp
+            models/lfm3a-gen.cpp
             models/ling3vl.cpp
             models/mimovl.cpp
             models/qwen3a.cpp
             models/mimo-audio.cpp
             models/qwen3tts-spkenc.cpp
             models/qwen3tts-gen.cpp
+            models/drama3-gen.cpp
+            models/fish-s2-gen.cpp
+            models/fish-s2-spkenc.cpp
+            models/zonos3-gen.cpp
+            models/yue2-gen.cpp
+            models/voxcpm2-gen.cpp
+            models/voxcpm2-spkenc.cpp
+            models/snake-vae.cpp
+            models/music3-gen.cpp
+            models/zonos3-spkenc.cpp
             models/pockettts-seanet.cpp
             models/pockettts-spkenc.cpp
             models/pockettts-gen.cpp
+            models/moshi.cpp
+            models/soprano.cpp
+            models/kokoro.cpp
+            models/tiny-voca.cpp
             models/step3vl.cpp
             models/siglip.cpp
             models/whisper-enc.cpp
+            models/voxtral-rt.cpp
             models/deepseekocr.cpp
             models/deepseekocr2.cpp
             models/mobilenetv5.cpp
             models/youtuvl.cpp
             models/yasa2.cpp
             models/parakeet.cpp
+            models/cohere-asr-v2.cpp
             )
 
 set_target_properties(mtmd PROPERTIES
     VERSION ${LLAMA_VERSION_BASE}
     SOVERSION ${LLAMA_VERSION_MAJOR}
     MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
+    UNITY_BUILD ON
+    UNITY_BUILD_BATCH_SIZE 16
 )
 
+# exclude non-model sources from unity build
+set_source_files_properties(${MTMD_CORE_SOURCES}
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
 target_link_libraries     (mtmd PUBLIC ggml llama)
-target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
 target_include_directories(mtmd PUBLIC  .)
 target_compile_features   (mtmd PRIVATE cxx_std_17)
+
+# for M_PI, set here because a unity batch can include <cmath> before the source that needs it
+target_compile_definitions(mtmd PRIVATE _USE_MATH_DEFINES)
 
 if (MTMD_VIDEO_ENABLED)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
@@ -124,7 +172,7 @@ set_target_properties(mtmd
 install(TARGETS mtmd LIBRARY PUBLIC_HEADER)
 
 if (NOT MSVC)
-    # for stb_image.h and miniaudio.h
+    # for miniaudio.h
     target_compile_options(mtmd PRIVATE -Wno-cast-qual)
 endif()
 
@@ -174,11 +222,8 @@ if (LLAMA_BUILD_TOOLS)
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
     # mtmd-debug tool
-    # debug/mtmd-debug.cpp is pruned in some fork builds; only define the tool when present
-    if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/debug/mtmd-debug.cpp)
-        add_executable(llama-mtmd-debug debug/mtmd-debug.cpp)
-        set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)
-        target_link_libraries(llama-mtmd-debug PRIVATE llama-common mtmd Threads::Threads)
-        target_compile_features(llama-mtmd-debug PRIVATE cxx_std_17)
-    endif()
+    add_executable(llama-mtmd-debug debug/mtmd-debug.cpp)
+    set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)
+    target_link_libraries(llama-mtmd-debug PRIVATE llama-common mtmd Threads::Threads)
+    target_compile_features(llama-mtmd-debug PRIVATE cxx_std_17)
 endif()

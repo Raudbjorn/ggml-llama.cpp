@@ -49,6 +49,10 @@ against `origin/master`), plus any area to focus on. If missing, stop and ask.
 - Commit text: ASCII, an `Assisted-by:` trailer, no `owner/repo#N` or upstream PR URLs (AI
   `Co-Authored-By:` lines are accepted on this fork).
 - Tests: does a test cover the change, and could it pass without the code path running?
+- Read the relevant lessons in `docs/development/agent-evidence-2026-10-09.md`: check sampler
+  proposal laws and atomic RNG commits, memory/graph lifetime transitions, and installed SDK
+  consumers. Distinguish llama file-type IDs from serialized ggml tensor-type IDs. Agent/config
+  reviews also check roster parity, untracked files, generated-tree closure and actual discovery.
 
 ## Method
 

@@ -62,9 +62,10 @@ struct batch_builder {
             llama_seq_id n_seq_max = 4,
             uint32_t n_pos_per_embd = 1,
             llama_token n_vocab = 0,
-            uint32_t n_embd_inp_enc = 0)
+            uint32_t n_embd_inp_enc = 0,
+            uint32_t n_embd_state = 0)
         : n_embd(n_embd),
-          b(/*n_tokens_max*/ 64, n_embd, n_embd_inp_enc > 0 ? n_embd_inp_enc : n_embd, n_seq_max, mem, n_vocab, n_pos_per_embd) {}
+          b(/*n_tokens_max*/ 64, n_embd, n_embd_inp_enc > 0 ? n_embd_inp_enc : n_embd, n_seq_max, mem, n_vocab, n_pos_per_embd, n_embd_state) {}
 
     // one embedding row for batch index i, values 100*i + k so ubatch contents can be traced back
     std::vector<float> row(int32_t i, uint32_t width) const {
@@ -723,6 +724,81 @@ static void test_split(testing & t) {
     });
 }
 
+static void test_spans(testing & t) {
+    llama_vocab vocab;
+
+    t.test("spans_types_and_ranges", [&](testing & t) {
+        batch_builder bb;
+        const int32_t spans[] = { 5, 5, 2, 2, 2, 0, 9 };
+        for (int i = 0; i < 7; ++i) {
+            t.assert_true(bb.b.set_span(bb.add(i, {0}, true), spans[i]));
+        }
+        t.assert_true(bb.b.set_span_type(2, 4));
+        t.assert_true(bb.b.set_attn_scope(6, 3));
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true(ba.has_spans());
+
+        const llama_ubatch ub = ba.split_simple(8);
+        const auto res = llama_ubatch_get_spans(ub);
+        t.assert_equal(3u, (uint32_t) res.size());
+
+        const int32_t expected[3][4] = { { 5, 0, 0, 2 }, { 2, 4, 2, 5 }, { 9, 0, 6, 7 } }; // id, type, start, end
+        for (size_t i = 0; i < res.size(); ++i) {
+            t.assert_equal(expected[i][0], res[i].id);
+            t.assert_equal(expected[i][1], res[i].type);
+            t.assert_equal(expected[i][2], res[i].start);
+            t.assert_equal(expected[i][3], res[i].end);
+        }
+        t.assert_equal(0, ub.attn_scope[0]);
+        t.assert_equal(3, ub.attn_scope[6]);
+    });
+
+    t.test("no_span", [&](testing & t) {
+        batch_builder bb;
+        bb.add(0, {0}, true);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        t.assert_true(!ba.has_spans());
+
+        const llama_ubatch ub = ba.split_simple(8);
+        t.assert_true(ub.span == nullptr && ub.attn_scope == nullptr);
+        t.assert_true(llama_ubatch_get_spans(ub).empty());
+    });
+
+    t.test("rejects_span_in_two_runs", [&](testing & t) {
+        batch_builder bb;
+        const int32_t spans[] = { 1, 2, 1 };
+        for (int i = 0; i < 3; ++i) {
+            bb.b.set_span(bb.add(i, {0}, true), spans[i]);
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(!ba.init(bb.b, vocab, false));
+    });
+
+    t.test("rejects_span_over_two_sequences", [&](testing & t) {
+        batch_builder bb;
+        bb.b.set_span(bb.add(0, {0}, true), 1);
+        bb.b.set_span(bb.add(0, {1}, true), 1);
+
+        llama_batch_allocr ba(1);
+        t.assert_true(!ba.init(bb.b, vocab, false));
+    });
+
+    t.test("rejects_invalid_args", [&](testing & t) {
+        batch_builder bb;
+        const int32_t idx = bb.add(0, {0}, true);
+        t.assert_true(!bb.b.set_span(idx + 1, 1));
+        t.assert_true(!bb.b.set_span(idx, -1));
+        t.assert_true(!bb.b.set_span_type(0, 0));
+        t.assert_true(!bb.b.set_span_type(1, 5));
+        t.assert_true(!bb.b.set_attn_scope(idx, -1));
+    });
+}
+
 static void test_keep_tail(testing & t) {
     llama_vocab vocab;
 
@@ -910,7 +986,7 @@ static void test_mrope(testing & t) {
         auto try_pos = [&](llama_pos p0) {
             batch_builder bb(n_embd, &mem, 4, n_pos);
 
-            const llama_pos pos[n_pos] = { p0, 1, 1, 0 };
+            const llama_pos pos[] = { p0, 1, 1, 0 };
             bb.add_embd(pos, {0}, true);
 
             return ba.init(bb.b, vocab, false);
@@ -978,7 +1054,9 @@ static void test_compat(testing & t) {
         mem.ranges[0] = {0, 9};
 
         llama_token token[3] = { 5, 6, 7 };
-        llama_batch lb = llama_batch_get_one(token, 3);
+        llama_batch lb = {};
+        lb.n_tokens = 3;
+        lb.token    = token;
 
         batch_builder bb(2, &mem, 4, 1, /*n_vocab*/ 100);
         llama_batch_compat::init(bb.b, lb);
@@ -999,7 +1077,9 @@ static void test_compat(testing & t) {
 
     t.test("auto_pos_starts_at_zero_without_memory", [&](testing & t) {
         llama_token token[2] = { 5, 6 };
-        llama_batch lb = llama_batch_get_one(token, 2);
+        llama_batch lb = {};
+        lb.n_tokens = 2;
+        lb.token    = token;
 
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
         llama_batch_compat::init(bb.b, lb);
@@ -1132,7 +1212,7 @@ static void test_compat(testing & t) {
 }
 
 static void test_mtp_embd_width(testing & t) {
-    t.test("mtp_uses_n_embd_out", [&](testing & t) {
+    t.test("mtp_keeps_n_embd_inp_and_takes_state_at_n_embd_out", [&](testing & t) {
         llama_hparams hparams = {};
         hparams.n_embd             = 64;
         hparams.n_deepstack_layers = 2;   // makes n_embd_inp() = 64 + 64*2 = 192
@@ -1141,16 +1221,22 @@ static void test_mtp_embd_width(testing & t) {
         t.assert_equal("default context uses n_embd_inp (deepstack-aware)",
                 (size_t) 192, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_DEFAULT, LLM_ARCH_LLAMA, hparams));
 
-        t.assert_equal("MTP context uses n_embd_out instead (target-model hidden state width)",
-                (size_t) 96, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_LLAMA, hparams));
+        t.assert_equal("MTP context keeps n_embd_inp for the token embeddings",
+                (size_t) 192, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_LLAMA, hparams));
+
+        t.assert_equal("MTP context takes the target hidden state at n_embd_out",
+                (size_t) 96, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, hparams));
+
+        t.assert_equal("default context takes no state",
+                (size_t) 0, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_DEFAULT, hparams));
     });
 
-    t.test("mtp_falls_back_to_n_embd_when_no_override", [&](testing & t) {
+    t.test("mtp_state_falls_back_to_n_embd_when_no_override", [&](testing & t) {
         llama_hparams hparams = {};
         hparams.n_embd = 64; // no deepstack, no n_embd_out_impl override
 
-        t.assert_equal((size_t) 64, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_DEFAULT, LLM_ARCH_LLAMA, hparams));
         t.assert_equal((size_t) 64, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_LLAMA, hparams));
+        t.assert_equal((size_t) 64, llama_batch_ext_select_n_embd_state(LLAMA_CONTEXT_TYPE_MTP, hparams));
     });
 
     t.test("dflash_uses_n_embd_inp_enc", [&](testing & t) {
@@ -1165,8 +1251,8 @@ static void test_mtp_embd_width(testing & t) {
         t.assert_equal("other archs ignore n_embd_inp_enc",
                 (size_t) 64, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_DEFAULT, LLM_ARCH_LLAMA, hparams));
 
-        t.assert_equal("MTP takes precedence over DFlash",
-                (size_t) 96, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_DFLASH, hparams));
+        t.assert_equal("MTP context does not change the DFlash input width",
+                (size_t) 128, llama_batch_ext_select_n_embd_inp(LLAMA_CONTEXT_TYPE_MTP, LLM_ARCH_DFLASH, hparams));
     });
 }
 
@@ -1212,6 +1298,31 @@ static void test_remove_last(testing & t) {
         t.assert_equal("one row left", (size_t) 2, bb.b.embd.size());
         t.assert_equal("entry 0 value 0", bb.row(0, 2)[0], bb.b.embd[bb.b.tokens[0].embd_off]);
     });
+
+    t.test("out_of_order_state", [&](testing & t) {
+        llama_vocab vocab;
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10, 0, /*n_embd_state*/ 2);
+        auto & b = bb.b;
+
+        const int32_t i0 = bb.add_tok(1, 0, 0, false);
+        const int32_t i1 = bb.add_tok(2, 1, 0, true);
+        const auto r0 = bb.row(i0, 2);
+        const auto r1 = bb.row(i1, 2);
+        t.assert_true("set entry 1 first", b.set_token_state(i1, { r1.data(), 1, 2 }));
+        t.assert_true("set entry 0 second", b.set_token_state(i0, { r0.data(), 1, 2 }));
+
+        llama_batch_allocr ba(1);
+        t.assert_true("initialize", ba.init(b, vocab, false));
+        llama_ubatch ub = ba.split_simple(2);
+        t.assert_equal("entry 0 state", r0[0], ub.embd_state[0]);
+        t.assert_equal("entry 1 state", r1[0], ub.embd_state[2]);
+
+        t.assert_true("remove entry 1", llama_batch_ext_remove_last(&b));
+        t.assert_equal("one state row left", (size_t) 2, b.state.size());
+        t.assert_equal("entry 0 state moved to the front", (size_t) 0, b.tokens[0].state_off);
+        t.assert_equal("entry 0 state value 0", r0[0], b.state[b.tokens[0].state_off + 0]);
+        t.assert_equal("entry 0 state value 1", r0[1], b.state[b.tokens[0].state_off + 1]);
+    });
 }
 
 int main(int argc, char ** argv) {
@@ -1234,6 +1345,7 @@ int main(int argc, char ** argv) {
     t.test("mixed",          test_mixed);
     t.test("compat",         test_compat);
     t.test("split",          test_split);
+    t.test("spans",          test_spans);
     t.test("keep_tail",      test_keep_tail);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);

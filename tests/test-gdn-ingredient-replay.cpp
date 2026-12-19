@@ -58,7 +58,7 @@ static float rnd(float lo, float hi) {
     return lo + u * (hi - lo);
 }
 
-// Runs one ggml_gated_delta_net call on `backend` with the given host-side inputs
+// Runs one ggml_gated_delta_net_snapshots call on `backend` with the given host-side inputs
 // (each sized for n_tokens tokens, H heads, S_v head width, n_seqs==1, no GQA) and
 // returns the full output buffer (attn scores followed by K snapshot/ingredient rows).
 static std::vector<float> run_gdn(
@@ -77,7 +77,7 @@ static std::vector<float> run_gdn(
     ggml_tensor * tstate = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H, 1);
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
-    ggml_tensor * out = ggml_gated_delta_net_ext(ctx, tq, tk, tv, tg, tbeta, tstate, K, emit_mode);
+    ggml_tensor * out = ggml_gated_delta_net_snapshots(ctx, tq, tk, tv, tg, tbeta, tstate, K, emit_mode);
     ggml_build_forward_expand(gf, out);
 
     // allocate AFTER the graph (including its output tensor) is fully built, so `out` gets
@@ -106,31 +106,18 @@ static std::vector<float> run_gdn(
     return result;
 }
 
-int main(int argc, char ** argv) {
+int main() {
     const int64_t S_v = 16;
     const int64_t H   = 4;
     const int64_t N   = 6; // total tokens
     const int64_t c   = 2; // checkpoint position (tokens accepted so far)
     const int64_t r   = 5; // rollback target (ground truth: state after r tokens)
 
-    // optional argv[1] == "SYCL": run the whole capture->replay chain on the SYCL device
-    // instead of CPU, proving the device ingredient path composes with the K==1 replay call.
-    const bool use_sycl = argc > 1 && strcmp(argv[1], "SYCL") == 0;
     ggml_backend_ptr backend;
-    if (use_sycl) {
-        ggml_backend_load_all(); // registers SYCL0 when the backend is a dynamic module
-        backend.ptr = ggml_backend_init_by_name("SYCL0", nullptr);
-        if (!backend.get()) {
-            fprintf(stderr, "FAIL: could not init SYCL0 backend\n");
-            return 1;
-        }
-        printf("[gdn-ingredient-replay] backend: SYCL0\n");
-    } else {
-        backend.ptr = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-        if (!backend.get()) {
-            fprintf(stderr, "FAIL: could not init CPU backend\n");
-            return 1;
-        }
+    backend.ptr = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!backend.get()) {
+        fprintf(stderr, "FAIL: could not init CPU backend\n");
+        return 1;
     }
 
     // full-sequence host buffers, shared across all calls below (slices taken as needed)

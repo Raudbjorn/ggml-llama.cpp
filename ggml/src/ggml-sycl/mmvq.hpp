@@ -15,6 +15,12 @@
 
 #include "common.hpp"
 
+// q5_K multi-column MMVQ shares weights across columns, pairs rows and fuses gate/up in the reorder
+// layout: faster on Xe2 (BMG), so untested archs keep the per-column kernel
+inline bool ggml_sycl_q5_k_mmvq_reuse(int device) {
+    const gpu_arch arch = ggml_sycl_info().devices[device].hw_info.arch;
+    return arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31;
+}
 
 void ggml_sycl_op_mul_mat_vec_q(
     ggml_backend_sycl_context & ctx,
@@ -29,6 +35,14 @@ void ggml_sycl_op_mul_mat_vec_q(
 // launching GPU work; callers must check tensor shapes and layouts separately.
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 
+// Token strides are in bytes. The expert cache dispatches one token.
+struct ggml_sycl_moe_batch {
+    int    n_tokens = 1;
+    size_t src1_stride = 0;
+    size_t dst_stride = 0;
+    size_t ids_stride = 0;
+};
+
 // Requires standard (non-reorder) block layout for src0.
 // Returns false if src0_type isn't handled; caller should fall back.
 bool ggml_sycl_mul_mat_vec_q_id(
@@ -40,14 +54,11 @@ bool ggml_sycl_mul_mat_vec_q_id(
     int                ncols,
     int                nrows,
     int                n_experts_used,
-    int                n_tokens,
     size_t             expert_weight_stride, // bytes between experts in vx_base
-    size_t             dst_row_stride,       // bytes between dst rows (nb1)
-    size_t             dst_token_stride,     // bytes between dst tokens (nb2)
+    size_t             dst_row_stride,       // bytes between dst rows
     size_t             src1_row_stride,      // 0 = shared src1, else per-expert stride in bytes
-    size_t             src1_token_stride,    // bytes between tokens in quantized vy
-    size_t             ids_token_stride,     // bytes between tokens in ids_dev (ids->nb[1])
-    dpct::queue_ptr    stream);
+    dpct::queue_ptr    stream,
+    ggml_sycl_moe_batch batch = {});
 
 // Fused dense FFN: ffn_gate MUL_MAT + ffn_up MUL_MAT + SwiGLU in one kernel.
 // `gate` and `up` are the two weight tensors; `dst` is the GLU node, whose
@@ -58,6 +69,7 @@ bool ggml_sycl_mul_mat_vec_q_fused_swiglu(
     const ggml_tensor * gate,
     const ggml_tensor * up,
     ggml_tensor       * dst);
+
 // Reorder (SoA) variant of the fused MoE expert GEMV.
 // vx_base: each expert slice (stride expert_weight_stride == src0->nb[2]) is a self-contained reorder/SoA layout.
 // vy: src1 quantized with quantize_and_reorder_q8_1_soa (per-row SoA). Returns false if src0_type isn't handled.
@@ -70,14 +82,11 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     int                ncols,
     int                nrows,
     int                n_experts_used,
-    int                n_tokens,
     size_t             expert_weight_stride,
     size_t             dst_row_stride,
-    size_t             dst_token_stride,
     size_t             src1_row_stride,
-    size_t             src1_token_stride,
-    size_t             ids_token_stride,
-    dpct::queue_ptr    stream);
+    dpct::queue_ptr    stream,
+    ggml_sycl_moe_batch batch);
 
 // Fused dense-FFN GEMV: writes glu(gate . y, up . y) instead of the two mat-vec results.
 // vx / vgate must share shape, stride and reorder layout. Returns false if unhandled.
@@ -95,6 +104,24 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
 
+
+// Fused dense-FFN GEMV on the XMX engines for reordered weights of one type, up * act(gate) for up to
+// GGML_SYCL_XMX_GLU_MAX_COLS (at most) activation columns. Returns false if it does not apply, the caller falls back.
+// vy: src1 quantized with quantize_and_reorder_q8_1_soa.
+bool ggml_sycl_mul_mat_vec_q_glu_xmx(
+    int                device,
+    enum ggml_type     src0_type,
+    enum ggml_glu_op   glu_op,
+    const void *       vx,                   // up weights
+    const void *       vgate,                // gate weights
+    const void *       vy,
+    float *            dst,
+    int                ncols,                // K, shared by both weights
+    int                nrows,                // output rows, i.e. weight ne[1]
+    int                ncols_dst,            // activation columns
+    int                stride_col_y_bytes,   // bytes between activation columns in vy
+    int                stride_col_dst,       // floats between output columns in dst
+    dpct::queue_ptr    stream);
 
 // Fused dense-FFN GEMV + GLU over the standard (non-reorder) layout; the gate and up
 // weights may carry different block types (q5_K / iq4_xs, mixed included).
@@ -114,5 +141,7 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
     int                stride_col_y,         // block_q8_1 units between activation columns
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
+
+bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 
 #endif // GGML_SYCL_MMVQ_HPP

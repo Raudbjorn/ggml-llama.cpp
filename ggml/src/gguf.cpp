@@ -28,6 +28,25 @@
 #    define gguf_fseek fseeko
 #endif
 
+// Preserve the GGUF IDs for FP8 and turbo2 independently of the runtime ABI.
+static ggml_type gguf_type_from_id(int32_t id) {
+    switch (id) {
+        case 43: return GGML_TYPE_F8_E4M3;
+        case 51: return GGML_TYPE_TURBO2_0;
+        case 54: return GGML_TYPE_TURBO5_0;
+        default: return ggml_type(id);
+    }
+}
+
+static int32_t gguf_type_to_id(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F8_E4M3:  return 43;
+        case GGML_TYPE_TURBO2_0: return 51;
+        case GGML_TYPE_TURBO5_0: return 54;
+        default:                 return int32_t(type);
+    }
+}
+
 template <typename T>
 struct type_to_gguf_type;
 
@@ -322,24 +341,6 @@ struct gguf_reader {
         return true;
     }
 
-    bool read(enum ggml_type & dst) const {
-        int32_t tmp = -1;
-        if (!read(tmp)) {
-            return false;
-        }
-        dst = ggml_type(tmp);
-        return true;
-    }
-
-    bool read(enum gguf_type & dst) const {
-        int32_t tmp = -1;
-        if (!read(tmp)) {
-            return false;
-        }
-        dst = gguf_type(tmp);
-        return true;
-    }
-
     bool read(std::string & dst) const {
         uint64_t size = 0;
         if (!read(size)) {
@@ -555,7 +556,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
         for (int64_t i = 0; ok && i < n_kv; ++i) {
             std::string key;
-            gguf_type   type     = gguf_type(-1);
+            int32_t     type     = -1;
             bool        is_array = false;
             uint64_t    n        = 1;
 
@@ -570,6 +571,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
             if (ok && key.empty()) {
                 GGML_LOG_ERROR("%s: key %" PRIi64 " is empty\n", __func__, i);
+                ok = false;
+            }
+            if (ok && key.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: key %" PRIi64 " contains a NUL byte\n", __func__, i);
                 ok = false;
             }
             if (ok && !seen_keys.insert(key).second) {
@@ -654,6 +659,11 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 GGML_LOG_ERROR("%s: encountered bad_alloc error while reading tensor name %" PRIi64 "\n", __func__, i);
                 ok = false;
             }
+            if (ok && name.find('\0') != std::string::npos) {
+                GGML_LOG_ERROR("%s: tensor name %" PRIi64 " contains a NUL byte\n", __func__, i);
+                ok = false;
+                break;
+            }
             if (name.length() >= GGML_MAX_NAME) {
                 GGML_LOG_ERROR("%s: tensor name %" PRIi64 " is too long: %zu >= %d\n", __func__, i, name.length(), GGML_MAX_NAME);
                 ok = false;
@@ -698,24 +708,21 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
 
             // check that the total number of elements is representable
-            // checked incrementally, testing for overflow before each multiply, so this guard
-            // never itself performs (or calls ggml_nelements() to perform) an overflowing multiply
-            bool ne_overflow = false;
-            int64_t ne_total = info.t.ne[0];
-            for (uint32_t j = 1; ok && j < GGML_MAX_DIMS; ++j) {
-                if (info.t.ne[j] != 0 && ne_total != 0 && INT64_MAX/info.t.ne[j] <= ne_total) {
-                    ne_overflow = true;
+            if (ok) {
+                int64_t current_nelements = info.t.ne[0];
+                for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+                    if (info.t.ne[i] != 0 && current_nelements != 0 && INT64_MAX / info.t.ne[i] <= current_nelements) {
+                        ok = false;
+                        break;
+                    }
+                    current_nelements *= info.t.ne[i];
+                }
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: incorrect shape for a tensor '%s' may cause overflow errors: "
+                        "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is >= INT64_MAX (%" PRIi64 ")\n",
+                        __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], INT64_MAX);
                     break;
                 }
-                ne_total *= info.t.ne[j];
-            }
-
-            if (ok && ne_overflow) {
-                GGML_LOG_ERROR("%s: total number of elements in tensor '%s' with shape "
-                    "(%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") is >= %" PRIi64 "\n",
-                    __func__, info.t.name, info.t.ne[0], info.t.ne[1], info.t.ne[2], info.t.ne[3], INT64_MAX);
-                ok = false;
-                break;
             }
         }
         if (!ok) {
@@ -724,15 +731,20 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
 
         // tensor type
         {
-            ok = ok && gr.read(info.t.type);
+            int32_t type = -1;
+            ok = ok && gr.read(type);
+            if (!ok) {
+                break;
+            }
 
             // check that tensor type is within defined range
-            if (info.t.type < 0 || info.t.type >= GGML_TYPE_COUNT) {
+            if (type < 0 || type >= GGML_TYPE_COUNT) {
                 GGML_LOG_ERROR("%s: tensor '%s' has invalid ggml type %d. should be in [0, %d)\n",
-                    __func__, info.t.name, info.t.type, GGML_TYPE_COUNT);
+                    __func__, info.t.name, type, GGML_TYPE_COUNT);
                 ok = false;
                 break;
             }
+            info.t.type = gguf_type_from_id(type);
             const size_t  type_size = ggml_type_size(info.t.type);
             const int64_t blck_size = ggml_blck_size(info.t.type);
 
@@ -799,17 +811,16 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
                 gguf_free(ctx);
                 return nullptr;
             }
-            const size_t raw_size = ggml_nbytes(&ti.t);
-            // GGML_PAD does (raw_size + alignment - 1) internally; check that add can't wrap
-            // before doing it, since a wrapped (small) padded_size would pass the accumulation
-            // check below and silently under-count ctx->size for a crafted/corrupt GGUF file.
-            if (raw_size > SIZE_MAX - (ctx->alignment - 1)) {
-                GGML_LOG_ERROR("%s: tensor '%s' size overflow computing padded size (%zu + alignment %zu)\n",
-                    __func__, ti.t.name, raw_size, ctx->alignment);
+            const size_t nbytes = ggml_nbytes(&ti.t);
+            // GGML_PAD adds (alignment - 1) to nbytes. when nbytes is near
+            // SIZE_MAX this wraps to 0 and makes the check below dead.
+            if (nbytes > SIZE_MAX - (ctx->alignment - 1)) {
+                GGML_LOG_ERROR("%s: tensor '%s' size %zu overflows after padding (alignment %zu)\n",
+                    __func__, ti.t.name, nbytes, ctx->alignment);
                 gguf_free(ctx);
                 return nullptr;
             }
-            size_t padded_size = GGML_PAD(raw_size, ctx->alignment);
+            const size_t padded_size = GGML_PAD(nbytes, ctx->alignment);
             if (SIZE_MAX - ctx->size < padded_size) {
                 GGML_LOG_ERROR("%s: tensor '%s' size overflow, cannot accumulate size %zu + %zu\n",
                     __func__, ti.t.name, ctx->size, padded_size);
@@ -1464,6 +1475,7 @@ struct gguf_writer_base {
     // we bet on devirtualization
     virtual void write(int8_t val) = 0;
     virtual void write(const std::vector<int8_t> & val) = 0;
+    virtual void write(const void * data, size_t size) = 0;
     virtual void write_tensor_data(const struct gguf_tensor_info & info, size_t offset_data, size_t alignment) = 0;
 
     template <typename T>
@@ -1493,7 +1505,7 @@ struct gguf_writer_base {
     }
 
     void write(const enum ggml_type & val) {
-        write(int32_t(val));
+        write(gguf_type_to_id(val));
     }
 
     void write(const enum gguf_type & val) {
@@ -1580,21 +1592,31 @@ struct gguf_writer_buf final : public gguf_writer_base {
         written_bytes += val.size();
     }
 
+    void write(const void * data, const size_t size) override {
+        buf.insert(buf.end(), (const int8_t *) data, (const int8_t *) data + size);
+        written_bytes += size;
+    }
+
     void write_tensor_data(const struct gguf_tensor_info & info, const size_t offset_data, const size_t alignment) override {
         GGML_ASSERT(buf.size() - offset_data == info.offset);
 
         GGML_ASSERT(ggml_is_contiguous(&info.t));
-        const size_t offset = buf.size();
         const size_t nbytes = ggml_nbytes(&info.t);
 
-        buf.resize(offset + nbytes);
-        if (info.t.buffer) {
-            ggml_backend_tensor_get(&info.t, buf.data() + offset, 0, nbytes);
+        if (info.t.buffer && ggml_backend_buffer_is_host(info.t.buffer)) {
+            GGML_ASSERT(info.t.data != NULL && "tensor not allocated");
+            write(info.t.data, nbytes);
         } else {
-            GGML_ASSERT(info.t.data);
-            memcpy(buf.data() + offset, info.t.data, nbytes);
+            const size_t offset = buf.size();
+            buf.resize(offset + nbytes);
+            if (info.t.buffer) {
+                ggml_backend_tensor_get(&info.t, buf.data() + offset, 0, nbytes);
+            } else {
+                GGML_ASSERT(info.t.data);
+                memcpy(buf.data() + offset, info.t.data, nbytes);
+            }
+            written_bytes += nbytes;
         }
-        written_bytes += nbytes;
 
         pad(alignment);
     }
@@ -1625,20 +1647,33 @@ struct gguf_writer_file final : public gguf_writer_base {
         }
     }
 
+    void write(const void * data, const size_t size) override {
+        const auto ret = fwrite(data, 1, size, file);
+        written_bytes += size;
+        if (ret != size) {
+            throw std::runtime_error("unexpected fwrite number of bytes written, '" + std::to_string(ret) + "' instead of '" + std::to_string(size) + "'");
+        }
+    }
+
     void write_tensor_data(const struct gguf_tensor_info & info, const size_t offset_data, const size_t alignment) override {
         GGML_ASSERT(written_bytes - offset_data == info.offset);
 
         GGML_ASSERT(ggml_is_contiguous(&info.t));
         const size_t nbytes = ggml_nbytes(&info.t);
 
-        std::vector<int8_t> buf(nbytes);
-        if (info.t.buffer) {
-            ggml_backend_tensor_get(&info.t, buf.data(), 0, nbytes);
+        if (info.t.buffer && ggml_backend_buffer_is_host(info.t.buffer)) {
+            GGML_ASSERT(info.t.data != NULL && "tensor not allocated");
+            write(info.t.data, nbytes);
         } else {
-            GGML_ASSERT(info.t.data);
-            memcpy(buf.data(), info.t.data, nbytes);
+            std::vector<int8_t> buf(nbytes);
+            if (info.t.buffer) {
+                ggml_backend_tensor_get(&info.t, buf.data(), 0, nbytes);
+            } else {
+                GGML_ASSERT(info.t.data);
+                memcpy(buf.data(), info.t.data, nbytes);
+            }
+            write(buf);
         }
-        write(buf);
 
         pad(alignment);
     }

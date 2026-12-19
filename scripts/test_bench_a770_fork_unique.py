@@ -20,6 +20,15 @@ if SPEC is None or SPEC.loader is None:
 HARNESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HARNESS)
 
+import bench_submission
+
+GRAPH_LOG = (
+    "GGML_SYCL_GRAPH_PROFILE: graph_calls=2 replay_calls=7 gen_rerecords=0 direct_calls=1 "
+    "nodes=500 record_us=42 finalize_calls=1 finalize_us=12 update_calls=1 "
+    "update_fallbacks=0 update_us=17 submit_us=100 wait_us=3000 direct_enqueue_us=25\n"
+)
+
+
 
 def bench_result(
     pp: float | None, tg: float | None, build_commit: str | None = None
@@ -201,90 +210,131 @@ class ProductCampaignTests(unittest.TestCase):
             ],
         )
 
-    def test_parses_current_graph_profile_records(self) -> None:
-        # The current ggml-sycl.cpp emitter inserts replay_calls/gen_rerecords
-        # after graph_calls and drops prepare_us; the legacy-only regex parsed
-        # this format to an empty record list, silently blanking graph reports.
-        logs = (
-            "GGML_SYCL_GRAPH_PROFILE: graph_calls=3 replay_calls=125 "
-            "gen_rerecords=1 direct_calls=0 nodes=16384 "
-            "record_us=2000 finalize_calls=1 finalize_us=20 "
-            "update_calls=127 update_fallbacks=0 update_us=3000 submit_us=400 "
-            "wait_us=500000 direct_enqueue_us=0\n"
-        )
-        self.assertEqual(
-            HARNESS._parse_graph_profile_records(logs),
-            [
-                {
-                    "graph_calls": 3,
-                    "replay_calls": 125,
-                    "gen_rerecords": 1,
-                    "direct_calls": 0,
-                    "nodes": 16384,
-                    "record_us": 2000,
-                    "finalize_calls": 1,
-                    "finalize_us": 20,
-                    "update_calls": 127,
-                    "update_fallbacks": 0,
-                    "update_us": 3000,
-                    "submit_us": 400,
-                    "wait_us": 500000,
-                    "direct_enqueue_us": 0,
-                }
-            ],
-        )
+    def test_current_graph_profile_in_both_runners(self) -> None:
+        records = HARNESS._parse_graph_profile_records(GRAPH_LOG)
+        self.assertEqual(records, bench_submission.parse_server_log(GRAPH_LOG)["graph_profile_records"])
+        self.assertEqual(records[0]["replay_calls"], 7)
+        self.assertEqual(records[0]["gen_rerecords"], 0)
+        self.assertEqual(records[0]["replay_share"], 0.7)
+        self.assertNotIn("prepare_us", records[0])
+        empty = GRAPH_LOG.replace("calls=2", "calls=0").replace("calls=7", "calls=0").replace("calls=1", "calls=0")
+        self.assertIsNone(HARNESS._parse_graph_profile_records(empty)[0]["replay_share"])
+        self.assertEqual(HARNESS._parse_graph_profile_records(GRAPH_LOG.split("wait_us")[0]), [])
+        for arm, enabled in (("graph-on", "1"), ("graph-off", "0"), ("batch-16", "0"), ("batch-64", "0")):
+            self.assertEqual(bench_submission.arm_environment(arm, False)["GGML_SYCL_ENABLE_GRAPH"], enabled)
 
-    def test_parses_mixed_legacy_and_current_graph_profile_records(self) -> None:
-        legacy = (
-            "GGML_SYCL_GRAPH_PROFILE: graph_calls=128 direct_calls=0 nodes=16384 "
-            "prepare_us=100 record_us=2000 finalize_calls=1 finalize_us=20 "
-            "update_calls=127 update_fallbacks=0 update_us=3000 submit_us=400 "
-            "wait_us=500000 direct_enqueue_us=0\n"
-        )
-        current = (
-            "GGML_SYCL_GRAPH_PROFILE: graph_calls=2 replay_calls=126 "
-            "gen_rerecords=0 direct_calls=0 nodes=16384 "
-            "record_us=1500 finalize_calls=1 finalize_us=15 "
-            "update_calls=126 update_fallbacks=0 update_us=2500 submit_us=350 "
-            "wait_us=480000 direct_enqueue_us=0\n"
-        )
-        records = HARNESS._parse_graph_profile_records(
-            "noise before\n" + legacy + "noise between\n" + current + "noise after\n"
-        )
-        self.assertEqual(len(records), 2)
-        self.assertEqual(records[0]["prepare_us"], 100)
-        self.assertNotIn("replay_calls", records[0])
-        self.assertNotIn("gen_rerecords", records[0])
-        self.assertEqual(records[1]["replay_calls"], 126)
-        self.assertEqual(records[1]["gen_rerecords"], 0)
-        self.assertNotIn("prepare_us", records[1])
+    def test_gpu_fault_gate_handles_both_driver_orders(self) -> None:
+        for line in ("Fence expiration time out i915-0000:03:00.0", "xe: Timedout job",
+                     "xe: page fault", "fault response: unsuccessful (xe)", "i915 hung"):
+            self.assertRegex(line, HARNESS.DMESG_RE)
+        self.assertNotRegex("fixed a page fault", HARNESS.DMESG_RE)
 
-    def test_graph_replay_summary_aggregates_per_arm(self) -> None:
-        samples = {
-            "baseline": [
-                {"graph_profile_records": [
-                    {"graph_calls": 2, "replay_calls": 100, "direct_calls": 0},
-                ]},
-                {"graph_profile_records": [
-                    {"graph_calls": 1, "replay_calls": 50, "direct_calls": 3},
-                ]},
-            ],
-            "candidate": [
-                # Legacy record: no replay counter; share reads 0, not a guess.
-                {"graph_profile_records": [
-                    {"graph_calls": 128, "direct_calls": 0},
-                ]},
-            ],
-        }
-        summary = HARNESS._graph_replay_summary(samples)
-        self.assertEqual(summary["baseline"]["graph_calls"], 3)
-        self.assertEqual(summary["baseline"]["replay_calls"], 150)
-        self.assertEqual(summary["baseline"]["direct_calls"], 3)
-        self.assertAlmostEqual(summary["baseline"]["replay_share"], 150.0 / 156.0)
-        self.assertEqual(summary["candidate"]["replay_calls"], 0)
-        self.assertEqual(summary["candidate"]["replay_share"], 0.0)
-        empty = HARNESS._graph_replay_summary({"baseline": [{"graph_profile_records": []}]})
-        self.assertEqual(empty["baseline"]["replay_share"], 0.0)
+    def test_compare_rotates_fa_and_rejects_incomplete_campaigns(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "model.gguf").write_bytes(b"gguf")
+            bench = root / "llama-bench"
+            bench.touch(mode=0o755)
+            provenance = {"repository_commit": {"returncode": 0, "stdout": "a" * 40},
+                          "sycl_ls": {"returncode": 0, "stdout": "Intel Arc A770"}}
+
+            def dmesg(path):
+                # "aged": a pre-existing fault line leaves the rolling window mid-campaign.
+                path.write_text("xe: Timedout job" if failure == "fault" and calls else
+                                "xe: Timedout job" if failure == "aged" and not calls else "")
+                return 0
+
+            def simulate(argv, env, timeout_s):
+                parallel = int(env.get("GGML_SYCL_MKL_FA_PARALLEL", "0"))
+                tile = env["GGML_SYCL_ENABLE_MKL_FA"] == "0"
+                calls.append("tile" if tile else "parallel" if parallel else "serial")
+                self.assertEqual(bool(env.get("GGML_SYCL_FA_PROFILE")), len(calls) <= 3)
+                self.assertEqual(env["SYCL_CACHE_PERSISTENT"], "0" if failure == "fit" else "1")
+                row = dict(n_prompt=512, n_gen=0, n_depth=8192, devices="SYCL0", flash_attn=1, moe_cache="off",
+                           n_gpu_layers=99, tensor_buft_overrides="none", n_threads=12, build_commit="a" * 9,
+                           type_k="q8_0", type_v="q8_0", avg_ts=100 + 10 * parallel if len(calls) > 3 else 1)
+                if len(calls) == 5:
+                    if failure == "placement":
+                        row["n_gpu_layers"] = 20
+                    if failure == "revision":
+                        row["build_commit"] = "b" * 9
+                    if failure == "skipped":
+                        row["n_prompt"] = 0
+                kv_tokens = 8192 if failure == "prefix" else 8704
+                route = "TILE" if tile else "MKL"
+                log = (f"GGML_SYCL_FA_ROUTE: route={route} phase=prefill q_tokens=512 head_dim=128 gqa=4 "
+                       f"type_k=q8_0 type_v=q8_0 k_quants_first=1 v_quants_first=1 kv_tokens={kv_tokens}\n")
+                if not tile and not (failure == "unavailable" and parallel):
+                    log += (f"GGML_SYCL_MKL_FA: parallel={parallel} accumulate=0 combine_heads=0 "
+                            f"q_tokens=512 kv_tokens={kv_tokens} q_tile=2048\n")
+                if failure == "fit":
+                    self.assertEqual(bool(env.get("GGML_SYCL_MEMTRACE")), len(calls) <= 3)
+                    self.assertIn("-fitt", argv)
+                    log += "[SYCL-MEMTRACE] peak grew: allocated 345 MiB, peak  456 MiB\n"
+                    log += "[SYCL-MEMTRACE] buffer allocated 200 MiB, peak  300 MiB\n"
+                ok = not (failure == "nonzero" and len(calls) == 6)
+                return dict(ok=ok, returncode=0 if ok else 1, stdout=json.dumps([row]), stderr=log if "-v" in argv else "")
+
+            for failure in ("none", "fit", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault", "aged"):
+                out = root / failure
+                argv = [str(SCRIPT_PATH), "--campaign", "compare", "--experiment", "fa", "--bin-dir", td,
+                        "--model", str(root / "model.gguf"), "--out-dir", str(out), "--depths", "8192"]
+                environ = {}
+                if failure == "fit":
+                    argv += ["--fit-target", "3072", "--fit-ctx", "131072"]
+                    environ["SYCL_CACHE_PERSISTENT"] = "0"
+                calls = []
+                with self.subTest(failure=failure), mock.patch.object(sys, "argv", argv), \
+                     mock.patch.dict(HARNESS.os.environ, environ, clear=True), \
+                     mock.patch.object(HARNESS, "check_sole_tenancy"), \
+                     mock.patch.object(HARNESS, "_capture_command", return_value={"stdout": "/drivers/xe"}), \
+                     mock.patch.object(HARNESS, "capture_dmesg", side_effect=dmesg), \
+                     mock.patch.object(HARNESS, "collect_product_provenance", return_value=provenance), \
+                     mock.patch.object(HARNESS, "run", side_effect=simulate):
+                    rc = HARNESS.main()
+                    summary = out / "compare.json"
+                    if failure in ("none", "fit", "aged"):
+                        self.assertEqual(rc, 0)
+                        if failure == "fit":
+                            diag = json.loads((out / "d8192-serial-rep0.json").read_text())
+                            self.assertEqual(diag["sycl_tracked_peak_mib"], 456)
+                        self.assertEqual(calls[:6], ["serial", "parallel", "tile", "parallel", "tile", "serial"])
+                        self.assertEqual(len(calls), 21)
+                        cell = json.loads(summary.read_text())["cells"][0]
+                        self.assertEqual(cell["paired"]["parallel"]["n"], 6)
+                        self.assertAlmostEqual(cell["paired"]["parallel"]["pct_mean"], 10)
+                        self.assertEqual(cell["tokens_per_second"]["serial"], [100] * 6)
+                    else:
+                        self.assertEqual(rc, 1)
+                        self.assertFalse(summary.exists())
+
+    def test_compare_requires_profile_evidence(self) -> None:
+        decode = ("GGML_SYCL_FA_ROUTE: route=VEC phase=decode q_tokens=1 head_dim=128 gqa=4 "
+                  "type_k=q8_0 type_v=q8_0 k_quants_first=1 v_quants_first=1 kv_tokens=256\n")
+        tile = ("GGML_SYCL_FA_ROUTE: route=TILE phase=prefill q_tokens=512 head_dim=128 gqa=4 "
+                "type_k=q8_0 type_v=q8_0 k_quants_first=1 v_quants_first=1 kv_tokens=512\n")
+        for experiment, arm, log in (
+            ("graph", "graph", GRAPH_LOG),
+            ("grf", "large", tile + "GGML_SYCL_FA_GEOMETRY: route=TILE phase=prefill launches=3 grf=256"),
+            ("wg", "24", decode + "GGML_SYCL_FA_GEOMETRY: route=VEC phase=decode launches=3 max_wg_per_cu=24"),
+            ("kv", "quants", decode),
+            ("turbo3", "packed", decode.replace("type_v=q8_0", "type_v=turbo3") + "GGML_SYCL_TURBO3_V4: head_dim=128"),
+            ("moe4", "fused", "[SYCL] MUL_MAT_ID route=mmvq type=q4_K tokens=4 reordered=1"),
+            ("moe8", "stock", "[SYCL] MUL_MAT_ID route=host-grouped type=q4_K tokens=8"),
+            ("mmid", "device", "[SYCL] MUL_MAT_ID route=device-grouped type=q4_K tokens=512 reordered=1"),
+            ("mmid", "host", "[SYCL] MUL_MAT_ID ids_readback=64\n[SYCL] MUL_MAT_ID route=per-expert type=q4_K tokens=512"),
+            ("n4", "one", "GGML_SYCL_Q4_K_ROWS: n=4 rows=1 path=mmvq unshared=0"),
+            ("n8", "two", "GGML_SYCL_Q4_K_ROWS: n=8 rows=2 path=glu unshared=0"),
+            ("unshared", "unshared", "GGML_SYCL_Q4_K_ROWS: n=8 rows=1 path=mmvq unshared=1"),
+            ("ffn", "esimd", "GGML_SYCL_Q4_K_GLU: path=esimd\n"),
+            ("ffn", "mmvq", "GGML_SYCL_Q4_K_GLU: path=esimd\nGGML_SYCL_Q4_K_GLU: path=mmvq\n"),
+        ):
+            sample = dict(stderr=log, graph_profile_records=HARNESS._parse_graph_profile_records(log),
+                          fa_route_records=HARNESS._parse_fa_route_records(log))
+            with self.subTest(experiment=experiment):
+                self.assertTrue(HARNESS._confirmed_dispatch(experiment, arm, 0, sample))
+                other = next(name for name in HARNESS.EXPERIMENTS[experiment][2] if name != arm)
+                self.assertFalse(HARNESS._confirmed_dispatch(experiment, other, 0, sample))
 
     def test_product_argv_uses_supported_no_warmup_flag(self) -> None:
         argv = HARNESS._product_bench_argv(
@@ -477,7 +527,34 @@ class ProductCampaignTests(unittest.TestCase):
         self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 2)
         self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], 2)
 
-    def _noisy_paired_cell(self, adaptive_expansion: bool) -> dict:
+    def test_graph_replay_summary_aggregates_per_arm(self) -> None:
+        samples = {
+            "baseline": [
+                {"graph_profile_records": [
+                    {"graph_calls": 2, "replay_calls": 100, "direct_calls": 0},
+                ]},
+                {"graph_profile_records": [
+                    {"graph_calls": 1, "replay_calls": 50, "direct_calls": 3},
+                ]},
+            ],
+            "candidate": [
+                # Legacy record: no replay counter, so the share is unmeasured, not zero.
+                {"graph_profile_records": [
+                    {"graph_calls": 128, "direct_calls": 0},
+                ]},
+            ],
+        }
+        summary = HARNESS._graph_replay_summary(samples)
+        self.assertEqual(summary["baseline"]["graph_calls"], 3)
+        self.assertEqual(summary["baseline"]["replay_calls"], 150)
+        self.assertEqual(summary["baseline"]["direct_calls"], 3)
+        self.assertAlmostEqual(summary["baseline"]["replay_share"], 150.0 / 156.0)
+        self.assertEqual(summary["candidate"]["replay_calls"], 0)
+        self.assertIsNone(summary["candidate"]["replay_share"])
+        empty = HARNESS._graph_replay_summary({"baseline": [{"graph_profile_records": []}]})
+        self.assertIsNone(empty["baseline"]["replay_share"])
+
+    def _paired_cell(self, candidate_pp_ratio, adaptive_expansion: bool) -> dict:
         calls = {"baseline": 0, "candidate": 0}
 
         def fake_run(argv, env_extra, timeout_s, cwd=None):
@@ -488,10 +565,7 @@ class ProductCampaignTests(unittest.TestCase):
             base_pp = 100.0 + rep
             base_tg = 20.0 + rep
             if arm == "candidate":
-                # Alternating +12%/+8% gives a paired SD of ~2.2% (> 1.5%);
-                # tg128 stays a constant +10% (SD 0).
-                delta = 0.12 if rep % 2 else 0.08
-                return bench_result(base_pp * (1.0 + delta), base_tg * 1.10)
+                return bench_result(base_pp * candidate_pp_ratio(rep), base_tg * 1.10)
             return bench_result(base_pp, base_tg)
 
         with tempfile.TemporaryDirectory() as td, mock.patch.object(
@@ -511,63 +585,38 @@ class ProductCampaignTests(unittest.TestCase):
                 adaptive_expansion=adaptive_expansion,
             )
 
+    # Alternating +12%/+8% pp512 gives a paired SD of about 2.2% (> 1.5%); tg128 stays +10%.
+    @staticmethod
+    def _noisy_ratio(rep: int) -> float:
+        return 1.12 if rep % 2 else 1.08
+
     def test_adaptive_expansion_grows_noisy_paired_cell(self) -> None:
-        cell = self._noisy_paired_cell(adaptive_expansion=True)
+        cell = self._paired_cell(self._noisy_ratio, adaptive_expansion=True)
         self.assertTrue(cell["valid"])
         self.assertEqual(cell["repetitions"], HARNESS.ADAPTIVE_EXPANDED_REPETITIONS)
         expansion = cell["adaptive_expansion"]
         self.assertIsNotNone(expansion)
-        self.assertEqual(
-            expansion["initial_repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS
-        )
+        self.assertEqual(expansion["initial_repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
         self.assertEqual(expansion["trigger_metric"], "pp512")
-        self.assertGreater(expansion["trigger_paired_stddev_pct"], 1.5)
-        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 10)
-        self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], 10)
+        self.assertGreater(expansion["trigger_paired_stddev_pct"], HARNESS.ADAPTIVE_PAIRED_SD_THRESHOLD_PCT)
+        expanded_pairs = HARNESS.ADAPTIVE_EXPANDED_REPETITIONS - 1
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], expanded_pairs)
+        self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], expanded_pairs)
+        self.assertEqual(len(cell["samples"]["baseline"]), HARNESS.ADAPTIVE_EXPANDED_REPETITIONS)
 
     def test_adaptive_expansion_keeps_quiet_cell_at_initial_pairs(self) -> None:
-        calls = {"baseline": 0, "candidate": 0}
-
-        def fake_run(argv, env_extra, timeout_s, cwd=None):
-            del argv, timeout_s, cwd
-            arm = "candidate" if env_extra else "baseline"
-            rep = calls[arm]
-            calls[arm] += 1
-            base_pp = 100.0 + rep
-            base_tg = 20.0 + rep
-            if arm == "candidate":
-                # A constant ratio keeps the paired SD at ~0 for both metrics.
-                return bench_result(base_pp * 1.10, base_tg * 1.10)
-            return bench_result(base_pp, base_tg)
-
-        with tempfile.TemporaryDirectory() as td, mock.patch.object(
-            HARNESS, "check_sole_tenancy"
-        ), mock.patch.object(HARNESS, "run", side_effect=fake_run):
-            cell = HARNESS.run_product_cell(
-                bin_dir=Path(td),
-                model_path="model.gguf",
-                kv=("q8_0", "q8_0"),
-                depth=0,
-                baseline_env={},
-                candidate_env={"TEST_ARM": "candidate"},
-                repetitions=HARNESS.DEFAULT_PRODUCT_REPETITIONS,
-                timeout_s=5,
-                samples_dir=Path(td) / "samples",
-                cell_idx=1,
-                adaptive_expansion=True,
-            )
-
+        cell = self._paired_cell(lambda rep: 1.10, adaptive_expansion=True)
         self.assertTrue(cell["valid"])
         self.assertEqual(cell["repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
         self.assertIsNone(cell["adaptive_expansion"])
-        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 6)
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], HARNESS.DEFAULT_PRODUCT_REPETITIONS - 1)
 
     def test_adaptive_expansion_disabled_keeps_noisy_cell_at_initial_pairs(self) -> None:
-        cell = self._noisy_paired_cell(adaptive_expansion=False)
+        cell = self._paired_cell(self._noisy_ratio, adaptive_expansion=False)
         self.assertTrue(cell["valid"])
         self.assertEqual(cell["repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
         self.assertIsNone(cell["adaptive_expansion"])
-        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 6)
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], HARNESS.DEFAULT_PRODUCT_REPETITIONS - 1)
 
     def test_missing_required_row_invalidates_whole_cell(self) -> None:
         for missing_metric in ("pp512", "tg128"):
@@ -686,7 +735,7 @@ class ProductCampaignTests(unittest.TestCase):
             del argv, timeout_s, cwd
             result = bench_result(100.0, 20.0)
             result["stdout"] = prefix + result["stdout"]
-            result["stderr"] = f"TEST_ARM: {env_extra['TEST_ARM']}\n" + ("y" * 5000)
+            result["stderr"] = f"TEST_ARM: {env_extra['TEST_ARM']}\n" + ("y" * 5000) + "\n" + GRAPH_LOG
             return result
 
         with tempfile.TemporaryDirectory() as td, mock.patch.object(
@@ -709,6 +758,7 @@ class ProductCampaignTests(unittest.TestCase):
                 sample = json.loads(sample_path.read_text())
                 self.assertTrue(sample["stdout"].startswith(prefix))
                 self.assertGreater(len(sample["stderr"]), 5000)
+                self.assertEqual(sample["graph_profile_records"][0]["replay_calls"], 7)
                 self.assertEqual(sample["baseline_env"], {"TEST_ARM": "baseline"})
                 self.assertEqual(sample["candidate_env"], {"TEST_ARM": "candidate"})
 

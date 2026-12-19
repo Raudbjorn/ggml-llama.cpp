@@ -102,6 +102,8 @@ cmake --build build --config Release
 
 ### BLIS / AMD AOCL-BLAS
 
+For AOCL setup, CMake vendor selection and threading, see [AOCL.md](../backend/AOCL.md).
+
 `GGML_BLAS_VENDOR=FLAME` selects BLIS (headers found through the `blis` pkg-config module). `AOCL` and `AOCL_mt` (CMake 3.27+) select AMD AOCL-BLAS. All three build the BLIS code path of the BLAS backend (`ggml/src/ggml-blas/CMakeLists.txt`).
 
 ```bash
@@ -154,9 +156,9 @@ Launch `w64devkit.exe` and run the following commands to copy Vulkan dependencie
 ```sh
 SDK_VERSION=1.3.283.0
 cp /VulkanSDK/$SDK_VERSION/Bin/glslc.exe $W64DEVKIT_HOME/bin/
-cp /VulkanSDK/$SDK_VERSION/Lib/vulkan-1.lib $W64DEVKIT_HOME/x86_64-w64-mingw32/lib/
-cp -r /VulkanSDK/$SDK_VERSION/Include/* $W64DEVKIT_HOME/x86_64-w64-mingw32/include/
-cat > $W64DEVKIT_HOME/x86_64-w64-mingw32/lib/pkgconfig/vulkan.pc <<EOF
+cp /VulkanSDK/$SDK_VERSION/Lib/vulkan-1.lib $W64DEVKIT_HOME/lib/
+cp -r /VulkanSDK/$SDK_VERSION/Include/* $W64DEVKIT_HOME/include/
+cat > $W64DEVKIT_HOME/lib/pkgconfig/vulkan.pc <<EOF
 Name: Vulkan-Loader
 Description: Vulkan Loader
 Version: $SDK_VERSION

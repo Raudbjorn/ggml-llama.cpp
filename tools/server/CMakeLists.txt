@@ -17,6 +17,8 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-context.cpp
     server-context.h
+    server-realtime.cpp
+    server-realtime.h
     server-stream.cpp
     server-stream.h
     server-tools.cpp
@@ -25,6 +27,8 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-slot-sched.cpp
+    server-slot-sched.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -33,7 +37,8 @@ endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PUBLIC llama-common mtmd llama-schema-decision-engine ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 if (COMMAND llama_build_chat_test)
     llama_build_chat_test()
@@ -45,10 +50,16 @@ set(TARGET llama-server-impl)
 
 add_library(${TARGET}
     server.cpp
+    server-connect.cpp
+    server-connect.h
     server-http.cpp
     server-http.h
     server-models.cpp
     server-models.h
+    server-models-sched.cpp
+    server-models-sched.h
+    server-service.cpp
+    server-service.h
 )
 set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
@@ -74,9 +85,7 @@ target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
 # Register this after the server libraries exist; tests/ is configured before tools/.
 if (LLAMA_BUILD_TESTS AND NOT CMAKE_JS_VERSION)
-    llama_build_and_test("${PROJECT_SOURCE_DIR}/tests/test-server-cors-proxy-policy.cpp")
-    target_include_directories(test-server-cors-proxy-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(test-server-cors-proxy-policy PRIVATE llama-server-impl)
+    llama_build_and_test("${PROJECT_SOURCE_DIR}/tests/test-server-cors-proxy-policy.cpp" LABEL behavior LINK llama-server-impl)
     if (WIN32)
         target_link_libraries(test-server-cors-proxy-policy PRIVATE ws2_32)
     endif()

@@ -4,6 +4,14 @@
 **Depends on:** P04; P01 re-baseline evidence
 **Independent of:** P09
 
+**Calibration blocked.** The [P10 campaign](../research/kmic68-a770-pcum-ramp.md)
+could not observe the required first knot. The server sets `pos0` from
+`slot.prompt.tokens.pos_next()`. With nonempty prompts, `--depths 0` adds
+no history but drafting starts at the prompt length. Do not publish a ramp
+or run negative-mode validation until the protocol specifies a reachable
+first knot or explicitly labels an extrapolated endpoint. Neither change
+has been adopted.
+
 ## Context
 
 Every host-side drafter already has a per-token `p_min` confidence stop. P10
@@ -13,9 +21,11 @@ low-value target verification rows at deep context without replacing existing
 stops or adaptive width.
 
 The eligible scope is host-loop EAGLE3, DFlash/DFlash2, and non-chained MTP.
-Chained MTP and draft-simple have no supported host stop point. DSpark is
-explicitly excluded: its confidence-head value is not a calibrated token
-probability. DFlash/DFlash2 decode the noise block before host filtering, so P10
+Chained MTP and draft-simple remain outside this plan. Chained MTP selects
+packed token/probability rows on the host after computing the entire chain.
+Stopping there cannot save that decode. DSpark remains excluded because its
+confidence head lacks token-probability calibration.
+DFlash/DFlash2 decode the noise block before host filtering, so P10
 can reduce target verification rows there but cannot avoid that draft decode.
 
 `LLAMA_SPEC_P_CUM` selects the runtime mode. Unset disables the rule. A
@@ -29,6 +39,12 @@ constant modes, and excluded drafters, do not read the artifact.
 Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`, its
 `p_cum`, `p_cum_min`, and cumulative stop beside the existing `p_min`
 stop. P100 threshold values are not defaults for the A770.
+
+Recovery provenance: the chained host-loop observation comes from
+`strt/ggml-llama-plans/docs/plans/kmic68-10-pcum-draft-width.md` under the
+research-rescue root (SHA256
+`fd2cf9380428a6a0e6e4e0248220d47b802f58f4d3501b39124614dfffb2151d`),
+checked against the chained decode in `common_speculative_impl_draft_mtp`.
 
 ## EARS requirements
 
@@ -57,6 +73,7 @@ stop. P100 threshold values are not defaults for the A770.
    paired measurements qualify. Store `schema_version`, `drafter=draft-mtp`,
    target/draft model SHA-256 identities, backend device identities and their
    target/draft assignments, route, build identity, driver identity,
+   acceptance mode and effective target/draft sampling settings,
    and exactly three ordered `(position,threshold)` knots at 0, 4096, and 16384.
    Build identity includes hashes of the server and loaded backend libraries;
    driver identity includes kernel driver and compute-runtime versions. GPU
@@ -113,8 +130,7 @@ stop. P100 threshold values are not defaults for the A770.
 - `common/speculative.cpp:61-64` - existing one-time environment-gate pattern.
 - `common/speculative.cpp:886-1009` - EAGLE3 host loop and existing `p_min` stop.
 - `common/speculative.cpp:1415-1561` - DFlash/DFlash2 filtering and excluded DSpark boundary.
-- `common/speculative.cpp:2208-2228` - excluded chained MTP output.
-- `common/speculative.cpp:2313-2415` - non-chained MTP host loop and existing `p_min` stop.
+- `common/speculative.cpp` - `common_speculative_impl_draft_mtp` chained output and separate non-chained host loop with the existing `p_min` stop.
 - `common/speculative.cpp:2117-2121,2443-2450` - existing/adaptive cap and controller update.
 - `docs/plans/kmic68-01-bench-token-count.md` - comparable `-n 512` depth evidence.
 - `docs/plans/kmic68-04-cycle-log.md` - per-cycle probability and phase schema.
@@ -122,7 +138,7 @@ stop. P100 threshold values are not defaults for the A770.
 - `scripts/perf/verify-spec-pcum.py` - planned MTP A770 calibration and paired depth A/B.
 - `common/speculative.cpp` - planned bounded ramp-artifact loader and runtime identity validation.
 - `tests/test-speculative-pcum.cpp` - planned EAGLE3, DFlash2, DFlash, MTP, excluded-DSpark, and parser fixtures.
-- `docs/research/kmic68-a770-pcum-ramp.md` - planned MTP-keyed ramp provenance and decision record.
+- `docs/research/kmic68-a770-pcum-ramp.md` - recorded position-zero blocker and limits of offline replay.
 
 ## Verification
 
@@ -143,11 +159,14 @@ prove both confidence-head and sampler-probability changes leave P10 disabled.
 timeout 240 ctest --test-dir build-sycl -R 'test-qwen4exp-mtp|test-speculative-pcum' --output-on-failure
 ```
 
-After P01/P04, run MTP calibration at the P01 token count and depths:
+The following commands document the blocked protocol. Before running them,
+update the knot schema and fixtures to match an approved amendment. Match
+each measured knot to observed P04 starting positions. Stop before writing
+the artifact or validating if a required knot lacks paired measurements.
 
 ```bash
-timeout 3600 python3 scripts/perf/verify-spec-pcum.py --phase calibrate --ramp-output /tmp/p10-ramp.json --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl --depths 0,4096,16384 --n-predict 512 --repetitions 3 --threshold-grid 0:1:0.01 --seed 123 --spec-args='--spec-type draft-mtp --spec-draft-n-max 7' --cycle-log /tmp/p10-calibration-cycles.jsonl --report docs/research/kmic68-a770-pcum-ramp.md
-timeout 3600 python3 scripts/perf/verify-spec-pcum.py --phase validate --ramp-input /tmp/p10-ramp.json --modes=unset,-1 --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl --depths 0,4096,16384 --n-predict 512 --repetitions 3 --seed 123 --spec-args='--spec-type draft-mtp --spec-draft-n-max 7' --cycle-log /tmp/p10-validation-cycles.jsonl --report docs/research/kmic68-a770-pcum-ramp.md
+timeout 3600 python3 scripts/perf/verify-spec-pcum.py --phase calibrate --ramp-output /tmp/p10-ramp.json --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl --depths 0,4096,16384 --n-predict 512 --repetitions 3 --threshold-grid 0:1:0.01 --seed 123 --spec-args='--spec-type draft-mtp --spec-draft-n-max 7' --cycle-log /tmp/p10-calibration-cycles.jsonl --report /tmp/p10-pcum-ramp.md &&
+timeout 3600 python3 scripts/perf/verify-spec-pcum.py --phase validate --ramp-input /tmp/p10-ramp.json --modes=unset,-1 --server ./build-sycl/bin/llama-server --model target-qwen4exp.gguf --draft-model qwen4exp-mtp.gguf --prompts scripts/perf/prompts.jsonl --depths 0,4096,16384 --n-predict 512 --repetitions 3 --seed 123 --spec-args='--spec-type draft-mtp --spec-draft-n-max 7' --cycle-log /tmp/p10-validation-cycles.jsonl --report /tmp/p10-pcum-ramp.md
 ```
 
 Calibration launches use only unset/explicit constant modes and clear inherited

@@ -6,8 +6,9 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "speculative.h"
+#include "sampling.h"
 #include "../src/llama-ext.h"
-#include "../src/llama-model-saver.h"
+#include "gguf-kv-writer.h"
 #include "../src/llama-context.h"
 #include "../src/llama-model.h"
 #include "../src/llama-memory-recurrent.h"
@@ -28,6 +29,7 @@ static constexpr int n_vocab = 32;
 static constexpr int n_rank = 4;
 static ggml_backend_dev_t test_device = nullptr;
 static bool q8_kv = false;
+static bool release_sampling_fixtures = false;
 
 static void require(bool ok, const char * message) {
     if (!ok) {
@@ -39,19 +41,20 @@ static void require(bool ok, const char * message) {
 // Small canonical files exercise the real GGUF loader, including missing required tensors.
 static void write_fixture(const std::string & path, bool mtp_only, int omit_head = -1, float trunk_scale = 1.0f,
                           bool shared_embd = true, float output_scale = 1.0f, int vocab_size = n_vocab,
-                          const char * omit_tensor = nullptr) {
+                          const char * omit_tensor = nullptr, bool consumer_vocab = false, bool dense = false,
+                          uint32_t mtp_compress_ratio = 0) {
     gguf_context_ptr meta(gguf_init_empty());
-    llama_model_saver ms(LLM_ARCH_QWEN4EXP, meta.get());
-    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, "qwen4exp");
+    kv_writer ms(dense ? LLM_ARCH_QWEN3 : LLM_ARCH_QWEN4EXP, meta.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, dense ? "qwen3" : "qwen4exp");
     ms.add_kv(LLM_KV_CONTEXT_LENGTH, uint32_t(128));
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH, uint32_t(n_embd));
-    ms.add_kv(LLM_KV_BLOCK_COUNT, uint32_t(3));
-    ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+    ms.add_kv(LLM_KV_BLOCK_COUNT, uint32_t(dense ? 2 : 3));
+    ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(dense ? 0 : 1));
     ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, uint32_t(64));
     ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, uint32_t(64));
     ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, uint32_t(64));
-    ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(2));
-    ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(2));
+    ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(dense ? 0 : 2));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(dense ? 0 : 2));
     ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, uint32_t(1));
     ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-6f);
@@ -67,6 +70,9 @@ static void write_fixture(const std::string & path, bool mtp_only, int omit_head
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(128));
+    if (mtp_compress_ratio > 0) {
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>({0, 0, mtp_compress_ratio}));
+    }
     ms.add_kv(LLM_KV_TOKENIZER_MODEL, "test");
     std::vector<std::string> vocab;
     for (int i = 0; i < vocab_size; ++i) {
@@ -74,6 +80,15 @@ static void write_fixture(const std::string & path, bool mtp_only, int omit_head
     }
     ms.add_kv(LLM_KV_TOKENIZER_LIST, vocab);
     ms.add_kv(LLM_KV_TOKENIZER_SCORES, std::vector<float>(vocab_size, 0.0f));
+    if (consumer_vocab) {
+        // The TEST tokenizer already accepts text; executable fixtures also need EOG.
+        ms.add_kv(LLM_KV_TOKENIZER_EOS_ID, uint32_t(31));
+        ms.add_kv(LLM_KV_TOKENIZER_BOS_ID, uint32_t(1));
+        ms.add_kv(LLM_KV_TOKENIZER_ADD_BOS, false);
+        std::vector<int32_t> types(vocab_size, LLAMA_TOKEN_TYPE_NORMAL);
+        types[31] = LLAMA_TOKEN_TYPE_CONTROL;
+        gguf_set_arr_data(meta.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    }
 
     ggml_context_ptr tensors(ggml_init({8 * 1024 * 1024, nullptr, false}));
     auto add = [&](const std::string & name, std::initializer_list<int64_t> dims, float scale = 1.0f) {
@@ -100,6 +115,23 @@ static void write_fixture(const std::string & path, bool mtp_only, int omit_head
     if (shared_embd) {
         add("token_embd.weight", {n_embd, vocab_size});
         add("output.weight", {n_embd, vocab_size}, output_scale);
+    }
+    if (dense) {
+        add("output_norm.weight", {n_embd});
+        for (int il = 0; il < 2; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            for (const char * name : {"attn_norm", "attn_q_norm", "attn_k_norm", "ffn_norm"}) {
+                add(p + name + ".weight", {n_embd});
+            }
+            for (const char * name : {"attn_q", "attn_k", "attn_v", "attn_output"}) {
+                add(p + name + ".weight", {n_embd, n_embd});
+            }
+            add(p + "ffn_gate.weight", {n_embd, 64});
+            add(p + "ffn_up.weight", {n_embd, 64});
+            add(p + "ffn_down.weight", {64, n_embd});
+        }
+        require(gguf_write_to_file(meta.get(), path.c_str(), false), "write dense fixture");
+        return;
     }
     if (!mtp_only) {
         add("output_hc_norm.weight", {n_hidden}, trunk_scale);
@@ -203,18 +235,15 @@ static size_t compute_bytes(const llama_context * ctx) {
 
 static decoded decode(llama_context * ctx, const std::vector<llama_token> & tokens,
                       const std::vector<float> & hidden, int pos, bool chain = false, int catchup = 0, bool masked = true) {
-    llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+    common_batch batch(ctx);
     for (size_t i = 0; i < tokens.size(); ++i) {
-        common_batch_add(batch, tokens[i], pos + i, {0}, int(i) >= catchup);
+        const int idx = batch.add(tokens[i], pos + i, 0, int(i) >= catchup);
+        require(idx >= 0 && batch.set_embd_state(idx, {hidden.data() + i*n_hidden, 1, n_hidden}), "MTP row");
     }
-    // MTP accepts token IDs and the target's wide hidden state in the same batch.
-    batch.embd = const_cast<float *>(hidden.data());
     llama_set_embeddings_nextn(ctx, true, masked);
     llama_set_mtp_chain(ctx, chain);
-    const int rc = llama_decode(ctx, batch);
+    const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     llama_set_mtp_chain(ctx, false);
-    batch.embd = nullptr;
-    llama_batch_free(batch);
     require(rc == 0, "MTP decode");
     const int n_out = tokens.size() - catchup;
     const float * logits = llama_get_logits(ctx);
@@ -342,26 +371,42 @@ static void test_on_device_state(llama_model * model, bool flash) {
 
 // A speculative checkpoint stays on the device only while the device keeps its margin, and that is
 // decided again whenever the checkpoint needs a larger device copy than the context holds.
-static void test_checkpoint_placement(llama_model * model, llama_model * model_host, bool flash) {
+static void test_checkpoint_placement(llama_model * head, llama_model * model, llama_model * model_host, bool flash) {
     const llama_state_seq_flags on_host   = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
     const llama_state_seq_flags on_device = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
     const std::vector<size_t> no_margin = {0};
     const std::vector<size_t> no_room   = {(size_t) 1 << 50}; // a margin that no device can keep
 
-    auto ctx = make_context(model, flash);
-    decode(ctx.get(), {3, 4, 5}, initial_hidden(3), 0);
+    // Partial checkpoints skip the head's ordinary KV but must save the trunk's recurrent state.
+    auto draft = make_context(head, flash);
+    decode(draft.get(), {3, 4, 5}, initial_hidden(3), 0);
+    common_speculative_checkpoint_place draft_place;
+    require(common_speculative_checkpoint_flags(draft_place, draft.get(), 0, no_room, head) == on_device &&
+            draft_place.size_copy == 0, "partial checkpoint excludes dense KV");
+
+    auto params = llama_context_default_params();
+    params.n_ctx = 128;
+    params.n_batch = params.n_ubatch = 32;
+    params.n_threads = params.n_threads_batch = 2;
+    params.type_k = params.type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    params.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    require(bool(ctx), "create recurrent checkpoint context");
 
     common_speculative_checkpoint_place place;
     require(common_speculative_checkpoint_flags(place, ctx.get(), 0, no_margin, model) == on_device && place.flags == on_device,
             "a checkpoint with room stays on the device");
     const size_t size_first = place.size_copy;
-    require(size_first > 0, "the checkpoint has tensor data to place");
+    require(size_first == 0, "empty sequence has no recurrent tensor data");
 
     require(common_speculative_checkpoint_flags(place, ctx.get(), 0, no_room, model) == on_device && place.size_copy == size_first,
             "a checkpoint of the same size keeps its device copy: nothing new is allocated");
 
-    // this context saves its whole cache, so the checkpoint grows with the sequence
-    decode(ctx.get(), {6, 7, 8}, initial_hidden(3), 3);
+    common_batch batch(ctx.get());
+    for (int i = 0; i < 3; ++i) {
+        batch.add(3 + i, i, 0, true);
+    }
+    require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "populate recurrent checkpoint");
     const llama_state_seq_flags grown = common_speculative_checkpoint_flags(place, ctx.get(), 0, no_room, model);
     if (test_device != nullptr) {
         require(grown == on_host && place.flags == on_host,
@@ -374,6 +419,9 @@ static void test_checkpoint_placement(llama_model * model, llama_model * model_h
 
     require(common_speculative_checkpoint_flags(place, ctx.get(), 0, no_margin, model) == on_device && place.size_copy > size_first,
             "a grown checkpoint with room goes to the device");
+    const size_t populated = place.size_copy;
+    require(common_speculative_checkpoint_flags(place, ctx.get(), 0, no_room, model) == on_device && place.size_copy == populated,
+            "a populated checkpoint reuses its device copy without reserving more room");
 
     // The margins follow the device order of the model --fit-target was given for. This model's device is
     // the first of its own list, and no device of a host-only model.
@@ -394,6 +442,34 @@ static std::vector<uint8_t> sequence_state(llama_context * ctx, llama_seq_id seq
     return bytes;
 }
 
+static void test_sequence_file(llama_model * model, const std::filesystem::path & dir, bool flash) {
+    auto ctx = make_context(model, flash);
+    const std::vector<llama_token> tokens = {3, 4};
+    decode(ctx.get(), tokens, initial_hidden(2), 0);
+    const std::string path = (dir / "sequence-state.bin").string();
+    const size_t saved = llama_state_seq_save_file(ctx.get(), path.c_str(), 0, tokens.data(), tokens.size());
+    require(saved > 0, "sequence file saves");
+    const auto expected = decode(ctx.get(), {5}, initial_hidden(), 2);
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+
+    std::vector<llama_token> restored(tokens.size());
+    size_t restored_count = 0;
+    // Direct callers need the count too: a successful load must not depend on a prior probe.
+    require(llama_state_seq_load_file(ctx.get(), path.c_str(), 0, restored.data(), restored.size(), &restored_count) == saved,
+            "sequence file loads directly without probing");
+    require(restored_count == tokens.size() && restored == tokens, "direct restore reports all saved tokens");
+    const auto actual = decode(ctx.get(), {5}, initial_hidden(), 2);
+    require(close(expected.logits, actual.logits) && close(expected.hidden, actual.hidden),
+            "sequence file restores cache values");
+
+    const auto before = sequence_state(ctx.get(), 0);
+    size_t probe_count = 0;
+    require(llama_state_seq_load_file(ctx.get(), path.c_str(), 0, nullptr, 0, &probe_count) > 0 && probe_count == tokens.size(),
+            "sequence file probe reports saved token count");
+    require(sequence_state(ctx.get(), 0) == before, "sequence file probe preserves cache state");
+    fprintf(stderr, "PASS sequence file direct restore and probe flash=%d\n", flash);
+}
+
 static void test_invalid_chain(llama_model * model, bool flash) {
     enum invalid_case { NON_PREFIX_MASK, NO_OUTPUT, OVER_UBATCH, MULTIPLE_SEQUENCES, NO_HIDDEN_STATE, NULL_TOKEN,
                         BACKEND_SAMPLER, EMBEDDINGS };
@@ -409,16 +485,23 @@ static void test_invalid_chain(llama_model * model, bool flash) {
 
         const int n_bad = kind == OVER_UBATCH ? 4 : 2;
         auto inputs = initial_hidden(n_bad);
-        llama_batch bad = llama_batch_init(n_bad, 0, 1);
+        common_batch bad(ctx.get());
         for (int i = 0; i < n_bad; ++i) {
             const llama_seq_id seq = kind == MULTIPLE_SEQUENCES ? i : 0;
             const llama_pos pos = seq == 1 ? 0 : i + 1;
             // One output row keeps the sampler case inside the generic per-sequence output limit.
             const bool output = kind == NO_OUTPUT ? false : kind == NON_PREFIX_MASK ? i == 0 :
                     kind == OVER_UBATCH ? i >= 2 : kind == BACKEND_SAMPLER ? i == 1 : true;
-            common_batch_add(bad, kind == NULL_TOKEN && i == 1 ? LLAMA_TOKEN_NULL : 5, pos, {seq}, output);
+            if (kind == NULL_TOKEN && i == 1) {
+                require(bad.add(LLAMA_TOKEN_NULL, pos, seq, output) == -2, "null token rejected before decode");
+                break;
+            }
+            const int idx = bad.add(5, pos, seq, output);
+            require(idx >= 0, "invalid chain token");
+            if (kind != NO_HIDDEN_STATE) {
+                require(bad.set_embd_state(idx, {inputs.data() + i*n_hidden, 1, n_hidden}), "invalid chain state");
+            }
         }
-        bad.embd = kind == NO_HIDDEN_STATE ? nullptr : inputs.data();
         // A chain packs [token, probability] rows where a backend sampler expects vocabulary logits.
         llama_sampler_ptr sampler;
         if (kind == BACKEND_SAMPLER) {
@@ -429,14 +512,14 @@ static void test_invalid_chain(llama_model * model, bool flash) {
         // With embeddings on every row counts as an output, and a chain builds no embedding tensor.
         llama_set_embeddings(ctx.get(), kind == EMBEDDINGS);
         llama_set_mtp_chain(ctx.get(), true);
-        const int rc = llama_decode(ctx.get(), bad);
-        bad.embd = nullptr;
-        llama_batch_free(bad);
+        if (kind != NULL_TOKEN) {
+            require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, bad.get()) == -1,
+                    "invalid public chain input returns -1");
+        }
         llama_set_embeddings(ctx.get(), false);
         if (kind == BACKEND_SAMPLER) {
             require(llama_set_sampler(ctx.get(), 0, nullptr), "backend sampler detaches");
         }
-        require(rc == -1, "invalid public chain input returns -1");
         require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0) == max_before &&
                 sequence_state(ctx.get(), 0) == before_0 && sequence_state(ctx.get(), 1) == before_1,
                 "rejected chain leaves existing and empty sequence caches unchanged");
@@ -444,13 +527,12 @@ static void test_invalid_chain(llama_model * model, bool flash) {
         // Keep chain mode enabled: a failed call must not poison the next valid decode.
         std::vector<float> retry_input(2 * n_hidden, 0.0f);
         std::copy(seed.hidden.begin(), seed.hidden.end(), retry_input.begin());
-        llama_batch retry = llama_batch_init(2, 0, 1);
-        common_batch_add(retry, 5, 1, {0}, true);
-        common_batch_add(retry, 0, 2, {0}, true);
-        retry.embd = retry_input.data();
-        const int retry_rc = llama_decode(ctx.get(), retry);
-        retry.embd = nullptr;
-        llama_batch_free(retry);
+        common_batch retry(ctx.get());
+        for (int i = 0; i < 2; ++i) {
+            const int idx = retry.add(i == 0 ? 5 : 0, 1 + i, 0, true);
+            require(idx >= 0 && retry.set_embd_state(idx, {retry_input.data() + i*n_hidden, 1, n_hidden}), "retry row");
+        }
+        const int retry_rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, retry.get());
         require(retry_rc == 0, "valid chain retry succeeds on the same context");
         const float * logits = llama_get_logits(ctx.get());
         const float * hidden = llama_get_embeddings_nextn(ctx.get());
@@ -516,12 +598,11 @@ static void test_ordinary_context(llama_model * head, llama_model * combined) {
         return logits;
     };
     auto run = [&](llama_context * c, const std::vector<llama_token> & tokens, int pos) {
-        llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+        common_batch batch(c);
         for (size_t i = 0; i < tokens.size(); ++i) {
-            common_batch_add(batch, tokens[i], pos + i, {0}, i + 1 == tokens.size());
+            batch.add(tokens[i], pos + i, 0, i + 1 == tokens.size());
         }
-        const int rc = llama_decode(c, batch);
-        llama_batch_free(batch);
+        const int rc = llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         require(rc == 0, "trunkless decode");
         const float * logits = llama_get_logits_ith(c, -1);
         require(logits != nullptr, "trunkless logits");
@@ -571,11 +652,10 @@ static void test_ordinary_context(llama_model * head, llama_model * combined) {
         llama_context_ptr export_ctx(llama_init_from_model(combined, export_params));
         require(bool(export_ctx), "hidden export context");
         llama_set_embeddings_nextn(export_ctx.get(), true, true);
-        llama_batch batch = llama_batch_init(2, 0, 1);
-        common_batch_add(batch, 4, 0, {0}, true);
-        common_batch_add(batch, 8, 1, {0}, true);
-        const int rc = llama_decode(export_ctx.get(), batch);
-        llama_batch_free(batch);
+        common_batch batch(export_ctx.get());
+        batch.add(4, 0, 0, true);
+        batch.add(8, 1, 0, true);
+        const int rc = llama_process(export_ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         require(rc == 0 && computed.size() == size_t(2 * n_hidden), "hidden export decode");
         const float * exported = llama_get_embeddings_nextn(export_ctx.get());
         require(exported != nullptr && close(computed, std::vector<float>(exported, exported + 2 * n_hidden)),
@@ -592,11 +672,10 @@ static void test_ordinary_context(llama_model * head, llama_model * combined) {
         llama_context_ptr embd_ctx(llama_init_from_model(model, embd_params));
         require(bool(embd_ctx), "embeddings context");
         llama_set_embeddings_nextn(embd_ctx.get(), true, true);
-        llama_batch batch = llama_batch_init(2, 0, 1);
-        common_batch_add(batch, 4, 0, {0}, true);
-        common_batch_add(batch, 8, 1, {0}, true);
-        const int rc = llama_decode(embd_ctx.get(), batch);
-        llama_batch_free(batch);
+        common_batch embd_batch(embd_ctx.get());
+        embd_batch.add(4, 0, 0, true);
+        embd_batch.add(8, 1, 0, true);
+        const int rc = llama_process(embd_ctx.get(), LLAMA_PROCESS_TYPE_DECODE, embd_batch.get());
         require(rc == 0, "embeddings decode");
         const float * embd_out = llama_get_embeddings(embd_ctx.get());
         const float * hidden_out = llama_get_embeddings_nextn(embd_ctx.get());
@@ -638,11 +717,11 @@ static void test_chain_metadata(llama_model * model) {
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         llama_context_ptr ctx(llama_init_from_model(model, params));
         require(bool(ctx), "metadata test context");
-        const uint32_t base_nodes = std::max<uint32_t>(40 * ubatch, 32 * model->n_tensors());
+        const uint32_t base_nodes = std::max<uint32_t>(1024, model->graph_nodes_per_tensor() * model->n_tensors());
         auto * reserve = ctx->get_gf_res_reserve();
         require(reserve->get_max_nodes() == base_nodes, "sequential-only MTP retains original node budget");
-        const size_t initial_bytes = reserve->buf_compute_meta.size();
-        const uint32_t eager_nodes = std::max<uint32_t>(512 * ubatch, 32 * model->n_tensors());
+        const size_t initial_bytes = reserve->buf_compute_meta_size;
+        const uint32_t eager_nodes = std::max<uint32_t>(512 * ubatch, base_nodes);
         const size_t eager_bytes = ggml_tensor_overhead() * eager_nodes + ggml_graph_overhead_custom(eager_nodes, false);
         fprintf(stderr, "METADATA ubatch=%u initial=%zu prior_eager=%zu bytes_per_arena\n", ubatch, initial_bytes, eager_bytes);
 
@@ -651,18 +730,50 @@ static void test_chain_metadata(llama_model * model) {
         reserve = ctx->get_gf_res_reserve();
         const uint32_t grown_nodes = std::max<uint32_t>(base_nodes, 512 * depth);
         require(reserve->get_max_nodes() == grown_nodes, "metadata grows with actual chain rows");
-        const size_t grown_bytes = reserve->buf_compute_meta.size();
+        const size_t grown_bytes = reserve->buf_compute_meta_size;
         fprintf(stderr, "METADATA ubatch=%u depth=%d grown=%zu bytes_per_arena\n", ubatch, depth, grown_bytes);
 
         // Toggle through both graph types. A shorter chain must reuse the reservation.
         decode(ctx.get(), {5}, initial_hidden(), depth);
         decode(ctx.get(), {5}, initial_hidden(), depth + 1, true);
-        require(ctx->get_gf_res_reserve() == reserve && reserve->buf_compute_meta.size() == grown_bytes,
+        require(ctx->get_gf_res_reserve() == reserve && reserve->buf_compute_meta_size == grown_bytes,
                 "chain toggles and shorter drafts retain the existing reservation");
     }
 }
 
 #include "test-qwen4exp-mtp-driver.h"
+
+static void test_compressed_head(const std::filesystem::path & dir, llama_model * target) {
+    const std::string path = (dir / "compressed-head.gguf").string();
+    write_fixture(path, true, -1, 1.0f, true, 1.0f, n_vocab, nullptr, false, false, 2);
+    auto head = load_model(path);
+    require(bool(head), "compressed MTP head loads");
+    // QSA needs indexer state for every draft step; the dense chain cannot stand in for it.
+    require(!llama_model_supports_mtp_chain(head.get()), "compressed head advertises sequential drafting");
+    auto ctx = make_context(head.get(), true);
+    decode(ctx.get(), {3, 4}, initial_hidden(2), 0);
+    const auto before = sequence_state(ctx.get(), 0);
+    const auto hidden = initial_hidden();
+    common_batch batch(ctx.get());
+    const int idx = batch.add(5, 2, 0, true);
+    require(idx >= 0 && batch.set_embd_state(idx, {hidden.data(), 1, n_hidden}), "compressed draft state input");
+    llama_set_mtp_chain(ctx.get(), true);
+    require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == -1,
+            "compressed direct chain is rejected");
+    llama_set_mtp_chain(ctx.get(), false);
+    require(sequence_state(ctx.get(), 0) == before, "compressed chain rejection preserves cache state");
+    decode(ctx.get(), {5}, hidden, 2);
+
+    driver_graph_observation observed;
+    const auto sequential = driver_drafts(target, head.get(), false, 1, 8, false);
+    const auto fallback = driver_drafts(target, head.get(), true, 1, 8, false, 1, false, &observed);
+    require(sequential == fallback, "compressed chain request falls back to the sequential driver");
+    require(!observed.executions.empty(), "compressed fallback executes the model");
+    for (const auto & execution : observed.executions) {
+        require(execution.output_width == n_vocab, "compressed fallback uses vocabulary logits");
+    }
+    fprintf(stderr, "PASS compressed MTP sequential fallback and chain rejection\n");
+}
 
 static void test_batch_validation(llama_model * head, const std::filesystem::path & dir) {
     auto cp = llama_context_default_params();
@@ -714,7 +825,7 @@ static void test_batch_validation(llama_model * head, const std::filesystem::pat
 }
 
 static void test_empty_recurrent_memory(llama_model * model) {
-    llama_memory_recurrent memory(*model, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 1, 3,
+    llama_memory_recurrent memory(*model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 1, 3, false,
                                   [](int32_t) { return false; });
     require(memory.n_rs_seq == 0, "empty filtered memory disables rollback snapshots on the member");
     fprintf(stderr, "PASS empty recurrent memory disables rollback snapshots\n");
@@ -926,18 +1037,17 @@ static void test_catchup_real_head(const std::string & path) {
     llama_context_ptr ctx(llama_init_from_model(model.get(), params));
     require(bool(ctx), "create an MTP context on the real head");
     const int rows = int(llama_n_ubatch(ctx.get()));
-    const std::vector<float> hidden(size_t(rows) * llama_model_n_embd_out(model.get()), 0.01f);
+    const size_t width = llama_model_n_embd_out(model.get());
+    const std::vector<float> hidden(size_t(rows) * width, 0.01f);
     int pos = 0;
     const auto run = [&](int n_rows, int n_outputs) {
-        llama_batch batch = llama_batch_init(n_rows, 0, 1);
+        common_batch batch(ctx.get());
         for (int i = 0; i < n_rows; ++i) {
-            common_batch_add(batch, 5, pos + i, {0}, i >= n_rows - n_outputs);
+            const int idx = batch.add(5, pos + i, 0, i >= n_rows - n_outputs);
+            require(idx >= 0 && batch.set_embd_state(idx, {hidden.data() + i*width, 1, width}), "real head row");
         }
-        batch.embd = const_cast<float *>(hidden.data());
         llama_set_embeddings_nextn(ctx.get(), true, true);
-        const int rc = llama_decode(ctx.get(), batch);
-        batch.embd = nullptr;
-        llama_batch_free(batch);
+        const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         require(rc == 0, "decode on the real head");
         pos += n_rows;
     };
@@ -1105,11 +1215,22 @@ int main(int argc, char ** argv) {
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (level == GGML_LOG_LEVEL_ERROR) { fputs(text, stderr); }
     }, nullptr);
+    if (argc == 3 && std::string(argv[1]) == "--write-consumer-fixture") {
+        const std::filesystem::path dir(argv[2]);
+        require(std::filesystem::is_directory(dir), "consumer fixture output directory exists");
+        write_fixture((dir / "target.gguf").string(), false, -1, 1, true, 1, n_vocab, nullptr, true);
+        write_fixture((dir / "target-partial.gguf").string(), false, -1, 1, true, 1, n_vocab, nullptr, true, true);
+        write_fixture((dir / "head.gguf").string(), true, -1, 1, true, 1, n_vocab, nullptr, true);
+        fprintf(stderr, "wrote synthetic consumer fixtures (not trained-model evidence)\n");
+        return 0;
+    }
     llama_backend_init();
     std::string real_head_path;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--q8-kv") {
             q8_kv = true;
+        } else if (std::string(argv[i]) == "--release-sampling-fixtures") {
+            release_sampling_fixtures = true;
         } else if (std::string(argv[i]) == "--backend" && i + 1 < argc) {
             ggml_backend_load_all();
             test_device = ggml_backend_dev_by_name(argv[++i]);
@@ -1177,6 +1298,17 @@ int main(int argc, char ** argv) {
         finish();
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--compressed-head-only") {
+        test_compressed_head(dir, target.get());
+        finish();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--state-file-only") {
+        test_sequence_file(head.get(), dir, false);
+        test_sequence_file(head.get(), dir, true);
+        finish();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--invalid-chain-only") {
         test_invalid_chain(head.get(), true);
         finish();
@@ -1220,6 +1352,7 @@ int main(int argc, char ** argv) {
     }
     test_separate_head_target(output_only, head_path, target.get(), head.get());
     require(llama_model_supports_mtp_chain(head.get()), "Qwen4Exp advertises implemented chain support");
+    test_compressed_head(dir, target.get());
     test_ordinary_context(head.get(), target.get());
     auto head_without_mtp = load_model(head_path, false);
     require(bool(head_without_mtp), "MTP-only file loads with MTP weights disabled");
@@ -1252,7 +1385,8 @@ int main(int argc, char ** argv) {
         require(close(ah.logits, bh.logits) && close(bh.logits, ch.logits), "MTP logits independent of trunk mixer");
         test_invalid_chain(head.get(), flash);
         test_on_device_state(head.get(), flash);
-        test_checkpoint_placement(head.get(), head_host.get(), flash);
+        test_sequence_file(head.get(), dir, flash);
+        test_checkpoint_placement(head.get(), target.get(), head_host.get(), flash);
         test_masked_catchup(head.get(), flash);
         for (int depth : {1, 3, 4}) {
             for (int catchup : {0, 2}) {
@@ -1263,6 +1397,7 @@ int main(int argc, char ** argv) {
         test_chain(head.get(), flash, 32, 0, true);
         test_chain_export_is_output(head.get(), flash);
     }
+    test_distribution_driver(target.get(), head.get());
     test_driver(target.get(), head.get());
     test_driver_failed_draft(target.get(), head.get());
     test_ordinary_draft_driver(target.get(), head.get());

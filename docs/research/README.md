@@ -5,10 +5,34 @@ what it measured; a later note or live command output overrides an earlier one. 
 (`.json`, `.jsonl`, `.log`, `.csv`) keep the paths they recorded when they were written, which
 predate this layout.
 
+## Recovered local and historical evidence
+
+- [Hindsight recovery, 2026-10-10](hindsight-recovery-2026-10-10.md) - local
+  A770 campaigns, later evidence audits, Git-only notes and superseded port
+  plans, with source/copy hashes and explicit limits.
+- [October 6-7 campaign](sycl/a770-matrix-2026-10-07/FINAL-REPORT.md) and its
+  [later matrix audit](sycl/a770-report-review-2026-10-07/secondary-findings/matrix-comparison.md) -
+  read together; the audit corrects earlier MKL direction and aggregation claims.
+
+## Cross-backend integration
+
+- [adaptive-kv-extraction-2026-10-11.md](adaptive-kv-extraction-2026-10-11.md) - buffer ownership/ranges, server UTF-8, VMM, and Meta fixes
+
 ## sycl/ - SYCL backend on the Arc A770
 
 Baselines and A/B runs:
 
+- [a770-sycl-2026-12-16.md](sycl/a770-sycl-2026-12-16.md) - strided MMVQ regression, oneMKL softmax, graph replay, GRF and dense Q4_K comparisons
+- [kmic68-proof-follow-up-2026-10-11.md](kmic68-proof-follow-up-2026-10-11.md) - ABI restoration, conditional distribution theorem and explicit incomplete runtime/speed claims
+- [kmic68-campaign-outcomes-2026-10-11.md](kmic68-campaign-outcomes-2026-10-11.md) - Completed twelve-plan campaign: four accepted, four rejected, four blocked; final verification and service restoration
+- [kmic68-a770-rebaseline.md](kmic68-a770-rebaseline.md) - P01 token-count calibration and separately gated P02 memory observations
+- [kmic68-a770-fa-memory-floor.md](kmic68-a770-fa-memory-floor.md) - P03 readiness rejection and P11 prerequisite blocker; no proxy timings
+- [kmic68-draft-capacity-blockers.md](kmic68-draft-capacity-blockers.md) - P08 mandatory real-fixture blockers and P12 dependency outcome
+- [kmic68-speculative-cycle-evidence.md](kmic68-speculative-cycle-evidence.md) - Accepted P04 proposal lifecycle and 391-cycle exact-model evidence
+- [kmic68-a770-sampler-prefilter.md](kmic68-a770-sampler-prefilter.md) - P05 real-model token-identity rejection; candidate excluded
+- [kmic68-a770-pcum-ramp.md](kmic68-a770-pcum-ramp.md) - P10 calibration protocol blocker; offline replay preserved, no runtime ramp
+- [kmic68-a770-padded-verify.md](kmic68-a770-padded-verify.md) - P09 dense padding passes, recurrent parity rejection and OFF repeat variability; candidate excluded
+- [kmic68-a770-block-verify.md](kmic68-a770-block-verify.md) - P07 synthetic passes and trained mode-identity rejection; candidate excluded
 - [standard-sycl-baseline-2026-07-11.md](sycl/standard-sycl-baseline-2026-07-11.md) - f16/q8_0 KV baseline
 - [standard-sycl-upstream-ab-2026-07-11.md](sycl/standard-sycl-upstream-ab-2026-07-11.md) - fork vs upstream A/B
 - [2026-07-09-fork-vs-upstream-overview.md](sycl/2026-07-09-fork-vs-upstream-overview.md) - first fork vs upstream overview
@@ -54,6 +78,7 @@ Bugs and harness checks:
 
 ## speculative/ - speculative decoding and MTP
 
+- [kmic68-distribution-acceptance-2026-10-11.md](speculative/kmic68-distribution-acceptance-2026-10-11.md) - P06 statistical, consumer and trained proposal evidence with compatibility limits
 - [qwen4exp-mtp-correctness-2026-10-04.md](speculative/qwen4exp-mtp-correctness-2026-10-04.md) - Qwen4Exp MTP head correctness
 - [sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md](speculative/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md) - on-device checkpoint A/B
 - [spec-f16-exactness-2026-07-26/](speculative/spec-f16-exactness-2026-07-26/) - f16 KV output exactness, no drafting vs ngram-mod and ngram-map-k4v drafting

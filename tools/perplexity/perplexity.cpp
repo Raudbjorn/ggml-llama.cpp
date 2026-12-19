@@ -11,6 +11,7 @@
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -104,6 +105,22 @@ static double log_softmax(int n_vocab, const float * logits, uint16_t * log_prob
         std::memset(log_prob, 0, n_vocab*sizeof(uint16_t));
     }
     return max_logit + log_sum_exp - logits[tok];
+}
+
+// First scored position of a chunk: the second half by default. LLAMA_PPL_SCORE_TAIL=N scores only
+// the last N tokens instead, so a long context can be evaluated at its deep end without buffering
+// logits (and base log-probs) for half the window. Both KLD passes must use the same value.
+static int ppl_first_scored(int n_ctx) {
+    const char * env = std::getenv("LLAMA_PPL_SCORE_TAIL");
+    if (env) {
+        char * end = nullptr;
+        const long tail = std::strtol(env, &end, 10);
+        if (*end == '\0' && tail > 0 && tail < n_ctx) {
+            return n_ctx - 1 - int(tail);
+        }
+        LOG_WRN("LLAMA_PPL_SCORE_TAIL must be in [1, %d]; using midpoint scoring\n", n_ctx - 1);
+    }
+    return n_ctx/2;
 }
 
 static void process_logits(
@@ -207,11 +224,12 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
     const float min_log_prob = d[1];
     base_log_prob += 4;
 
-    const float nll = max_logit + log_sum_exp - logits[tok];
+    // FP32 products can make the paired variance negative on a repeat of the baseline.
+    const double nll = max_logit + log_sum_exp - logits[tok];
     kld.sum_nll  += nll;
     kld.sum_nll2 += nll*nll;
 
-    const float nll_base = -(scale*base_log_prob[tok] + min_log_prob);
+    const double nll_base = -(scale*base_log_prob[tok] + min_log_prob);
     kld.sum_nll_base  += nll_base;
     kld.sum_nll_base2 += nll_base*nll_base;
 
@@ -475,8 +493,10 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());
 
-    if (int(tokens.size()) < 2*n_ctx) {
-        LOG_ERR("%s: you need at least %d tokens to evaluate perplexity with a context of %d\n",__func__,2*n_ctx,
+    const int first = ppl_first_scored(n_ctx);
+    const int min_tokens = first == n_ctx/2 ? 2*n_ctx : n_ctx;
+    if (int(tokens.size()) < min_tokens) {
+        LOG_ERR("%s: you need at least %d tokens to evaluate perplexity with a context of %d\n",__func__,min_tokens,
                 n_ctx);
         LOG_ERR("%s: the data file you provided tokenizes to only %zu tokens\n",__func__,tokens.size());
         return {std::move(tokens), 0., {}, {}};
@@ -509,7 +529,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
 
     std::vector<float> logits;
     if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
+        logits.reserve(size_t(n_ctx - first) * n_vocab);
     }
 
     LOG_INF("%s: calculating perplexity over %d chunks, n_ctx=%d, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
@@ -522,12 +542,8 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
         logits_stream.write((const char *)&n_chunk, sizeof(n_chunk));
         logits_stream.write((const char *)tokens.data(), n_chunk*n_ctx*sizeof(tokens[0]));
         const int nv = 2*((n_vocab + 1)/2) + 4;
-        // size_t cast: int * int overflows on Qwen-class large-vocab models at
-        // n_ctx >= 16K (e.g. n_ctx=16384 * nv=151940 = 2.49B > INT32_MAX=2.15B);
-        // overflow wraps negative, sign-extends to a giant size_t when passed to
-        // resize(), trips vector::max_size and throws std::length_error. Matches
-        // the existing size_t cast on line 514 above for the same reason.
-        log_probs.resize(size_t(n_ctx) * nv);
+        // Promote before multiplying: large vocabularies can exceed INT32_MAX at long context.
+        log_probs.resize(size_t(n_ctx - 1 - first) * nv);
     }
 
     // We get the logits for all the tokens in the context window (params.n_ctx)
@@ -541,8 +557,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     //
     // Example, we have a context window of 512, we will compute perplexity for each of the
     // last 256 tokens.  Then, we split the input up into context window size chunks to
-    // process the entire prompt.
-    const int first = n_ctx/2;
+    // process the entire prompt. (first is computed above, see ppl_first_scored.)
 
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;
@@ -1724,6 +1739,10 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
         return;
     }
 
+    if (params.n_chunks >= 0) {
+        n_chunk = std::min(n_chunk, params.n_chunks);
+    }
+
     const int n_batch = params.n_batch;
     const int num_batches = (static_cast<int>(n_ctx) + n_batch - 1) / n_batch;
     // Calculate n_seq based on the logits file's n_ctx, but cap it at what the context supports
@@ -1740,12 +1759,13 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
 
     common_batch batch(ctx);
 
-    std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - n_ctx/2) * nv);
-    std::vector<float>    kld_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
-    std::vector<float> p_diff_values(size_t(n_ctx - 1 - n_ctx/2)*n_chunk);
+    const int first = ppl_first_scored(n_ctx);
+    std::vector<uint16_t> log_probs_uint16(size_t(n_ctx - 1 - first) * nv);
+    std::vector<float>    kld_values(size_t(n_ctx - 1 - first)*n_chunk);
+    std::vector<float> p_diff_values(size_t(n_ctx - 1 - first)*n_chunk);
     std::vector<float> logits;
     if (num_batches > 1) {
-        logits.reserve(size_t(n_ctx) * n_vocab);
+        logits.reserve(size_t(n_ctx - first) * n_vocab);
     }
 
     LOG_INF("%s: computing over %d chunks, n_ctx=%u, batch_size=%d, n_seq=%d\n", __func__, n_chunk, n_ctx, n_batch, n_seq);
@@ -1773,8 +1793,6 @@ static void kl_divergence(llama_context * ctx, const common_params & params) {
     kl_divergence_result kld;
     auto    kld_ptr =    kld_values.data();
     auto p_diff_ptr = p_diff_values.data();
-
-    const int first = n_ctx/2;
 
     for (int i = 0; i < n_chunk; i += n_seq) {
         const int start =     i * n_ctx;

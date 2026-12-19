@@ -28,6 +28,7 @@
 struct proxy_target_policy_result {
     bool allowed;
     std::string message;
+    bool allow_private = false;
 };
 
 static std::string proxy_target_url_syntax_error(const std::string & target_url) {
@@ -228,18 +229,12 @@ static bool proxy_sockaddr_is_global(const sockaddr * address) {
     return false;
 }
 
-// Residual risk, documented and not fixed here: this checks the target host string once, at
-// request time. A hostname target (not a numeric IP) is not resolved here (see the AI_NUMERICHOST
-// probe and its "Tier 4a" comment below), and the outbound request is made later by
-// server_http_proxy (server-models.cpp), which does its own DNS lookup and follows HTTP redirects
-// (cpp-httplib set_follow_location(true)) without calling back into this policy. So a hostname
-// that resolves to a non-global address at connection time (DNS rebinding) or a redirect to a
-// non-global target is not caught. Closing this needs the HTTP client to connect to the specific
-// IP validated here (and to re-validate each redirect hop), which is a client-level change outside
-// this policy function's scope.
+// Check the direct target first. The request also pins the resolved address and
+// rewrites redirects to run each new URL through this policy.
 static proxy_target_policy_result proxy_target_policy(
         const common_http_url & parsed_url,
-        const std::vector<std::string> & allowlist) {
+        const std::vector<std::string> & allowlist,
+        bool allow_private_urls = false) {
     if (parsed_url.scheme != "http" && parsed_url.scheme != "https") {
         return {false, "unsupported target URL scheme"};
     }
@@ -255,9 +250,12 @@ static proxy_target_policy_result proxy_target_policy(
         return {false, "target URL is missing a host"};
     }
 
+    if (allow_private_urls) {
+        return {true, "", true};
+    }
     for (const std::string & allowed_host : allowlist) {
         if (host == proxy_normalize_host(allowed_host)) {
-            return {true, ""};
+            return {true, "", true};
         }
     }
 
@@ -278,7 +276,7 @@ static proxy_target_policy_result proxy_target_policy(
     addrinfo * addresses = nullptr;
     const int lookup_result = getaddrinfo(host.c_str(), nullptr, &hints, &addresses);
     if (lookup_result != 0) {
-        return {true, ""}; // Hostname: Tier 4a intentionally does not resolve DNS.
+        return {true, ""}; // Hostname: check its DNS answers before connecting.
     }
 
     bool global = addresses != nullptr;
@@ -373,7 +371,8 @@ static server_http_res_ptr proxy_policy_error(const std::string & message) {
 static server_http_res_ptr proxy_request(
         const server_http_req & req,
         const std::string & method,
-        const std::vector<std::string> & allowlist) {
+        const std::vector<std::string> & allowlist,
+        bool allow_private_urls) {
     const std::string target_url = req.get_param("url");
     const std::string syntax_error = proxy_target_url_syntax_error(target_url);
     if (!syntax_error.empty()) {
@@ -387,7 +386,7 @@ static server_http_res_ptr proxy_request(
         return proxy_policy_error(std::string("invalid target URL: ") + e.what());
     }
 
-    const proxy_target_policy_result policy = proxy_target_policy(parsed_url, allowlist);
+    const proxy_target_policy_result policy = proxy_target_policy(parsed_url, allowlist, allow_private_urls);
     if (!policy.allowed) {
         return proxy_policy_error(policy.message);
     }
@@ -400,7 +399,7 @@ static server_http_res_ptr proxy_request(
 
     const std::map<std::string, std::string> headers = proxy_extract_forward_headers(req.headers);
 
-    return std::make_unique<server_http_proxy>(
+    auto proxy = std::make_unique<server_http_proxy>(
             method,
             parsed_url.scheme,
             parsed_url.host,
@@ -410,18 +409,31 @@ static server_http_res_ptr proxy_request(
             req.body,
             req.files,
             req.should_stop,
-            600,
-            600);
+            600, // timeout_read (default to 10 minutes)
+            600, // timeout_write (default to 10 minutes)
+            server_resolve_public_addr(parsed_url.host, policy.allow_private)
+            );
+
+    // route redirects back through the proxy, so each hop is checked
+    if (proxy->status >= 300 && proxy->status < 400) {
+        for (auto & [key, value] : proxy->headers) {
+            if (proxy_header_to_lower(key) == "location") {
+                value = "?url=" + httplib::encode_uri_component(common_http_resolve_location(target_url, value));
+            }
+        }
+    }
+
+    return proxy;
 }
 
-static server_http_context::handler_t proxy_handler_post(std::vector<std::string> allowlist) {
-    return [allowlist = std::move(allowlist)](const server_http_req & req) -> server_http_res_ptr {
-        return proxy_request(req, "POST", allowlist);
+static server_http_context::handler_t proxy_handler_post(std::vector<std::string> allowlist, bool allow_private_urls = false) {
+    return [allowlist = std::move(allowlist), allow_private_urls](const server_http_req & req) -> server_http_res_ptr {
+        return proxy_request(req, "POST", allowlist, allow_private_urls);
     };
 }
 
-static server_http_context::handler_t proxy_handler_get(std::vector<std::string> allowlist) {
-    return [allowlist = std::move(allowlist)](const server_http_req & req) -> server_http_res_ptr {
-        return proxy_request(req, "GET", allowlist);
+static server_http_context::handler_t proxy_handler_get(std::vector<std::string> allowlist, bool allow_private_urls = false) {
+    return [allowlist = std::move(allowlist), allow_private_urls](const server_http_req & req) -> server_http_res_ptr {
+        return proxy_request(req, "GET", allowlist, allow_private_urls);
     };
 }

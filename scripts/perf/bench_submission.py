@@ -20,8 +20,9 @@ import urllib.request
 
 GRAPH_PROFILE_RE = re.compile(
     r"GGML_SYCL_GRAPH_PROFILE: graph_calls=(?P<graph_calls>\d+) "
+    r"(?:replay_calls=(?P<replay_calls>\d+) gen_rerecords=(?P<gen_rerecords>\d+) )?"
     r"direct_calls=(?P<direct_calls>\d+) nodes=(?P<nodes>\d+) "
-    r"prepare_us=(?P<prepare_us>\d+) record_us=(?P<record_us>\d+) "
+    r"(?(replay_calls)|prepare_us=(?P<prepare_us>\d+) )record_us=(?P<record_us>\d+) "
     r"finalize_calls=(?P<finalize_calls>\d+) finalize_us=(?P<finalize_us>\d+) "
     r"update_calls=(?P<update_calls>\d+) update_fallbacks=(?P<update_fallbacks>\d+) "
     r"update_us=(?P<update_us>\d+) submit_us=(?P<submit_us>\d+) "
@@ -31,13 +32,18 @@ QUEUE_RELEASE_RE = re.compile(
     r"urQueueRelease\(compute\) NumTimesClosedFull (?P<full>\d+), "
     r"NumTimesClosedEarly (?P<early>\d+)"
 )
+# Treat both the current i915 driver and the xe driver as Arc fault sources.
+DMESG_RE = re.compile(
+    r"^(?=.*\b(?:i915|xe)\b).*(?:reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|"
+    r"\b(?:page.?)?fault|device.?lost)", re.IGNORECASE
+)
+
 FAULT_RE = re.compile(
-    r"i915.*(hang|reset|fault|wedg)|xe.*(hang|reset|fault|wedg)|"
     r"GPU HANG|device lost|CAT_ERROR|GT reset",
     re.IGNORECASE,
 )
 CONTROLLED_ENV = (
-    "GGML_SYCL_DISABLE_GRAPH",
+    "GGML_SYCL_ENABLE_GRAPH",
     "GGML_SYCL_GRAPH_PROFILE",
     "UR_L0_BATCH_SIZE",
     "UR_L0_USE_IMMEDIATE_COMMANDLISTS",
@@ -47,21 +53,21 @@ CONTROLLED_ENV = (
 )
 ARMS = {
     "graph-off": {
-        "GGML_SYCL_DISABLE_GRAPH": "1",
+        "GGML_SYCL_ENABLE_GRAPH": "0",
         "GGML_SYCL_GRAPH_PROFILE": "1",
     },
     "graph-on": {
-        "GGML_SYCL_DISABLE_GRAPH": "0",
+        "GGML_SYCL_ENABLE_GRAPH": "1",
         "GGML_SYCL_GRAPH_PROFILE": "1",
     },
     "batch-16": {
-        "GGML_SYCL_DISABLE_GRAPH": "1",
+        "GGML_SYCL_ENABLE_GRAPH": "0",
         "GGML_SYCL_GRAPH_PROFILE": "1",
         "UR_L0_USE_IMMEDIATE_COMMANDLISTS": "0",
         "UR_L0_BATCH_SIZE": "16",
     },
     "batch-64": {
-        "GGML_SYCL_DISABLE_GRAPH": "1",
+        "GGML_SYCL_ENABLE_GRAPH": "0",
         "GGML_SYCL_GRAPH_PROFILE": "1",
         "UR_L0_USE_IMMEDIATE_COMMANDLISTS": "0",
         "UR_L0_BATCH_SIZE": "64",
@@ -231,20 +237,28 @@ def dmesg_faults(since: str) -> list[str]:
     )
     if result.returncode != 0:
         return [f"DMESG_UNAVAILABLE: {result.stderr.strip()}"]
-    return [line for line in result.stdout.splitlines() if FAULT_RE.search(line)]
+    return [line for line in result.stdout.splitlines() if DMESG_RE.search(line) or FAULT_RE.search(line)]
+
+
+def parse_graph_profile_records(text: str) -> list[dict[str, Any]]:
+    """Preserve legacy counters without inventing replay data for older builds."""
+    records = []
+    for match in GRAPH_PROFILE_RE.finditer(text):
+        record: dict[str, Any] = {key: int(value) for key, value in match.groupdict().items() if value is not None}
+        if "replay_calls" in record:
+            total = record["graph_calls"] + record["replay_calls"] + record["direct_calls"]
+            record["replay_share"] = record["replay_calls"] / total if total else None
+        records.append(record)
+    return records
 
 
 def parse_server_log(text: str) -> dict[str, Any]:
-    graph_records = [
-        {name: int(value) for name, value in match.groupdict().items()}
-        for match in GRAPH_PROFILE_RE.finditer(text)
-    ]
     queue_records = [
         {name: int(value) for name, value in match.groupdict().items()}
         for match in QUEUE_RELEASE_RE.finditer(text)
     ]
     return {
-        "graph_profile_records": graph_records,
+        "graph_profile_records": parse_graph_profile_records(text),
         "queue_release_records": queue_records,
         "regular_command_list_records": text.count("type: regular"),
         "immediate_command_list_records": text.count("type: immediate"),
@@ -292,7 +306,7 @@ def prepare_state(
     command = server_command(server_bin, model, state_dir, port, parallel, ctx_per_slot)
     log_path = state_dir / f"prepare-depth-{depth}-p{parallel}.log"
     process, log_file = run_server(
-        command, effective_env({"GGML_SYCL_DISABLE_GRAPH": "1"}), log_path, base_url, health_timeout
+        command, effective_env({"GGML_SYCL_ENABLE_GRAPH": "0"}), log_path, base_url, health_timeout
     )
     try:
         warm_payload = completion_payload(depth, 0, 0)

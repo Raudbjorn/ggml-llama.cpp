@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import pytest
 from utils import *
 
@@ -15,6 +16,14 @@ class LogReader:
             content = f.read()
             self.pos = f.tell()
         return content
+    def wait_for(self, marker):
+        # The server's log thread can still be draining after an HTTP response.
+        deadline = time.monotonic() + 5
+        content = self.drain()
+        while marker not in content and time.monotonic() < deadline:
+            time.sleep(0.01)
+            content += self.drain()
+        assert marker in content
 
 @pytest.fixture(autouse=True)
 def create_server():
@@ -48,7 +57,7 @@ def test_clear_and_restore():
     log = LogReader(server.log_path)
 
     # verify feature is enabled
-    assert "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__" in log.drain()
+    log.wait_for("__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__")
 
     res = server.make_request("POST", "/completion", data={
         "prompt": LONG_PROMPT,
@@ -68,7 +77,7 @@ def test_clear_and_restore():
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.drain()
+    log.wait_for("__TEST_TAG_CACHE_IDLE_SLOT__")
 
     # Re-send same prompt — should restore from cache-ram
     res = server.make_request("POST", "/completion", data={
@@ -76,7 +85,7 @@ def test_clear_and_restore():
         "cache_prompt": True,
     })
     assert res.status_code == 200
-    assert "updating prompt cache" in log.drain()
+    log.wait_for("updating prompt cache")
     assert res.body["timings"]["cache_n"] > 0
     assert res.body["timings"]["prompt_n"] < original_prompt_n
 
@@ -87,6 +96,81 @@ def test_clear_and_restore():
     })
     assert res.status_code == 200
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" not in log.drain()
+
+
+@pytest.mark.parametrize("n_slots,n_ctx,cache_ram,n_tokens_a,n_tokens_b", [
+    (2, 512, 100, 350, 300),
+    (3, 512, 100, 350, 300),
+    # Both prompts fit in KV, but their states do not fit together in RAM.
+    (2, 2048, 1, 1200, 700),
+])
+def test_restore_under_cache_pressure(n_slots, n_ctx, cache_ram, n_tokens_a, n_tokens_b):
+    global server
+    server.n_slots = n_slots
+    server.n_ctx = n_ctx
+    server.cache_ram = cache_ram
+    server.override_kv = f"llama.context_length=int:{n_ctx}"
+    server.start()
+
+    res = server.make_request("POST", "/tokenize", data={"content": "Hello world"})
+    assert res.status_code == 200
+    tokens = res.body["tokens"]
+    prompt_a = [tokens[0]] * n_tokens_a
+    prompt_b = [tokens[-1]] * n_tokens_b
+
+    for prompt, n_cached in [
+        (prompt_a, 0),
+        (prompt_a + [tokens[0]] * 10, n_tokens_a),
+        (prompt_b, 0),
+        (prompt_a + [tokens[0]] * 20, n_tokens_a + 10),
+        (prompt_b + [tokens[-1]] * 10, n_tokens_b),
+        (prompt_a + [tokens[0]] * 30, n_tokens_a + 20),
+    ]:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        assert res.body["timings"]["cache_n"] >= n_cached
+        assert res.body["timings"]["prompt_n"] <= len(prompt) - n_cached
+
+
+def test_reclaim_idle_slot_on_single_token_decode():
+    global server
+    server.n_slots = 3
+    server.n_ctx = 2048
+    server.n_batch = server.n_ubatch = 1
+    server.n_threads = 1
+    server.debug = False
+    server.cache_ram = 1
+    server.ctk = server.ctv = "f32"
+    server.fa = "off"
+    server.start()
+
+    def complete(id_slot, n_tokens):
+        res = server.make_request("POST", "/completion", data={
+            "id_slot": id_slot,
+            "prompt": [100 + id_slot] * n_tokens,
+            "n_predict": 1,
+            "cache_prompt": True,
+        })
+        assert res.status_code == 200
+        assert res.body["timings"]["prompt_n"] == n_tokens
+
+    def idle_lengths():
+        res = server.make_request("GET", "/slots")
+        assert res.status_code == 200
+        return sorted(slot["n_prompt_tokens"] for slot in res.body if slot["id"] in (0, 1))
+
+    # At 1280 bytes/token, neither 900-token prompt fits in the 1 MiB RAM cache.
+    complete(0, 900)
+    complete(1, 900)
+    assert idle_lengths() == [900, 900]
+
+    # Only 248 cells remain. Retry the first failed token after freeing just one slot.
+    complete(2, 300)
+    assert idle_lengths() == [0, 900]
 
 
 def test_disabled_with_flag():

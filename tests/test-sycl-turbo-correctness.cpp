@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -202,7 +203,7 @@ static std::vector<float> run_on_backend(
         ggml_backend_t backend,
         const std::function<ggml_tensor *(ggml_context *)> & build,
         const std::function<void(ggml_context *)> & set_inputs,
-        bool * supported, bool require_mkl = false) {
+        bool * supported, std::optional<bool> expect_mkl = std::nullopt) {
 
     ggml_init_params p = {
         /* .mem_size   = */ ggml_tensor_overhead() * 64 + ggml_graph_overhead() + (1u << 20),
@@ -214,8 +215,9 @@ static std::vector<float> run_on_backend(
     ggml_tensor * out = build(ctx);
 
     // main() initializes SYCL device 0; check the same selector used by dispatch.
-    if (require_mkl && !ggml_backend_sycl_flash_attn_ext_uses_mkl(0, out)) {
-        printf("  [FAIL] flash attention probe required MKL but selected another route\n");
+    if (expect_mkl.has_value() && ggml_backend_sycl_flash_attn_ext_uses_mkl(0, out) != *expect_mkl) {
+        printf("  [FAIL] flash attention probe expected %s but selected another route\n",
+               *expect_mkl ? "MKL" : "non-MKL");
         ggml_free(ctx);
         return {};
     }
@@ -248,7 +250,12 @@ static std::vector<float> run_on_backend(
 
     set_inputs(ctx);
 
-    ggml_backend_graph_compute(backend, gf);
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        printf("  [FAIL] %s graph computation failed\n", ggml_backend_name(backend));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return {};
+    }
 
     std::vector<float> res(ggml_nelements(out));
     ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
@@ -821,7 +828,7 @@ static void probe_attn_noflash(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * qq = turbo ? ggml_turbo_wht(ctx, q, 0, 0, innerq_scale) : q;
         // mirrors build_attn_mha's non-FA branch: kq = mul_mat(k, q); softmax; kqv = mul_mat(v_transposed, kq)
         ggml_tensor * kq = ggml_mul_mat(ctx, k, qq);
-        ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        GGML_ASSERT(ggml_prec_set_acc(kq, GGML_PREC_F32));
         kq = ggml_soft_max_ext(ctx, kq, nullptr, scale, 0.0f);
         // Mirror build_attn_mha's FIXED !v_trans branch: block-quantized V
         // cannot be transposed post-hoc, so quantized V is dequantized to F32
@@ -928,6 +935,77 @@ static void probe_fa_f16(ggml_backend_t cpu, ggml_backend_t sycl,
     if (!sok) { skip(label, "SYCL reports f16 FA unsupported"); return; }
     if (test.size() != ref.size() || ref.empty()) {
         printf("  [FAIL] %-28s size mismatch\n", label); g_failures++; return;
+    }
+    verdict(label, compare(test, ref), Tol::STD, Exp::GATE);
+}
+
+// Test the oneMKL mask and chunk offsets with a full 8192-key chunk and a
+// short tail. Set GGML_SYCL_MKL_FA_Q_TILE=73 to also split query heads.
+static void probe_mkl_masked(ggml_backend_t cpu, ggml_backend_t sycl, ggml_type type, bool quants_first) {
+    constexpr int d = 128, nq = 32, nkv = 8192 + 137, nhkv = 2, nhq = 7 * nhkv, batches = 2;
+    auto q = gen_normal(d * nq * nhq * batches, 0xFAC1u);
+    auto k = quantize_host(type, gen_normal(d * nkv * nhkv, 0xFAC2u), d, nkv * nhkv);
+    auto v = quantize_host(type, gen_normal(d * nkv * nhkv, 0xFAC3u), d, nkv * nhkv);
+    std::vector<ggml_fp16_t> mask(nkv * nq * nhkv);
+    for (int h = 0; h < nhkv; ++h) {
+        for (int i = 0; i < nq; ++i) {
+            // First row fully masked, last row sees only the last key.
+            // Raise the tail scores to force rescaling of earlier chunks.
+            const int prefix = i == 0 ? nkv : i == nq - 1 ? nkv - 1 : i * 13 + h;
+            for (int j = 0; j < nkv; ++j) {
+                const float bias = j < prefix ? -INFINITY : j < 8192 ? 0.0f : 4.0f + h;
+                mask[(h * nq + i) * nkv + j] = ggml_fp32_to_fp16(bias);
+            }
+        }
+    }
+
+    auto run = [&](ggml_backend_t backend) {
+        auto build = [&](ggml_context * ctx) {
+            auto kv = [&](const char * name) {
+                // Two interleaved heads broadcast over batches via a zero batch stride.
+                ggml_tensor * t = ggml_new_tensor_3d(ctx, type, d, nhkv, nkv);
+                ggml_set_name(t, name);
+                if (backend == sycl && quants_first) {
+                    t->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+                }
+                return ggml_view_4d(ctx, t, d, nkv, nhkv, batches, t->nb[2], t->nb[1], 0, 0);
+            };
+            auto * qt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, nq, nhq, batches);
+            auto * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkv, nq, nhkv, 1);
+            ggml_set_name(qt, "q");
+            ggml_set_name(m, "m");
+            return ggml_flash_attn_ext(ctx, qt, kv("k"), kv("v"), m, 1.0f / std::sqrt(float(d)), 0.0f, 0.0f);
+        };
+        auto set = [&](ggml_context * ctx) {
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "q"), q.data(), 0, q.size() * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), k.data(), 0, k.size());
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), v.data(), 0, v.size());
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        };
+        bool supported = false;
+        return run_on_backend(backend, build, set, &supported, backend == sycl ? std::optional<bool>(true) : std::nullopt);
+    };
+
+    const auto ref = run(cpu);
+    if (quants_first) {
+        q8_kv_quants_first_host(k);
+        q8_kv_quants_first_host(v);
+    }
+    const auto test = run(sycl);
+    char label[128];
+    snprintf(label, sizeof(label), "flash_attn %s%s [mkl masked/strided nq=32 GQA 14:2 nkv=%d]",
+             ggml_type_name(type), quants_first ? " quants-first" : "", nkv);
+    if (test.size() != ref.size() || ref.empty()) {
+        printf("  [FAIL] %s missing output\n", label);
+        g_failures++;
+        return;
+    }
+    for (size_t i = 0; i < test.size(); ++i) {
+        if (!std::isfinite(test[i]) || ((i / (d * nhq)) % nq == 0 && test[i] != 0.0f)) {
+            printf("  [FAIL] %s invalid output at %zu\n", label, i);
+            g_failures++;
+            return;
+        }
     }
     verdict(label, compare(test, ref), Tol::STD, Exp::GATE);
 }
@@ -1077,12 +1155,30 @@ int main() {
     // n_q >= 32 with n_kv >= 1024, GQA and a mask, so [4]/[4b] (n_kv=256) never
     // reach it. Llama-3.1-8B with q8_0/q8_0 KV went NaN past ctx 512 because
     // that route decoded quants-first rows as canonical q8_0 (2026-09-05).
-    // Check MKL selection and both KV layouts regardless of the runtime default.
-    printf("\n[4c] flash attention MKL prefill (d=128, n_q=64, GQA 4:1, n_kv>=1024) - GATE, f16 + q8_0\n");
+    // Explicit MKL-off runs must exercise fallback on the same inputs.
+    const char * mkl_env = getenv("GGML_SYCL_ENABLE_MKL_FA");
+    const bool mkl_enabled = !mkl_env || strcmp(mkl_env, "0") != 0;
+    const char * prefill = mkl_enabled ? "mkl" : "fallback";
+    printf("\n[4c] flash attention %s prefill (d=128, n_q=64, GQA 4:1, n_kv>=1024) - GATE, f16 + q8_0\n", prefill);
     for (int64_t n_kv : {1024, 2048}) {
-        probe_fa_f16(cpu, sycl, 128, 64, "mkl", 4, 1, n_kv);
+        probe_fa_f16(cpu, sycl, 128, 64, prefill, 4, 1, n_kv);
         for (int q8_layout : {0, 1}) {
-            probe_flash_attn(cpu, sycl, GGML_TYPE_Q8_0, "q8_0", 128, 64, "mkl", Exp::GATE, /*force=*/true, 4, 1, n_kv, q8_layout);
+            probe_flash_attn(cpu, sycl, GGML_TYPE_Q8_0, "q8_0", 128, 64, prefill, Exp::GATE, /*force=*/true, 4, 1, n_kv, q8_layout);
+        }
+    }
+
+    const char * mkl_test = getenv("LLAMA_TEST_MKL_FA");
+    if (mkl_test && strcmp(mkl_test, "1") == 0) {
+        printf("\n[4d] flash attention MKL boundaries and mask offsets\n");
+        probe_fa_f16(cpu, sycl, 128, 31, "fallback", 4, 1, 1024);
+        probe_fa_f16(cpu, sycl, 128, 32, "fallback", 4, 1, 1016);
+        probe_fa_f16(cpu, sycl, 128, 32, prefill, 7, 1, 1024);
+        probe_fa_f16(cpu, sycl, 128, 512, prefill, 4, 1, 8192);
+        // Multi-head masks are only supported by the MKL route.
+        if (mkl_enabled) {
+            probe_mkl_masked(cpu, sycl, GGML_TYPE_F16, false);
+            probe_mkl_masked(cpu, sycl, GGML_TYPE_Q8_0, false);
+            probe_mkl_masked(cpu, sycl, GGML_TYPE_Q8_0, true);
         }
     }
 
@@ -1589,6 +1685,22 @@ int main() {
                     // not a regression catcher.
     } else {
         printf("\n[8] InnerQ FA - SKIPPED (set LLAMA_TEST_INNERQ=1 to opt in; default OFF per P3.2 section 5 default-state)\n");
+    }
+
+    // Recreate pool owners in one process so virtual ranges are released before reuse.
+    printf("\n[9] backend pool teardown and reuse\n");
+    ggml_backend_free(sycl);
+    sycl = nullptr;
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        sycl = ggml_backend_sycl_init(0);
+        if (!sycl) {
+            printf("  [FAIL] pool reuse backend initialization\n");
+            g_failures++;
+            break;
+        }
+        probe_mul_mat(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0 pool reuse", 128, 64);
+        ggml_backend_free(sycl);
+        sycl = nullptr;
     }
 
     printf("\n== summary: %d GATE-FAIL, %d XPASS (promote to GATE!), %d xfail (expected-broken), %d SKIP ==\n",

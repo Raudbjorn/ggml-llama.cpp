@@ -1,0 +1,1575 @@
+{
+  "schema_version": 1,
+  "recovered_on": "2026-10-09",
+  "comparison_revision": "77bd2604c",
+  "archive_root": "/mnt/mrgr/research-rescue",
+  "manifest_sha256": "d08520def719aa58f4b27c0cfcd7342ae762b10e85a4d6d804e1fb60c2d8679e",
+  "manifest_entries_verified": 2652,
+  "manifest_hash_mismatches": 0,
+  "markdown_files": 281,
+  "distinct_markdown_contents": 92,
+  "exact_contents_at_comparison_revision": 51,
+  "scope": "Markdown provenance and planning dispositions. Raw supporting artifacts remain in the rescue and canonical research corpus; all manifest entries were hash-verified. No experiments rerun.",
+  "entries": [
+    {
+      "sha256": "c33beafd682083c42c2fe3473bea5248525829e51772784b13181744d7c8bfbb",
+      "archive_paths": [
+        "README.md"
+      ],
+      "canonical_paths": [],
+      "exact_at_comparison_revision": false,
+      "disposition": "context_only",
+      "recovery_destinations": [],
+      "note": "Archive provenance or obsolete tooling; no implementation plan restored."
+    },
+    {
+      "sha256": "6d81d2616c588963da8b73366a7d63c0b1d5a997f735e58eb8e7ed070bb2f256",
+      "archive_paths": [
+        "_inventory/raudbjorn-checkout-search-2026-10-09.md"
+      ],
+      "canonical_paths": [],
+      "exact_at_comparison_revision": false,
+      "disposition": "context_only",
+      "recovery_destinations": [],
+      "note": "Archive provenance or obsolete tooling; no implementation plan restored."
+    },
+    {
+      "sha256": "876a5cb8470f2fb225a819049f7ca3e58d593c5140be8942deaed839a90c46bc",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/2026-07-09-a770-benchmark-results-incremental.md",
+        "strt/ggml-llama-plans/docs/research/2026-07-09-a770-benchmark-results-incremental.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/2026-07-09-a770-benchmark-results-incremental.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/2026-07-09-a770-benchmark-results-incremental.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "c2e095238b7e6361478950fbaecec94945721e6444b6a10e3d5b7845d931d81e",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/2026-07-09-a770-skipped-cases-ledger.md",
+        "strt/ggml-llama-plans/docs/research/2026-07-09-a770-skipped-cases-ledger.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/2026-07-09-a770-skipped-cases-ledger.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/2026-07-09-a770-skipped-cases-ledger.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "8508271a9f63329d5f11f2f7be211dc5f1052d8e601f0d7431602ec7dabc1656",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/2026-07-09-fork-vs-upstream-overview.md",
+        "strt/ggml-llama-plans/docs/research/2026-07-09-fork-vs-upstream-overview.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/2026-07-09-fork-vs-upstream-overview.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/2026-07-09-fork-vs-upstream-overview.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "59662e690b4763f753ba9f1d8cced2b22b7b2e267fe96cd13d607f64d58b0e79",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/a770-fork-unique-2026-07-09/summary.md",
+        "strt/ggml-llama-plans/docs/research/a770-fork-unique-2026-07-09/summary.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/a770-fork-unique-2026-07-09/summary.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/a770-fork-unique-2026-07-09/summary.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "d186641e1b9f8961922a79e5ee8d5a6786ba8425f4713feac797d552692af680",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/coherence-2026-07-09/summary.md",
+        "strt/ggml-llama-plans/docs/research/coherence-2026-07-09/summary.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/coherence-2026-07-09/summary.md",
+        "strt/ggml-llama-fix/docs/research/sycl/coherence-2026-07-09/summary.md",
+        "strt/ggml-llama-sync/docs/research/sycl/coherence-2026-07-09/summary.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/coherence-2026-07-09/summary.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/coherence-2026-07-09/summary.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "8fed7c1d16d916882806ca408eaf8d11a5ed29d0a8ff1e599745735609d94111",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-campaign-2026-07-25/mistral-d16384/product.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-campaign-2026-07-25/mistral-d16384/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-campaign-2026-07-25/mistral-d16384/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-campaign-2026-07-25/mistral-d16384/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-campaign-2026-07-25/mistral-d16384/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-campaign-2026-07-25/mistral-d16384/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "c315255a2026992d666a2bd4ebe628e9d7912873f80125d9ad343cbd3693d152",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d16384/product.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d16384/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d16384/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d16384/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d16384/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d16384/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "ad3a89beb98e07544bbeb3bc3ed1dc1ced2922506821d49242e77aa769401914",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d8192/product.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d8192/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d8192/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d8192/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d8192/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-f16-f16-d8192/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "2f668f62e4ad27dd3914ffb9f6ca60fdbce654f8d0e3d1cb4e7b217c61822b64",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d16384/product.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d16384/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d16384/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d16384/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d16384/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d16384/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "d5b5b115a43140ac2e340c13ba91f505efb039996f31d530432397b6cdfc37ac",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d4096/product.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d4096/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d4096/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d4096/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d4096/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d4096/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "10f4a58422cf51f5cdae7da41cfdd8516afebef470a22ba0af1fcca0addd8bc6",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d8192/product.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d8192/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d8192/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d8192/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d8192/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-campaign-2026-08-13-llama31-coverage/cell-q8_0-q8_0-d8192/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "a5f6a48e25ce84816157ccfc5261f8f105ac9cbe0d1b78ea62bfe41a25f8b63c",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/fa-occupancy-prereg-2026-07-25.md",
+        "strt/ggml-llama-plans/docs/research/fa-occupancy-prereg-2026-07-25.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/fa-occupancy-prereg-2026-07-25.md",
+        "strt/ggml-llama-fix/docs/research/sycl/fa-occupancy-prereg-2026-07-25.md",
+        "strt/ggml-llama-sync/docs/research/sycl/fa-occupancy-prereg-2026-07-25.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/fa-occupancy-prereg-2026-07-25.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "3a287c8b5bfa8198f11212cfae2016b9a410b7543bfd127f3a54302caf2d2da1",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/ffn-fusion-campaign-2026-07-26/product.md",
+        "strt/ggml-llama-plans/docs/research/ffn-fusion-campaign-2026-07-26/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/ffn-fusion-campaign-2026-07-26/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/ffn-fusion-campaign-2026-07-26/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/ffn-fusion-campaign-2026-07-26/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/ffn-fusion-campaign-2026-07-26/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "cc0c1552c36a662e569d9de1ea339d73824b0ec2ee8e7c13c9fd16e6130346b7",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/p4.5a-turbo4-capacity-reopen-2026-08-13.md",
+        "strt/ggml-llama-plans/docs/research/p4.5a-turbo4-capacity-reopen-2026-08-13.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/turbo/p4.5a-turbo4-capacity-reopen-2026-08-13.md",
+        "strt/ggml-llama-fix/docs/research/turbo/p4.5a-turbo4-capacity-reopen-2026-08-13.md",
+        "strt/ggml-llama-sync/docs/research/turbo/p4.5a-turbo4-capacity-reopen-2026-08-13.md"
+      ],
+      "canonical_paths": [
+        "docs/research/turbo/p4.5a-turbo4-capacity-reopen-2026-08-13.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "b277d90ea42d4c38ea175c6294f329ef4c5c45459decd4f0dea9848187792d16",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/p4.6-canonical-advanced-ideas-2026-07-11.md",
+        "strt/ggml-llama-plans/docs/research/p4.6-canonical-advanced-ideas-2026-07-11.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/turbo/p4.6-canonical-advanced-ideas-2026-07-11.md",
+        "strt/ggml-llama-fix/docs/research/turbo/p4.6-canonical-advanced-ideas-2026-07-11.md",
+        "strt/ggml-llama-sync/docs/research/turbo/p4.6-canonical-advanced-ideas-2026-07-11.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/p4.6-canonical-advanced-ideas-2026-07-11.md"
+      ],
+      "canonical_paths": [
+        "docs/research/turbo/p4.6-canonical-advanced-ideas-2026-07-11.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "3095a1ab3748cc486daa174da396bbd2cc0292a567013b4ecd4ab3f2f23b2b17",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/p6.6b-graph-profile-crash-fix-2026-08-15.md",
+        "strt/ggml-llama-plans/docs/research/p6.6b-graph-profile-crash-fix-2026-08-15.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/p6.6b-graph-profile-crash-fix-2026-08-15.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "a0403a03b300a432f302d35e9a2a194a34273e98be7a69eb866f8a52025beb92",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/p6.8-harness-smoke-2026-08-13/rowless-cell/product.md",
+        "strt/ggml-llama-plans/docs/research/p6.8-harness-smoke-2026-08-13/rowless-cell/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/p6.8-harness-smoke-2026-08-13/rowless-cell/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/p6.8-harness-smoke-2026-08-13/rowless-cell/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/p6.8-harness-smoke-2026-08-13/rowless-cell/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/p6.8-harness-smoke-2026-08-13/rowless-cell/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "b8ae64720a6540e1b4b1fd9c68bc92f4bc9d738678d7b58f8f94912730c2e472",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/pr51-thetom-integration.md",
+        "strt/ggml-llama-plans/docs/research/pr51-thetom-integration.md"
+      ],
+      "canonical_paths": [
+        "docs/research/turbo/pr51-thetom-integration.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "b536695790b6b38fe5189597b5eac9c8bb0a6bf45307a6dc447757dd0f6c5ec2",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/round2-decode-probes-2026-08-13.md",
+        "strt/ggml-llama-plans/docs/research/round2-decode-probes-2026-08-13.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/round2-decode-probes-2026-08-13.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "7737042b52b6771c104819dec1bd1713101a34d6ba9b666b319a0db861986f9b",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/round2-decode-probes-2026-08-13/c0-submission/default-regime/product.md",
+        "strt/ggml-llama-plans/docs/research/round2-decode-probes-2026-08-13/c0-submission/default-regime/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/default-regime/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/default-regime/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/default-regime/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/default-regime/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "ae2423db3a6670c0c716015311891713790d0d12ab5701f51308040b8771e799",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/round2-decode-probes-2026-08-13/c0-submission/imm0/product.md",
+        "strt/ggml-llama-plans/docs/research/round2-decode-probes-2026-08-13/c0-submission/imm0/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm0/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm0/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm0/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm0/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "27cf2fc1037162bd3ee57de44ec330acd18d49001fb04e4d78d4e21c75b57223",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/round2-decode-probes-2026-08-13/c0-submission/imm1/product.md",
+        "strt/ggml-llama-plans/docs/research/round2-decode-probes-2026-08-13/c0-submission/imm1/product.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm1/product.md",
+        "strt/ggml-llama-fix/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm1/product.md",
+        "strt/ggml-llama-sync/docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm1/product.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/round2-decode-probes-2026-08-13/c0-submission/imm1/product.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "8a42a78c7b18924cd28a7d8583c4577659edabd88320a6638dd0983f4a7fe728",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/standard-sycl-baseline-2026-07-11.md",
+        "strt/ggml-llama-plans/docs/research/standard-sycl-baseline-2026-07-11.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/standard-sycl-baseline-2026-07-11.md",
+        "strt/ggml-llama-fix/docs/research/sycl/standard-sycl-baseline-2026-07-11.md",
+        "strt/ggml-llama-sync/docs/research/sycl/standard-sycl-baseline-2026-07-11.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/standard-sycl-baseline-2026-07-11.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/standard-sycl-baseline-2026-07-11.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "130d2320f40e1810621a89be54924b4ce0e4d44d0620f2ead7487395d353b1f9",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/standard-sycl-upstream-ab-2026-07-11.md",
+        "strt/ggml-llama-plans/docs/research/standard-sycl-upstream-ab-2026-07-11.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md",
+        "strt/ggml-llama-fix/docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md",
+        "strt/ggml-llama-sync/docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/standard-sycl-upstream-ab-2026-07-11.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "cc6b2be32600fd0f988f62533f0f46e64c3a0da2e2674dd8b5638da406e1fae3",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/sycl-a770-p5-performance-campaign-2026-07-19.md",
+        "strt/ggml-llama-plans/docs/research/sycl-a770-p5-performance-campaign-2026-07-19.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-a770-p5-performance-campaign-2026-07-19.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "d6621c24a7e333ffb0bd4d1535f6c26977858f52842df8791938ccb4f1843ea0",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/sycl-a770-round2-decode-candidates-2026-07-25.md",
+        "strt/ggml-llama-plans/docs/research/sycl-a770-round2-decode-candidates-2026-07-25.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-a770-round2-decode-candidates-2026-07-25.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "dfe60a068adcd9864efaa31bfc1d688178a524a380a2aeb74e7eb7869fc21018",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/sycl-a770-round2-report-2026-07-26.md",
+        "strt/ggml-llama-plans/docs/research/sycl-a770-round2-report-2026-07-26.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-a770-round2-report-2026-07-26.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-a770-round2-report-2026-07-26.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-a770-round2-report-2026-07-26.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-a770-round2-report-2026-07-26.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "8b9e58abec7bd9165b3a0e1724c290097ced0cc121d68f4cc9341e1af2d001c7",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/sycl-build-runtime-pins.md",
+        "strt/ggml-llama-plans/docs/research/sycl-build-runtime-pins.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/sycl-build-runtime-pins.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/sycl-build-runtime-pins.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "067af36cd8648f6960a35f16517d3e0b20d5709e162d8b662a1e128d4d4463f2",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/sycl-q8-context-2048-nan.md",
+        "strt/ggml-llama-plans/docs/research/sycl-q8-context-2048-nan.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-q8-context-2048-nan.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-q8-context-2048-nan.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-q8-context-2048-nan.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-q8-context-2048-nan.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "de762573fa5d81abb8f2b3a3c65eb7dd4778e983bda82bf3e257df95898fa70b",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/turbo3-quality-gate-llama31-8b-2026-09.md",
+        "strt/ggml-llama-plans/docs/research/turbo3-quality-gate-llama31-8b-2026-09.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/turbo/turbo3-quality-gate-llama31-8b-2026-09.md",
+        "strt/ggml-llama-fix/docs/research/turbo/turbo3-quality-gate-llama31-8b-2026-09.md",
+        "strt/ggml-llama-sync/docs/research/turbo/turbo3-quality-gate-llama31-8b-2026-09.md"
+      ],
+      "canonical_paths": [
+        "docs/research/turbo/turbo3-quality-gate-llama31-8b-2026-09.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "af55cb16ab9e6377db340ec2a2c7f26cd6deec44c7c0bb00ded395efa7f5f9ec",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/docs/research/upstream-fa-occupancy-issue-draft-2026-08-13.md",
+        "strt/ggml-llama-plans/docs/research/upstream-fa-occupancy-issue-draft-2026-08-13.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/upstream-fa-occupancy-issue-draft-2026-08-13.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "489890ffadc2cc91fe27749dd1709f79ad36f920722e207ee2d555b88acfb7fc",
+      "archive_paths": [
+        "ggml-llama.cpp-re-tom/turbo-fa-research-artifact.md",
+        "strt/ggml-llama-plans/turbo-fa-research-artifact.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/turbo/turbo-fa-research-artifact.md",
+        "strt/ggml-llama-fix/docs/research/turbo/turbo-fa-research-artifact.md",
+        "strt/ggml-llama-sync/docs/research/turbo/turbo-fa-research-artifact.md",
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/turbo-fa-research-artifact.md"
+      ],
+      "canonical_paths": [
+        "docs/research/turbo/turbo-fa-research-artifact.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "d3fdc9173e32ec20166cbf22d8568fda145b2d31449d7cf8100d8022fd41e75c",
+      "archive_paths": [
+        "strt/ggml-llama-fix/docs/research/software-stack/sycl-build-runtime-pins.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/sycl-build-runtime-pins.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "e1ed708f997584e38f48c147aaeb02437467ed685317279b36529027ff486517",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/.claude/agents/docs-research-writer.md",
+        "strt/ggml-llama-sync/.claude/agents/docs-research-writer.md"
+      ],
+      "canonical_paths": [
+        ".claude/agents/docs-research-writer.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "context_only",
+      "recovery_destinations": [],
+      "note": "Archive provenance or obsolete tooling; no implementation plan restored."
+    },
+    {
+      "sha256": "9c216a48f13b30bce7c951630d8fe549dcf93f6d52f71012a7db490005b9e6e4",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/README.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/README.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/README.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "0b0c80e5199315371668febfa68c3b627825d0abc7812b4739205c96aa82d83f",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-01-bench-token-count.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-01-bench-token-count.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-01-bench-token-count.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "77c41846dfce1fe634b89f0829d0f650e14eb68c7bb45bf38715676b23f41095",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-02-min-free-memory.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-02-min-free-memory.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-02-min-free-memory.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "2794ce9b20d269c91b1f47d6039f6422ca2a1101880fc5ba4fdcef692781cbad",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-03-memory-only-floor.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-03-memory-only-floor.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-03-memory-only-floor.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "88e06f0f9771f78612c3f0a3d104272ec61b7a7c1385196053db63bc4c20bc67",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-04-cycle-log.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-04-cycle-log.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-04-cycle-log.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "003c63e5006f4f6eff0ca7adf7424653cc1004c011226718875a06d460172424",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-05-topk-prefilter.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-05-topk-prefilter.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/kmic68-05-topk-prefilter.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "1f4a05e96085ff9ba7273939b10d32d91fa326918d5742f9c29e05e4a3719483",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-06-speculative-sampling.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-06-speculative-sampling.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/kmic68-06-speculative-sampling.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "d452209aaf32250eae07d2e3219a2e6a39c10d94ba51b7b2db25f0024f2d6781",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-07-block-verify.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-07-block-verify.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-07-block-verify.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "e4070d5d020b993394887c3c2aba5e19efe85e7fa520850adf3396be8c9e6923",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-08-draft-ubatch-cap.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-08-draft-ubatch-cap.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/kmic68-08-draft-ubatch-cap.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "8aea670b90dd1eddac27b1baeeef2c8f213b1009aed8a85929a60d3a2aafd4e3",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-09-padded-verify.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-09-padded-verify.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/kmic68-09-padded-verify.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "1b394e99124df540c2a7b12c5afc0eff7688068733f20fe8af1cf0a1b8f1ff21",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-10-pcum-draft-width.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-10-pcum-draft-width.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/kmic68-10-pcum-draft-width.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "e34550fe6a576fd48a1d581ef743492da9998beedb15b28a13e6286baadcab43",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-11-fp32-vkq-fold.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-11-fp32-vkq-fold.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-11-fp32-vkq-fold.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "e84fa0c6f6f18f48f9fdc17830bbaeb38d8658e982ca510f91163df0892907bb",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/plans/kmic68-12-non-materialised-mask.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-12-non-materialised-mask.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-12-non-materialised-mask.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "414151220991f8200e922632bd634c8c8d6ceae5d394e83cc433997332360e9f",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/README.md",
+        "strt/ggml-llama-fix/docs/research/README.md",
+        "strt/ggml-llama-sync/docs/research/README.md"
+      ],
+      "canonical_paths": [
+        "docs/research/README.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "dcd6a2215427101f4278f5680ae0d7ce5994172eac315e781c2994facb86abe2",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/software-stack/sycl-build-runtime-pins.md",
+        "strt/ggml-llama-sync/docs/research/software-stack/sycl-build-runtime-pins.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/sycl-build-runtime-pins.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "35772dc4ea80c73768706d289ece9f73c98b6aae215293a087a027d5c7e8ec3c",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md",
+        "strt/ggml-llama-fix/docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md",
+        "strt/ggml-llama-sync/docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "0a91c5e5fddce1f3ce5cd204844e334496c17febcbd155c2739c38bea4c27761",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl-xmx-gather-dg2-aot-2026-09-28.md",
+        "strt/ggml-llama-sync/docs/research/sycl-xmx-gather-dg2-aot-2026-09-28.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl-xmx-gather-dg2-aot-2026-09-28.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-03-backend-capability-gaps.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "695b7213a50f971af2e09607b4ff2e80bb034a5032d2ce1a4cd008159aac0c42",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/2026-07-09-a770-benchmark-results-incremental.md",
+        "strt/ggml-llama-fix/docs/research/sycl/2026-07-09-a770-benchmark-results-incremental.md",
+        "strt/ggml-llama-sync/docs/research/sycl/2026-07-09-a770-benchmark-results-incremental.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/2026-07-09-a770-benchmark-results-incremental.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "93ac31c04c5a8c7867f65bdc618db83ef0befcc5fc2e65e5bb38c3063fc98948",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/2026-07-09-a770-skipped-cases-ledger.md",
+        "strt/ggml-llama-fix/docs/research/sycl/2026-07-09-a770-skipped-cases-ledger.md",
+        "strt/ggml-llama-sync/docs/research/sycl/2026-07-09-a770-skipped-cases-ledger.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/2026-07-09-a770-skipped-cases-ledger.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-04-quality-and-capacity.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "9beacc86b3a69acd13698c4f6d65a5b8f1b9952ddcbcb0c5d9218375cf1529bf",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/2026-07-09-fork-vs-upstream-overview.md",
+        "strt/ggml-llama-fix/docs/research/sycl/2026-07-09-fork-vs-upstream-overview.md",
+        "strt/ggml-llama-sync/docs/research/sycl/2026-07-09-fork-vs-upstream-overview.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/2026-07-09-fork-vs-upstream-overview.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "edf4b96d6279a7e303908fecb5f01bcd35e2b1226a0c0f5fa0900c988e00a5d3",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/a770-fork-unique-2026-07-09/summary.md",
+        "strt/ggml-llama-fix/docs/research/sycl/a770-fork-unique-2026-07-09/summary.md",
+        "strt/ggml-llama-sync/docs/research/sycl/a770-fork-unique-2026-07-09/summary.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/a770-fork-unique-2026-07-09/summary.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "e55d71776e5f7330910dfa4e70966946c08a3d1718b66b78d8535dd336635962",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/ornith-a770-perf-research-2026-09-27.md",
+        "strt/ggml-llama-sync/docs/research/sycl/ornith-a770-perf-research-2026-09-27.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/ornith-a770-perf-research-2026-09-27.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md",
+        "docs/plans/rescue-03-backend-capability-gaps.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "98f4254d40ac9b374042ee071700b1019e66a4f3e6d2c098790c5a627a2a5d3e",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/p6.6b-graph-profile-crash-fix-2026-08-15.md",
+        "strt/ggml-llama-fix/docs/research/sycl/p6.6b-graph-profile-crash-fix-2026-08-15.md",
+        "strt/ggml-llama-sync/docs/research/sycl/p6.6b-graph-profile-crash-fix-2026-08-15.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/p6.6b-graph-profile-crash-fix-2026-08-15.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "9e5060d5f326439572775141de50521296e73d01ecf223fdf7dfad3ad93e09e0",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/round2-decode-probes-2026-08-13.md",
+        "strt/ggml-llama-fix/docs/research/sycl/round2-decode-probes-2026-08-13.md",
+        "strt/ggml-llama-sync/docs/research/sycl/round2-decode-probes-2026-08-13.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/round2-decode-probes-2026-08-13.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "c25fa9e1ee0978c6588012ff578ac50cbababb32fa77595825e5a2804e7b9769",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-a770-p5-performance-campaign-2026-07-19.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-a770-p5-performance-campaign-2026-07-19.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-a770-p5-performance-campaign-2026-07-19.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-a770-p5-performance-campaign-2026-07-19.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "394ea3664674038017353dc3966dfd8016756d94b691a3aad50a06f5e3394a27",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-a770-round2-decode-candidates-2026-07-25.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-a770-round2-decode-candidates-2026-07-25.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-a770-round2-decode-candidates-2026-07-25.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-a770-round2-decode-candidates-2026-07-25.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "120b5e595f5ef21e4dca0d85631cbc8b678e2a892132d7e1a13fd638ad6f9426",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-prefetch-second-queue-2026-09-28.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-prefetch-second-queue-2026-09-28.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-prefetch-second-queue-2026-09-28.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-prefetch-second-queue-2026-09-28.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "e18f3691b006847eacfcf670644e448fc15c9ec8e2dd663ec139f6b1169b5481",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/upstream-fa-occupancy-issue-draft-2026-08-13.md",
+        "strt/ggml-llama-fix/docs/research/sycl/upstream-fa-occupancy-issue-draft-2026-08-13.md",
+        "strt/ggml-llama-sync/docs/research/sycl/upstream-fa-occupancy-issue-draft-2026-08-13.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/upstream-fa-occupancy-issue-draft-2026-08-13.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "c926f10cdeb676ecaf13181d118230a50557e8a0d31f91a79c381083e53ad2ac",
+      "archive_paths": [
+        "strt/ggml-llama-kmic68-pr/docs/research/turbo/pr51-thetom-integration.md",
+        "strt/ggml-llama-fix/docs/research/turbo/pr51-thetom-integration.md",
+        "strt/ggml-llama-sync/docs/research/turbo/pr51-thetom-integration.md"
+      ],
+      "canonical_paths": [
+        "docs/research/turbo/pr51-thetom-integration.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "505ad2cc8d5f91e865635d437fe099122142a4b7216973f153914528f224563b",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/README.md",
+        "strt/ggml-llama-fix/docs/plans/README.md",
+        "strt/ggml-llama-sync/docs/plans/README.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/README.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/README.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "18dfb63965dc0f7ab6a16e5f616668c101493b250127c36ff408e1cc51b99b8a",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-01-bench-token-count.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-01-bench-token-count.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-01-bench-token-count.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-01-bench-token-count.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-01-bench-token-count.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "417e2dc35192ff42681209b71e394c5700d866d5062113ffb475efc43b91add5",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-02-min-free-memory.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-02-min-free-memory.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-02-min-free-memory.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-02-min-free-memory.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-02-min-free-memory.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "1f02b709fb45748a3e795df64bc5b8956b36eb2c5da2411c00de1a0dea6aa648",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-03-memory-only-floor.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-03-memory-only-floor.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-03-memory-only-floor.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-03-memory-only-floor.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-03-memory-only-floor.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "730552b0e0e38b4cf6d852a083b17aa30fca1c2d071d75fd8f82a2f1b6224179",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-04-cycle-log.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-04-cycle-log.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-04-cycle-log.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-04-cycle-log.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-04-cycle-log.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "466a1515dc4be8ba44b48a8c34e44000f0a6a610d0736be8075572d89bb54271",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-05-topk-prefilter.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-05-topk-prefilter.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-05-topk-prefilter.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-05-topk-prefilter.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-05-topk-prefilter.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "55cd3282733c9f65c2099ce759486169e8cc4019ef5703b3af3f332ae77691de",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-06-speculative-sampling.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-06-speculative-sampling.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-06-speculative-sampling.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-06-speculative-sampling.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-06-speculative-sampling.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "e0c97c1fab9fa4ccf3bfb6f85b236f43a44e3849be29cbea73a15acb3f2f7575",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-07-block-verify.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-07-block-verify.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-07-block-verify.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-07-block-verify.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-07-block-verify.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "ee0a2264cb4b1d7859f06613f8d56084d41c0cc4e3a31925d79578ef01b4ab68",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-08-draft-ubatch-cap.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-08-draft-ubatch-cap.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-08-draft-ubatch-cap.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-08-draft-ubatch-cap.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-08-draft-ubatch-cap.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "45d6d723eec75b1d0c07c0c3df5dc4212bb4f985cd46d9cb7370d27b88276f88",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-09-padded-verify.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-09-padded-verify.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-09-padded-verify.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-09-padded-verify.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-09-padded-verify.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "fd2cf9380428a6a0e6e4e0248220d47b802f58f4d3501b39124614dfffb2151d",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-10-pcum-draft-width.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-10-pcum-draft-width.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-10-pcum-draft-width.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-10-pcum-draft-width.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-10-pcum-draft-width.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "93790fa4a82909e8b6a61ab6c1028e96b2a11dedc692c994809e40df36aaba5c",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-11-fp32-vkq-fold.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-11-fp32-vkq-fold.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-11-fp32-vkq-fold.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-11-fp32-vkq-fold.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-11-fp32-vkq-fold.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "7205d794f5eafc1b91cfb94b51ddd240073ac4883a1cae95bf27049b4fd33694",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/plans/kmic68-12-non-materialised-mask.md",
+        "strt/ggml-llama-fix/docs/plans/kmic68-12-non-materialised-mask.md",
+        "strt/ggml-llama-sync/docs/plans/kmic68-12-non-materialised-mask.md"
+      ],
+      "canonical_paths": [
+        "docs/plans/kmic68-12-non-materialised-mask.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/kmic68-12-non-materialised-mask.md"
+      ],
+      "note": "Current Kmic plan remains authoritative; P09/P10/P11 receive narrowly scoped recoveries. Later PR99 corrections retained."
+    },
+    {
+      "sha256": "2f639a910548abab3a07775421eb0b2e05db703e056ecfb1570e451a50215862",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/ngxson-branch-evaluation-2026-09-27.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/ngxson-branch-evaluation-2026-09-27.md",
+        "strt/ggml-llama-fix/docs/research/sycl/ngxson-branch-evaluation-2026-09-27.md",
+        "strt/ggml-llama-sync/docs/research/sycl/ngxson-branch-evaluation-2026-09-27.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/ngxson-branch-evaluation-2026-09-27.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md",
+        "docs/plans/rescue-03-backend-capability-gaps.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "3a8dba1e3bcf919d6bc50e498dc03fed5e69eeaa1b6664f72cdbf5facb142ec4",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/ornith-a770-perf-research-2026-09-27.md",
+        "strt/ggml-llama-fix/docs/research/sycl/ornith-a770-perf-research-2026-09-27.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/ornith-a770-perf-research-2026-09-27.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md",
+        "docs/plans/rescue-03-backend-capability-gaps.md"
+      ],
+      "note": "Older variant lacks the correction that DG2 probes exercised fallback GEMM, not SG16 XMX gather."
+    },
+    {
+      "sha256": "a5378b998b9c0021564387dc39a8a3f457bd54a107e9e53fc7b45a980780555d",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/qwen4exp-mtp-correctness-2026-10-04.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/speculative/qwen4exp-mtp-correctness-2026-10-04.md",
+        "strt/ggml-llama-fix/docs/research/speculative/qwen4exp-mtp-correctness-2026-10-04.md",
+        "strt/ggml-llama-sync/docs/research/speculative/qwen4exp-mtp-correctness-2026-10-04.md"
+      ],
+      "canonical_paths": [
+        "docs/research/speculative/qwen4exp-mtp-correctness-2026-10-04.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-06-speculative-validation.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "944ffdfcf3731251dd9dc428f4d5e4f6195b57988d6b1eafb969f08adf4b0d98",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/software-stack/claude-research-1.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/software-stack/claude-research-1.md",
+        "strt/ggml-llama-fix/docs/research/software-stack/claude-research-1.md",
+        "strt/ggml-llama-sync/docs/research/software-stack/claude-research-1.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/claude-research-1.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "06209a2b2e550593a0766bf162205399f9e92a7ad3b7d9ce3fed808bd9701564",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/software-stack/google-research-1.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/software-stack/google-research-1.md",
+        "strt/ggml-llama-fix/docs/research/software-stack/google-research-1.md",
+        "strt/ggml-llama-sync/docs/research/software-stack/google-research-1.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/google-research-1.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "202089045168f36f6057bba7dc32d9406b0884931dabe6e866b7bc42eb4479f0",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/software-stack/google-research-2.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/software-stack/google-research-2.md",
+        "strt/ggml-llama-fix/docs/research/software-stack/google-research-2.md",
+        "strt/ggml-llama-sync/docs/research/software-stack/google-research-2.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/google-research-2.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "db521d868c150fd5e6e429b40a0e6a85a61a31122b301323f04dec184b5876b1",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/software-stack/openai-research-1.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/software-stack/openai-research-1.md",
+        "strt/ggml-llama-fix/docs/research/software-stack/openai-research-1.md",
+        "strt/ggml-llama-sync/docs/research/software-stack/openai-research-1.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/openai-research-1.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "5d56f562cacae3e24a5920bb9cf6669ab435de38ac5f3579a405d799a3f23567",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/speculative/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md",
+        "strt/ggml-llama-fix/docs/research/speculative/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md",
+        "strt/ggml-llama-sync/docs/research/speculative/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md"
+      ],
+      "canonical_paths": [
+        "docs/research/speculative/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-06-speculative-validation.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "15f8f5bfb098d934560f4c4408dc84c7d500c826955a2399570e80342742d538",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/sycl-fa-large-grf-2026-09-30.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-fa-large-grf-2026-09-30.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-fa-large-grf-2026-09-30.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-fa-large-grf-2026-09-30.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-fa-large-grf-2026-09-30.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-03-backend-capability-gaps.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "380c8cffd937d5fb915217cb0a15c210d5835f2dc63e8ce1dc86a241247b759e",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/sycl-moe-expert-paging-research-2026-09-27.md",
+        "strt/ggml-llama-kmic68-pr/docs/research/sycl/sycl-moe-expert-paging-research-2026-09-27.md",
+        "strt/ggml-llama-fix/docs/research/sycl/sycl-moe-expert-paging-research-2026-09-27.md",
+        "strt/ggml-llama-sync/docs/research/sycl/sycl-moe-expert-paging-research-2026-09-27.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-moe-expert-paging-research-2026-09-27.md"
+      ],
+      "exact_at_comparison_revision": true,
+      "disposition": "already_present",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "276b5a018835c3ede47df7b5c0c43a3b505cbdf2dde09a6c355f756033022953",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/sycl-prefetch-second-queue-2026-09-28.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-prefetch-second-queue-2026-09-28.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "abba550d167433951810215c7a24181dafda146d3228354a9033ef44966dc73c",
+      "archive_paths": [
+        "strt/ggml-llama-plans/docs/research/xe-kmd-bcs-copy-engine-2026-09-30.md"
+      ],
+      "canonical_paths": [
+        "docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-05-stack-copy-engine-and-placement.md"
+      ],
+      "note": "Use the canonical document and recovery ledger for remaining work and exclusions."
+    },
+    {
+      "sha256": "1af3492849a03301302164bf71ee09a359fc918d89ce6a972b3b3c30211048eb",
+      "archive_paths": [
+        "trim-aggregate/llama-cpp-llamalib-sdk/git-full/docs/research/sycl-a770-p5-performance-campaign-2026-07-19.md"
+      ],
+      "canonical_paths": [
+        "docs/research/sycl/sycl-a770-p5-performance-campaign-2026-07-19.md"
+      ],
+      "exact_at_comparison_revision": false,
+      "disposition": "superseded_variant",
+      "recovery_destinations": [
+        "docs/plans/rescue-02-decode-attribution.md"
+      ],
+      "note": "Older variant lacks the f16 speculative-exactness retraction; retain canonical corrected report."
+    },
+    {
+      "sha256": "35bb88f68346d4046be1a503360296b09aeff1cae78b47aee4504fd5ae13b149",
+      "archive_paths": [
+        "worktrees/pr-21067-dense-prefetch/docs/research/sycl-prefetch-dense-weights-2026-09-28.md"
+      ],
+      "canonical_paths": [],
+      "exact_at_comparison_revision": false,
+      "disposition": "unique_recovery",
+      "recovery_destinations": [
+        "docs/plans/rescue-01-dense-weight-prefetch.md"
+      ],
+      "note": "Historical measurements and unfinished design recovered into RR01; verification was pending."
+    }
+  ]
+}
