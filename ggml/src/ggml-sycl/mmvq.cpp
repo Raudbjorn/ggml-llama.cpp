@@ -1679,7 +1679,7 @@ enum class q4_k_geometry { standard, alternate_rows, unshared };
 template<int n, bool fused>
 static q4_k_geometry q4_k_mmvq_geometry() {
     static_assert(n == 4 || n == 8);
-    static const bool swap_rows = n == 4 ? ggml_sycl_get_env("GGML_SYCL_Q4_K_ROWS_N4", 2) == 1 :
+    static const bool swap_rows = n == 4 ? ggml_sycl_get_env("GGML_SYCL_Q4_K_ROWS_N4", 1) == 1 :
                                          ggml_sycl_get_env("GGML_SYCL_Q4_K_ROWS_N8", 1) == 2;
     static const bool unshared = n == 8 && ggml_sycl_get_env("GGML_SYCL_Q4_K_N8_UNSHARED", 0) == 1;
     auto mode = q4_k_geometry::standard;
