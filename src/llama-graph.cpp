@@ -3341,16 +3341,21 @@ static ggml_tensor * llm_graph_prepare_turbo_kv_query(
         ggml_tensor  * q,
   const ggml_tensor  * k,
         ggml_tensor  * innerq_scale) {
-    if (!ggml_type_is_turbo(k->type)) {
+    const bool k_is_turbo = ggml_type_is_turbo(k->type);
+    if (!k_is_turbo && k->ne[0] == q->ne[0]) {
         return q;
     }
 
-    if (q->ne[0] % 128 != 0) {
-        const int64_t pad = ((q->ne[0] + 127) / 128) * 128 - q->ne[0];
+    const int64_t target_head = k_is_turbo ? ((q->ne[0] + 127) / 128) * 128 : k->ne[0];
+    if (q->ne[0] < target_head) {
+        const int64_t pad = target_head - q->ne[0];
         q = ggml_pad(ctx, q, pad, 0, 0, 0);
     }
     if (!ggml_is_contiguous(q)) {
         q = ggml_cont(ctx, q);
+    }
+    if (!k_is_turbo) {
+        return q;
     }
 
     return ggml_turbo_wht(ctx, q, 0, 0, innerq_scale);
@@ -3379,14 +3384,14 @@ static ggml_tensor * llm_graph_strip_padded_turbo_v_heads(
   const ggml_tensor  * v,
               int64_t  original_v_head,
               int64_t  n_head) {
-    if (!ggml_type_is_turbo(v->type) || v->ne[0] == original_v_head) {
+    const bool v_trans = v->nb[1] > v->nb[2];
+    const int64_t v_head = v_trans ? v->ne[2] : v->ne[0];
+    if (v_head <= original_v_head || cur->ne[0] != v_head * n_head) {
         return cur;
     }
 
-    GGML_ASSERT(v->ne[0] > original_v_head);
-
     const int64_t n_tokens = cur->ne[1];
-    cur = ggml_reshape_3d(ctx, cur, v->ne[0], n_head, n_tokens);
+    cur = ggml_reshape_3d(ctx, cur, v_head, n_head, n_tokens);
     cur = ggml_view_3d(ctx, cur, original_v_head, n_head, n_tokens, cur->nb[1], cur->nb[2], 0);
     cur = ggml_cont(ctx, cur);
 
