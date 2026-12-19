@@ -63,22 +63,29 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     const ggml_tensor * sinks = dst->src[4];
 
     // F16 KV: native SDPA at any KV length.
-    // Non-F16: dequant to F16 then SDPA at prefill lengths. Only the
-    // standard quantized KV cache types (Q4_0-Q8_0) and F32 are accepted
-    // because their to_fp16_sycl conversion is verified. BF16 and IQ*
-    // are excluded: BF16 needs a strided conversion kernel that does not
-    // exist yet; IQ types are model-weight-only quants with no dequant
-    // registration and are never used as KV caches.
+    // Non-F16: dequant to F16 then SDPA at prefill lengths (K->ne[1] >= 512).
+    // Standard quantized KV types (Q4_0-Q8_0), F32, and TurboQuant KV are supported.
+    // Precision guard (ADR-0009): precise-K (F16/Q8_0/etc.) x Turbo-V is accurate at all D,
+    // while rotated Turbo-K FP16 accumulation drifts at D >= 256, so restrict Turbo-K to D < 256.
     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
-        auto kt = K->type, vt = V->type;
-        bool k_ok = kt == GGML_TYPE_F32 || kt == GGML_TYPE_Q4_0 || kt == GGML_TYPE_Q4_1 ||
-                    kt == GGML_TYPE_Q5_0 || kt == GGML_TYPE_Q5_1 || kt == GGML_TYPE_Q8_0;
-        bool v_ok = vt == GGML_TYPE_F32 || vt == GGML_TYPE_Q4_0 || vt == GGML_TYPE_Q4_1 ||
-                    vt == GGML_TYPE_Q5_0 || vt == GGML_TYPE_Q5_1 || vt == GGML_TYPE_Q8_0;
-        if (!k_ok || !v_ok) {
+        const auto is_supported_kv = [&](ggml_type t, bool is_key) {
+            if (t == GGML_TYPE_F16 || t == GGML_TYPE_F32 ||
+                t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
+                t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 ||
+                t == GGML_TYPE_Q8_0) {
+                return true;
+            }
+#ifdef GGML_SYCL_TURBO_QUANT
+            if (t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0) {
+                return !is_key || K->ne[0] < 256;
+            }
+#endif
+            return false;
+        };
+        if (!is_supported_kv(K->type, /*is_key=*/true) || !is_supported_kv(V->type, /*is_key=*/false)) {
             return false;
         }
-        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 1024)) {
+        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 512)) {
             return false;
         }
         for (const ggml_tensor * t : {K, V}) {
@@ -251,6 +258,16 @@ catch (const std::exception & e) {
     return {};
 }
 
+static void ggml_sycl_flash_attn_ext_onednn_fallback(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type)) {
+        ggml_sycl_flash_attn_ext_vec(ctx, dst);
+        return;
+    }
+    ggml_sycl_flash_attn_ext_tile(ctx, dst);
+}
+
 void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
@@ -305,62 +322,46 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
     };
 
-    if (ggml_sycl_fattn_onednn_binds_kv(K, V)) {
-        K_ptr = (sycl::half *) K->data;
-        V_ptr = (sycl::half *) V->data;
-        k_str = elem_strides(K);
-        v_str = elem_strides(V);
-    } else if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
-        K_ptr = stage_k((size_t) Hkv * seq * d);
-        V_ptr = stage_v((size_t) Hkv * seq * d);
-        cont_to_f16_sycl<sycl::half>((const char *) K->data, K_ptr, d, seq, Hkv, mb, K->nb[1], K->nb[2], K->nb[3], stream);
-        cont_to_f16_sycl<sycl::half>((const char *) V->data, V_ptr, d, seq, Hkv, mb, V->nb[1], V->nb[2], V->nb[3], stream);
-    } else if (ggml_is_quantized(K->type)) {
-        // Quantized K/V: dequant to dense F16 using pool, same lifetime as F16 path.
-        K_ptr = stage_k((size_t) ggml_nelements(K));
-        {
-            const char * K_data = (const char *)K->data;
-            const bool k_non_dense = ((int64_t)K->ne[1] * K->nb[1] != K->nb[2]) && K->ne[2] > 1;
-            if (ggml_is_contiguously_allocated(K) && !k_non_dense) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, K);
-                to_fp16(K_data, K_ptr, ggml_nelements(K), stream);
-            } else {
-                const size_t ts = ggml_type_size(K->type);
-            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type, K);
-                to_fp16(K_data, K_ptr,
-                        K->ne[0], K->ne[1], K->ne[2], K->ne[3],
-                        (int64_t)K->nb[1] / ts, (int64_t)K->nb[2] / ts, (int64_t)K->nb[3] / ts, stream);
-            }
+    auto bindable_f16 = [](const ggml_tensor * t) {
+        return t->type == GGML_TYPE_F16 &&
+               t->nb[0] == sizeof(sycl::half) && t->nb[1] % sizeof(sycl::half) == 0 &&
+               t->nb[2] % sizeof(sycl::half) == 0 && t->nb[3] % sizeof(sycl::half) == 0;
+    };
+
+    auto stage_kv_tensor = [&](const ggml_tensor * t, auto & stage_fn, std::array<int64_t, 5> & str) -> sycl::half * {
+        if (bindable_f16(t)) {
+            str = elem_strides(t);
+            return (sycl::half *) t->data;
         }
-        // Quantized V: always dequant separately. Even when K and V share
-        // the same underlying allocation (V is a view of K with the same
-        // data pointer), their logical values differ because the quantized
-        // elements at different positions/offsets represent different K/V
-        // data. Master's F16 path also never aliases K and V.
-        V_ptr = stage_v((size_t) ggml_nelements(V));
-        {
-            const char * V_data = (const char *)V->data;
-            const bool v_non_dense = ((int64_t)V->ne[1] * V->nb[1] != V->nb[2]) && V->ne[2] > 1;
-            if (ggml_is_contiguously_allocated(V) && !v_non_dense) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, V);
-                to_fp16(V_data, V_ptr, ggml_nelements(V), stream);
+        sycl::half * ptr = stage_fn((size_t) ggml_nelements(t));
+        if (t->type == GGML_TYPE_F16) {
+            cont_to_f16_sycl<sycl::half>((const char *) t->data, ptr, t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                                         t->nb[1], t->nb[2], t->nb[3], stream);
+        } else if (ggml_is_quantized(t->type)) {
+            const char * data = (const char *) t->data;
+            const bool non_dense = ((int64_t) t->ne[1] * t->nb[1] != t->nb[2]) && t->ne[2] > 1;
+            if (ggml_is_contiguously_allocated(t) && !non_dense) {
+                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(t->type, t);
+                to_fp16(data, ptr, ggml_nelements(t), stream);
             } else {
-                const size_t ts = ggml_type_size(V->type);
-            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type, V);
-                to_fp16(V_data, V_ptr,
-                        V->ne[0], V->ne[1], V->ne[2], V->ne[3],
-                        (int64_t)V->nb[1] / ts, (int64_t)V->nb[2] / ts, (int64_t)V->nb[3] / ts, stream);
+                const size_t ts = ggml_type_size(t->type);
+                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(t->type, t);
+                GGML_ASSERT(to_fp16 != nullptr);
+                to_fp16(data, ptr,
+                        t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                        (int64_t) t->nb[1] / ts, (int64_t) t->nb[2] / ts, (int64_t) t->nb[3] / ts, stream);
             }
+        } else {
+            cont_to_f16_sycl<float>((const char *) t->data, ptr, t->ne[0], t->ne[1], t->ne[2], t->ne[3],
+                                    t->nb[1], t->nb[2], t->nb[3], stream);
         }
-    } else {
-        // F32: strided copy to dense F16 via cont_to_f16_sycl<float>.
-        K_ptr = stage_k((size_t) ggml_nelements(K));
-        cont_to_f16_sycl<float>((const char *) K->data, K_ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3],
-                                K->nb[1], K->nb[2], K->nb[3], stream);
-        V_ptr = stage_v((size_t) ggml_nelements(V));
-        cont_to_f16_sycl<float>((const char *) V->data, V_ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3],
-                                V->nb[1], V->nb[2], V->nb[3], stream);
-    }
+        return ptr;
+    };
+
+    // Stage K and V independently so asymmetric KV pairs (e.g. f16/turbo3, q8_0/turbo3)
+    // bind F16 in-place and dequantize only non-F16 operands.
+    K_ptr = stage_kv_tensor(K, stage_k, k_str);
+    V_ptr = stage_kv_tensor(V, stage_v, v_str);
 
     // divide-by-(1/scale) reproduces ggml's score *= kq_scale on the proven probe graph.
     //
@@ -402,7 +403,7 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     sdpa_partition & E = it->second;
     if (!E.ok) {
         // oneDNN can decline a shape or a stride set that _supported() never sees; build_sdpa warns per key.
-        ggml_sycl_flash_attn_ext_tile(ctx, dst);
+        ggml_sycl_flash_attn_ext_onednn_fallback(ctx, dst);
         return;
     }
 
@@ -435,9 +436,9 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
 catch (const std::exception & e) {
     // any oneDNN/SYCL failure is non-fatal: warn once, stop picking oneDNN on this device, run TILE instead
     if (!g_ggml_sycl_fa_onednn_failed[ctx.device].exchange(true)) {
-        GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to TILE kernel\n", __func__, e.what());
+        GGML_LOG_WARN("%s: oneDNN SDPA failed (%s); falling back to native FA kernel\n", __func__, e.what());
     }
-    ggml_sycl_flash_attn_ext_tile(ctx, dst);
+    ggml_sycl_flash_attn_ext_onednn_fallback(ctx, dst);
 }
 
 #endif // GGML_SYCL_DNNL

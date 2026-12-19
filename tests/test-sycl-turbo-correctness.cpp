@@ -755,7 +755,9 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"), k_q.data(), 0, k_q.size());
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), v_q.data(), 0, v_q.size());
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
-        }, force ? nullptr : &sok, strcmp(path, "mkl") == 0);
+        }, force ? nullptr : &sok,
+        strcmp(path, "mkl") == 0 ? std::optional<bool>(true) :
+        (strcmp(path, "fallback") == 0 ? std::optional<bool>(false) : std::nullopt));
     if (!force && !sok) { skip(label, "SYCL reports turbo FA unsupported for this D/n_q/head combo"); return; }
 
     if (test.size() != ref.size() || ref.empty()) {
@@ -931,7 +933,9 @@ static void probe_fa_f16(ggml_backend_t cpu, ggml_backend_t sycl,
     bool cok = true, sok = true;
     auto ref = run_on_backend(cpu, build, set, &cok);
     if (!cok) { skip(label, "CPU lacks f16 FA"); return; }
-    auto test = run_on_backend(sycl, build, set, &sok, strcmp(path, "mkl") == 0);
+    auto test = run_on_backend(sycl, build, set, &sok,
+        strcmp(path, "mkl") == 0 ? std::optional<bool>(true) :
+        (strcmp(path, "fallback") == 0 ? std::optional<bool>(false) : std::nullopt));
     if (!sok) { skip(label, "SYCL reports f16 FA unsupported"); return; }
     if (test.size() != ref.size() || ref.empty()) {
         printf("  [FAIL] %-28s size mismatch\n", label); g_failures++; return;
@@ -1151,14 +1155,16 @@ int main() {
         probe_flash_attn(cpu, sycl, GGML_TYPE_Q8_0, "q8_0", 128, 8, "tile", Exp::GATE, /*force=*/true, gqa_q, gqa_kv);
     }
 
-    // [4c] FA MKL prefill. fattn.cpp routes to the oneMKL GEMM kernel only for
-    // n_q >= 32 with n_kv >= 1024, GQA and a mask, so [4]/[4b] (n_kv=256) never
-    // reach it. Llama-3.1-8B with q8_0/q8_0 KV went NaN past ctx 512 because
-    // that route decoded quants-first rows as canonical q8_0 (2026-09-05).
-    // Explicit MKL-off runs must exercise fallback on the same inputs.
-    const char * mkl_env = getenv("GGML_SYCL_ENABLE_MKL_FA");
-    const bool mkl_enabled = !mkl_env || strcmp(mkl_env, "0") != 0;
-    const char * prefill = mkl_enabled ? "mkl" : "fallback";
+    // [4c] FA library prefill (oneDNN SDPA preferred when enabled, oneMKL GEMM fallback).
+    // Explicit GGML_SYCL_FA_ONEDNN=0 probes the MKL route; GGML_SYCL_ENABLE_MKL_FA=0
+    // checks non-MKL dispatch on the same inputs.
+    const char * mkl_env    = getenv("GGML_SYCL_ENABLE_MKL_FA");
+    const char * onednn_env = getenv("GGML_SYCL_FA_ONEDNN");
+    const char * dnn_env    = getenv("GGML_SYCL_ENABLE_DNN");
+    const bool mkl_enabled    = !mkl_env || strcmp(mkl_env, "0") != 0;
+    const bool onednn_off     = (onednn_env && strcmp(onednn_env, "0") == 0) ||
+                                (dnn_env    && strcmp(dnn_env, "0") == 0);
+    const char * prefill = !mkl_enabled ? "fallback" : (onednn_off ? "mkl" : "prefill");
     printf("\n[4c] flash attention %s prefill (d=128, n_q=64, GQA 4:1, n_kv>=1024) - GATE, f16 + q8_0\n", prefill);
     for (int64_t n_kv : {1024, 2048}) {
         probe_fa_f16(cpu, sycl, 128, 64, prefill, 4, 1, n_kv);
@@ -1206,6 +1212,11 @@ int main() {
             const char * path = (n_q == 8) ? "tile" : "vec";
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", 256, n_q, path, Exp::GATE, /*force=*/false);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 256, n_q, path, Exp::GATE, /*force=*/false);
+        }
+        // [5c] Turbo prefill (n_q=64, n_kv=512, GQA 4:1): oneDNN SDPA at d=128, VEC guard at d=256 for Turbo K.
+        for (int64_t d : {128, 256}) {
+            probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
+            probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
         }
     } else {
         printf("\n[5] flash attention turbo KV - SKIPPED (set LLAMA_TEST_TURBO_FA=1 to run; gated so a regressed kernel cannot wedge the A770)\n");

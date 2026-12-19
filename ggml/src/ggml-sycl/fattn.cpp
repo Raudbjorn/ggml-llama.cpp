@@ -169,7 +169,7 @@ bool ggml_sycl_fa_large_grf_supported(int device) {
     FATTN_VEC_CASE(256, type_K, type_V)         \
     FATTN_VEC_CASE(512, type_K, type_V)         \
 
-static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_tensor * Q = dst->src[0];
     ggml_tensor * K = dst->src[1];
     ggml_tensor * V = dst->src[2];
@@ -629,6 +629,10 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             (d != 128 && d != 256 && d != 512)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
+            ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+            return BEST_FATTN_KERNEL_ONEDNN;
+        }
         if (getenv("GGML_SYCL_FA_XMX") && xmx_features_ok && K->type == V->type && d <= 256) {
             return BEST_FATTN_KERNEL_XMX;
         }
@@ -658,6 +662,14 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
+    // Prefer fused oneDNN SDPA over oneMKL FA when supported: oneDNN runs systolic SDPA
+    // in a single fused partition (up to 1.96x faster than parallel MKL FA on Arc A770).
+    // MKL FA remains the fallback for unsupported shapes (e.g. MLA 576/512) or GGML_SYCL_FA_ONEDNN=0.
+    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
+        ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+        return BEST_FATTN_KERNEL_ONEDNN;
+    }
+
     if (g_ggml_sycl_enable_mkl_fa == 1 && kv_types_ok && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
@@ -680,11 +692,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         if (kv_strides_ok) {
             return BEST_FATTN_KERNEL_MKL;
         }
-    }
-
-    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
-        ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
-        return BEST_FATTN_KERNEL_ONEDNN;
     }
     if (!kv_types_ok) {
         return BEST_FATTN_KERNEL_NONE;
@@ -805,13 +812,15 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
             if (Q->ne[1] == 1) {
-                // BMG, D=256: single-query decode runs materially faster on the vector
-                // kernel than on the GQA-optimized tile config (832 vs 1150 us at
-                // kv=65536, GQA4, B70-measured; +4..+18% end-to-end tg at 8k..64k
-                // context on spark2_5/qwen35 D=256 models). Other archs and head sizes
-                // keep the tile dispatcher's original preference.
-                const bool vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
-                                         arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
+                // BMG (D=256) and Alchemist (D=128, 256): single-query f16 decode runs
+                // substantially faster on VEC than on GQA-optimized TILE (+37%..+40% on A770).
+                const bool bmg_vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
+                                             arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
+                const bool acm_vec_decode = (arch == gpu_arch::intel_gpu_acm_g10 ||
+                                             arch == gpu_arch::intel_gpu_acm_g11 ||
+                                             arch == gpu_arch::intel_gpu_acm_g12) &&
+                                            (Q->ne[0] == 128 || Q->ne[0] == 256);
+                const bool vec_decode = bmg_vec_decode || acm_vec_decode;
                 if (vec_decode || !gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
