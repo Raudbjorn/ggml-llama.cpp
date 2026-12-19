@@ -7953,6 +7953,45 @@ struct test_mul_mat_w4a4 : public test_mul_mat {
     }
 };
 
+// Strided src1 with contiguous weights: the dense copy of a non-contiguous
+// activation must be quantized with the same layout the kernel reads (per-row
+// SoA once the weights are reordered). test_mul_mat's k_v strides the weights
+// as well, which confounds this path with the dense-only weight reorder.
+struct test_mul_mat_strided_src1 : public test_mul_mat {
+    const int64_t k_pitch; // physical src1 row width in elements, > k
+
+    test_mul_mat_strided_src1(ggml_type type_a, int64_t m, int64_t n, int64_t k, int64_t k_pitch,
+            std::array<int64_t, 2> bs = {1, 1},
+            std::array<int64_t, 2> nr = {1, 1})
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, bs, nr), k_pitch(k_pitch) {
+        GGML_ASSERT(k_pitch > k);
+    }
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",k_pitch=" + std::to_string(k_pitch);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, k, m, bs[0], bs[1]);
+        ggml_set_name(a, "a");
+        ggml_tensor * b_base = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, k_pitch, n, bs[0]*nr[0], bs[1]*nr[1]);
+        ggml_set_name(b_base, "b_base");
+        ggml_tensor * b = ggml_view_4d(ctx, b_base, k, n, bs[0]*nr[0], bs[1]*nr[1],
+                                       b_base->nb[1], b_base->nb[2], b_base->nb[3], 0);
+        ggml_set_name(b, "b");
+        if (!ggml_is_quantized(type_a)) {
+            if (bs[1] == 1 && nr[1] == 1) {
+                ggml_set_param(a);
+            }
+            // ggml_set_param requires a leaf (op NONE); mark the base, not the view.
+            ggml_set_param(b_base);
+        }
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 static void init_mul_mat_id_ids(ggml_context * ctx, int n_mats, bool skip = false) {
     std::random_device rd;
     std::default_random_engine rng(rd());
@@ -16073,6 +16112,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // path (inverse-RHT dequant), which handles strides via nb1x.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ3_1S, GGML_TYPE_F32, 256, 256, 1536, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1600));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ4_1S, GGML_TYPE_F32, 256, 256, 1536, {1, 1}, {1, 1}, {0, 1, 2, 3}, 1600));
+
+    // Strided-src1 quantization coverage: a non-contiguous activation copied to
+    // dense memory must be quantized with the templated quantizer, so reordered
+    // MMVQ weights read the per-row SoA layout they expect. Core shapes: N=2/4/8,
+    // 256 elements on a 512-element pitch, reorder-eligible weight types.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (int64_t n : { 2, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, n, 256, 512));
+        }
+    }
+    // F16 controls: no q8_1 quantization, exercises the strided copy alone.
+    for (int64_t n : { 2, 4, 8 }) {
+        test_cases.emplace_back(new test_mul_mat_strided_src1(GGML_TYPE_F16, 64, n, 256, 512));
+    }
+    // Wider strided controls: multi-block rows at n=4 and n=8.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, 4, 1024, 1280));
+        test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, 8, 4096, 4352));
+    }
+    // Contiguous controls: the same shapes without the view.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 64, 4, 256, {1, 1}, {1, 1}));
+    }
+    // Batched strided controls: src1 ne[2] > 1 keeps reorder off, exercising the
+    // interleaved quantizer instantiation with the same strided copy.
+    for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K }) {
+        test_cases.emplace_back(new test_mul_mat_strided_src1(type_a, 64, 4, 256, 512, {3, 2}, {2, 1}));
+    }
 
     // TQ3_1S: small-batch (n<=8) FUSED multi-token kernel path. This is DeepSeek-V4-Flash's
     // real attn_q_a shape (n_embd=4096 -> q_lora_rank=1024) at an 8-token prefill batch,

@@ -349,6 +349,10 @@ def bench_case(bin_dir: Path, model: str, kv: tuple[str, str], fa: str, p: int, 
 DEFAULT_PRODUCT_DEPTHS: tuple[int, ...] = (0, 2048, 4096, 8192, 16384)
 DEFAULT_PRODUCT_KV_TYPES: tuple[tuple[str, str], ...] = (("f16", "f16"), ("q8_0", "q8_0"))
 DEFAULT_PRODUCT_REPETITIONS: int = 6
+# A noisy valid paired cell grows to 10 retained pairs before it is judged: on a
+# shared desktop the paired SD can reach 2.5-3.0%, where few pairs lose power for a 3% gate.
+ADAPTIVE_PAIRED_SD_THRESHOLD_PCT: float = 1.5
+ADAPTIVE_EXPANDED_REPETITIONS: int = 11
 
 SOLE_TENANCY_EXIT = 70
 QK8_0 = 32
@@ -875,6 +879,32 @@ def _align_cell_samples_by_rep(
     return aligned, failures
 
 
+def _graph_replay_summary(
+    cell_samples: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    """Per-arm graph reuse: replay_calls / (graph_calls + replay_calls + direct_calls).
+
+    A high replay share with little end-to-end gain points at GPU kernels rather
+    than host submission. Legacy records carry no replay counter; an arm with no
+    current-format record reports replay_share None (unmeasured, not zero reuse).
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for arm, samples in cell_samples.items():
+        totals = {"graph_calls": 0, "replay_calls": 0, "direct_calls": 0}
+        measured = False
+        for sample in samples:
+            for record in sample.get("graph_profile_records", []):
+                measured = measured or "replay_calls" in record
+                for key in totals:
+                    totals[key] += int(record.get(key, 0))
+        denom = sum(totals.values())
+        out[arm] = {
+            **totals,
+            "replay_share": totals["replay_calls"] / denom if measured and denom else None,
+        }
+    return out
+
+
 def run_product_cell(
     bin_dir: Path,
     model_path: str,
@@ -888,8 +918,14 @@ def run_product_cell(
     cell_idx: int,
     candidate_bin_dir: Path | None = None,
     ngl: int = 99,
+    adaptive_expansion: bool = False,
 ) -> dict[str, Any]:
-    """Run one paired product cell and retain both pp512 and tg128."""
+    """Run one paired product cell and retain both pp512 and tg128.
+
+    With adaptive_expansion, a valid paired cell whose paired SD exceeds
+    ADAPTIVE_PAIRED_SD_THRESHOLD_PCT grows to ADAPTIVE_EXPANDED_REPETITIONS
+    launches before it is judged.
+    """
     if repetitions < 3:
         raise ValueError(
             "repetitions must be >= 3 (sample 0 is always discarded, need at least 2 for CI)"
@@ -905,7 +941,7 @@ def run_product_cell(
     cell_samples: dict[str, list[dict[str, Any]]] = {
         name: [] for name, _, _ in arms
     }
-    for rep in range(repetitions):
+    def run_rep(rep: int) -> None:
         order = list(arms) if rep % 2 == 0 else list(reversed(arms))
         for arm_name, arm_env, arm_bin_dir in order:
             check_sole_tenancy()
@@ -976,53 +1012,80 @@ def run_product_cell(
             )
             cell_samples[arm_name].append(sample_record)
 
-    retained_reps = list(range(1, repetitions))
-    expected = len(retained_reps)
-    failures: list[str] = []
-    metrics: dict[str, dict[str, Any]] = {}
-    cell_valid = True
-    zero_stats = {"median": 0.0, "mean": 0.0, "stddev": 0.0, "ci95": 0.0, "n": 0}
-    zero_paired = {
-        "pct_median": 0.0,
-        "pct_mean": 0.0,
-        "pct_stddev": 0.0,
-        "pct_ci95": 0.0,
-        "n": 0,
-    }
-    for metric_name in ("pp512", "tg128"):
-        aligned, metric_failures = _align_cell_samples_by_rep(
-            cell_samples, retained_reps, metric_name
-        )
-        failures.extend(metric_failures)
-        baseline = aligned["baseline"]
-        candidate = aligned.get("candidate", [])
-        metric_valid = len(baseline) == expected and all(ts > 0 for ts in baseline)
-        if has_candidate:
-            metric_valid = (
-                metric_valid
-                and len(candidate) == expected
-                and all(ts > 0 for ts in candidate)
-            )
-        cell_valid = cell_valid and metric_valid
-        metrics[metric_name] = {
-            "retained_baseline_ts": baseline,
-            "retained_candidate_ts": candidate if has_candidate else [],
-            "baseline_stats": _sample_stats(baseline),
-            "candidate_stats": _sample_stats(candidate) if has_candidate else dict(zero_stats),
-            "paired": (
-                _paired_percent(candidate, baseline)
-                if has_candidate and metric_valid
-                else dict(zero_paired)
-            ),
-        }
+    for rep in range(repetitions):
+        run_rep(rep)
 
-    if not cell_valid:
-        for metric in metrics.values():
-            metric["retained_baseline_ts"] = []
-            metric["retained_candidate_ts"] = []
-            metric["baseline_stats"] = dict(zero_stats)
-            metric["candidate_stats"] = dict(zero_stats)
-            metric["paired"] = dict(zero_paired)
+    def compute_metrics(
+        retained_reps: list[int],
+    ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+        expected = len(retained_reps)
+        failures: list[str] = []
+        metrics: dict[str, dict[str, Any]] = {}
+        cell_valid = True
+        zero_stats = {"median": 0.0, "mean": 0.0, "stddev": 0.0, "ci95": 0.0, "n": 0}
+        zero_paired = {
+            "pct_median": 0.0,
+            "pct_mean": 0.0,
+            "pct_stddev": 0.0,
+            "pct_ci95": 0.0,
+            "n": 0,
+        }
+        for metric_name in ("pp512", "tg128"):
+            aligned, metric_failures = _align_cell_samples_by_rep(
+                cell_samples, retained_reps, metric_name
+            )
+            failures.extend(metric_failures)
+            baseline = aligned["baseline"]
+            candidate = aligned.get("candidate", [])
+            metric_valid = len(baseline) == expected and all(ts > 0 for ts in baseline)
+            if has_candidate:
+                metric_valid = (
+                    metric_valid
+                    and len(candidate) == expected
+                    and all(ts > 0 for ts in candidate)
+                )
+            cell_valid = cell_valid and metric_valid
+            metrics[metric_name] = {
+                "retained_baseline_ts": baseline,
+                "retained_candidate_ts": candidate if has_candidate else [],
+                "baseline_stats": _sample_stats(baseline),
+                "candidate_stats": _sample_stats(candidate) if has_candidate else dict(zero_stats),
+                "paired": (
+                    _paired_percent(candidate, baseline)
+                    if has_candidate and metric_valid
+                    else dict(zero_paired)
+                ),
+            }
+
+        if not cell_valid:
+            for metric in metrics.values():
+                metric["retained_baseline_ts"] = []
+                metric["retained_candidate_ts"] = []
+                metric["baseline_stats"] = dict(zero_stats)
+                metric["candidate_stats"] = dict(zero_stats)
+                metric["paired"] = dict(zero_paired)
+        return metrics, failures, cell_valid
+
+    metrics, failures, cell_valid = compute_metrics(list(range(1, repetitions)))
+
+    expansion: dict[str, Any] | None = None
+    if adaptive_expansion and has_candidate and cell_valid and repetitions < ADAPTIVE_EXPANDED_REPETITIONS:
+        for metric_name in ("pp512", "tg128"):
+            paired_sd = metrics[metric_name]["paired"]["pct_stddev"]
+            if paired_sd > ADAPTIVE_PAIRED_SD_THRESHOLD_PCT:
+                initial_repetitions = repetitions
+                for rep in range(repetitions, ADAPTIVE_EXPANDED_REPETITIONS):
+                    run_rep(rep)
+                repetitions = ADAPTIVE_EXPANDED_REPETITIONS
+                metrics, failures, cell_valid = compute_metrics(list(range(1, repetitions)))
+                expansion = {
+                    "initial_repetitions": initial_repetitions,
+                    "final_repetitions": repetitions,
+                    "trigger_metric": metric_name,
+                    "trigger_paired_stddev_pct": paired_sd,
+                }
+                break
+
     return {
         "cell": cell_idx,
         "depth": depth,
@@ -1031,6 +1094,9 @@ def run_product_cell(
         "metrics": metrics,
         "failures": failures,
         "valid": cell_valid,
+        "repetitions": repetitions,
+        "adaptive_expansion": expansion,
+        "graph_replay": _graph_replay_summary(cell_samples),
     }
 
 
@@ -1335,6 +1401,7 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
                     samples_dir=samples_dir,
                     cell_idx=cell_idx,
                     ngl=getattr(ns, "ngl", 99),
+                    adaptive_expansion=(repetitions == DEFAULT_PRODUCT_REPETITIONS),
                 )
                 _annotate_effective_kv_bandwidth(cell, model_shape)
                 cells.append(cell)
@@ -1348,18 +1415,20 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
     invalid_cell_ids: list[int] = []
     invalid_diagnostics: list[str] = []
     for cell in cells:
+        # An adaptively expanded cell retains more pairs than the initial design.
+        cell_expected_pairs = int(cell.get("repetitions", repetitions)) - 1
         cell_diag = list(cell["failures"])
         for metric_name, metric in cell["metrics"].items():
             n_base = len(metric["retained_baseline_ts"])
-            if n_base != expected_pairs:
-                cell_diag.append(f"{metric_name} baseline has {n_base} retained samples (expected {expected_pairs})")
+            if n_base != cell_expected_pairs:
+                cell_diag.append(f"{metric_name} baseline has {n_base} retained samples (expected {cell_expected_pairs})")
             if candidate_env is not None:
                 n_candidate = len(metric["retained_candidate_ts"])
-                if n_candidate != expected_pairs:
-                    cell_diag.append(f"{metric_name} candidate has {n_candidate} retained samples (expected {expected_pairs})")
+                if n_candidate != cell_expected_pairs:
+                    cell_diag.append(f"{metric_name} candidate has {n_candidate} retained samples (expected {cell_expected_pairs})")
                 n_pairs = metric["paired"]["n"]
-                if n_pairs != expected_pairs:
-                    cell_diag.append(f"{metric_name} paired has {n_pairs} pairs (expected {expected_pairs})")
+                if n_pairs != cell_expected_pairs:
+                    cell_diag.append(f"{metric_name} paired has {n_pairs} pairs (expected {cell_expected_pairs})")
         if cell_diag or not cell["valid"]:
             cell["valid"] = False
             invalid_cell_ids.append(cell["cell"])

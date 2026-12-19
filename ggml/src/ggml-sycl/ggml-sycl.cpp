@@ -6550,8 +6550,12 @@ static void ggml_sycl_op_mul_mat_scale(ggml_backend_sycl_context & ctx, ggml_ten
 
 static bool ggml_sycl_gdn_supported(const ggml_tensor * op) {
     // The SYCL kernel implements pending-token replay with one state slot, not ingredient emission.
+    // The launchers only instantiate these state widths, and zero tokens would read a nonexistent
+    // first q/k row; decline both so the scheduler places the node on another backend.
+    const int64_t S_v = op->src[2]->ne[0];
     return ggml_get_op_params_i32(op, 3) == 0 &&
-           (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1);
+           (op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1) &&
+           (S_v == 16 || S_v == 32 || S_v == 64 || S_v == 128) && op->src[2]->ne[2] > 0;
 }
 
 static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, ggml_backend_sycl_device_context * dev_ctx, struct ggml_tensor * dst) try {

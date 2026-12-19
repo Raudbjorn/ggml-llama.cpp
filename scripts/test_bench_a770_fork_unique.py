@@ -527,6 +527,97 @@ class ProductCampaignTests(unittest.TestCase):
         self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], 2)
         self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], 2)
 
+    def test_graph_replay_summary_aggregates_per_arm(self) -> None:
+        samples = {
+            "baseline": [
+                {"graph_profile_records": [
+                    {"graph_calls": 2, "replay_calls": 100, "direct_calls": 0},
+                ]},
+                {"graph_profile_records": [
+                    {"graph_calls": 1, "replay_calls": 50, "direct_calls": 3},
+                ]},
+            ],
+            "candidate": [
+                # Legacy record: no replay counter, so the share is unmeasured, not zero.
+                {"graph_profile_records": [
+                    {"graph_calls": 128, "direct_calls": 0},
+                ]},
+            ],
+        }
+        summary = HARNESS._graph_replay_summary(samples)
+        self.assertEqual(summary["baseline"]["graph_calls"], 3)
+        self.assertEqual(summary["baseline"]["replay_calls"], 150)
+        self.assertEqual(summary["baseline"]["direct_calls"], 3)
+        self.assertAlmostEqual(summary["baseline"]["replay_share"], 150.0 / 156.0)
+        self.assertEqual(summary["candidate"]["replay_calls"], 0)
+        self.assertIsNone(summary["candidate"]["replay_share"])
+        empty = HARNESS._graph_replay_summary({"baseline": [{"graph_profile_records": []}]})
+        self.assertIsNone(empty["baseline"]["replay_share"])
+
+    def _paired_cell(self, candidate_pp_ratio, adaptive_expansion: bool) -> dict:
+        calls = {"baseline": 0, "candidate": 0}
+
+        def fake_run(argv, env_extra, timeout_s, cwd=None):
+            del argv, timeout_s, cwd
+            arm = "candidate" if env_extra else "baseline"
+            rep = calls[arm]
+            calls[arm] += 1
+            base_pp = 100.0 + rep
+            base_tg = 20.0 + rep
+            if arm == "candidate":
+                return bench_result(base_pp * candidate_pp_ratio(rep), base_tg * 1.10)
+            return bench_result(base_pp, base_tg)
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            HARNESS, "check_sole_tenancy"
+        ), mock.patch.object(HARNESS, "run", side_effect=fake_run):
+            return HARNESS.run_product_cell(
+                bin_dir=Path(td),
+                model_path="model.gguf",
+                kv=("q8_0", "q8_0"),
+                depth=0,
+                baseline_env={},
+                candidate_env={"TEST_ARM": "candidate"},
+                repetitions=HARNESS.DEFAULT_PRODUCT_REPETITIONS,
+                timeout_s=5,
+                samples_dir=Path(td) / "samples",
+                cell_idx=1,
+                adaptive_expansion=adaptive_expansion,
+            )
+
+    # Alternating +12%/+8% pp512 gives a paired SD of about 2.2% (> 1.5%); tg128 stays +10%.
+    @staticmethod
+    def _noisy_ratio(rep: int) -> float:
+        return 1.12 if rep % 2 else 1.08
+
+    def test_adaptive_expansion_grows_noisy_paired_cell(self) -> None:
+        cell = self._paired_cell(self._noisy_ratio, adaptive_expansion=True)
+        self.assertTrue(cell["valid"])
+        self.assertEqual(cell["repetitions"], HARNESS.ADAPTIVE_EXPANDED_REPETITIONS)
+        expansion = cell["adaptive_expansion"]
+        self.assertIsNotNone(expansion)
+        self.assertEqual(expansion["initial_repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
+        self.assertEqual(expansion["trigger_metric"], "pp512")
+        self.assertGreater(expansion["trigger_paired_stddev_pct"], HARNESS.ADAPTIVE_PAIRED_SD_THRESHOLD_PCT)
+        expanded_pairs = HARNESS.ADAPTIVE_EXPANDED_REPETITIONS - 1
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], expanded_pairs)
+        self.assertEqual(cell["metrics"]["tg128"]["paired"]["n"], expanded_pairs)
+        self.assertEqual(len(cell["samples"]["baseline"]), HARNESS.ADAPTIVE_EXPANDED_REPETITIONS)
+
+    def test_adaptive_expansion_keeps_quiet_cell_at_initial_pairs(self) -> None:
+        cell = self._paired_cell(lambda rep: 1.10, adaptive_expansion=True)
+        self.assertTrue(cell["valid"])
+        self.assertEqual(cell["repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
+        self.assertIsNone(cell["adaptive_expansion"])
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], HARNESS.DEFAULT_PRODUCT_REPETITIONS - 1)
+
+    def test_adaptive_expansion_disabled_keeps_noisy_cell_at_initial_pairs(self) -> None:
+        cell = self._paired_cell(self._noisy_ratio, adaptive_expansion=False)
+        self.assertTrue(cell["valid"])
+        self.assertEqual(cell["repetitions"], HARNESS.DEFAULT_PRODUCT_REPETITIONS)
+        self.assertIsNone(cell["adaptive_expansion"])
+        self.assertEqual(cell["metrics"]["pp512"]["paired"]["n"], HARNESS.DEFAULT_PRODUCT_REPETITIONS - 1)
+
     def test_missing_required_row_invalidates_whole_cell(self) -> None:
         for missing_metric in ("pp512", "tg128"):
             with self.subTest(missing_metric=missing_metric):

@@ -23,7 +23,7 @@ DATA = HERE / "data"
 
 def git(*args: str) -> str:
     return subprocess.check_output(
-        ["git", "--no-pager", *args], cwd=ROOT, text=True, encoding="utf-8",
+        ["git", "--no-pager", "-c", "diff.algorithm=myers", *args], cwd=ROOT, text=True, encoding="utf-8",
         errors="backslashreplace", timeout=180,
     ).rstrip("\n")
 
