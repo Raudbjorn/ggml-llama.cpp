@@ -224,11 +224,12 @@ static std::pair<double, float> log_softmax(int n_vocab, const float * logits, c
     const float min_log_prob = d[1];
     base_log_prob += 4;
 
-    const float nll = max_logit + log_sum_exp - logits[tok];
+    // FP32 products can make the paired variance negative on a repeat of the baseline.
+    const double nll = max_logit + log_sum_exp - logits[tok];
     kld.sum_nll  += nll;
     kld.sum_nll2 += nll*nll;
 
-    const float nll_base = -(scale*base_log_prob[tok] + min_log_prob);
+    const double nll_base = -(scale*base_log_prob[tok] + min_log_prob);
     kld.sum_nll_base  += nll_base;
     kld.sum_nll_base2 += nll_base*nll_base;
 
