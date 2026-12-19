@@ -6224,6 +6224,88 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
 #endif
 }
 
+// Fused GDN norm_gated: {RMS_NORM, MUL(w), [RESHAPE], UNARY(SILU), MUL} collapses two
+// kernels (rms_norm_fused + unary_mul_fused) and one intermediate tensor into one launch.
+// Returns the number of extra graph nodes consumed (3 or 4), or 0 if declined.
+static int ggml_sycl_rms_norm_gated_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_GDN_NORM_GATED_FUSE", 1) != 0;
+    if (!enabled || !g_ggml_sycl_enable_fusion) {
+        return 0;
+    }
+
+    int skip = 0;
+    if (ggml_can_fuse_subgraph(cgraph, node_idx,
+                               { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL },
+                               { node_idx + 4 })) {
+        skip = 4;
+    } else if (ggml_can_fuse_subgraph(cgraph, node_idx,
+                                      { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL },
+                                      { node_idx + 3 })) {
+        skip = 3;
+    } else {
+        return 0;
+    }
+
+    ggml_tensor *       rms      = cgraph->nodes[node_idx + 0];
+    const ggml_tensor * mul_w    = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * silu     = cgraph->nodes[node_idx + skip - 1];
+    ggml_tensor *       mul_gate = cgraph->nodes[node_idx + skip];
+
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return 0;
+    }
+
+    const ggml_tensor * x = rms->src[0];
+    if (!x || x->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 ||
+        mul_w->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || mul_gate->type != GGML_TYPE_F32) {
+        return 0;
+    }
+
+    const bool rms_is_s0 = mul_w->src[0] == rms;
+    const bool rms_is_s1 = mul_w->src[1] == rms;
+    if (rms_is_s0 == rms_is_s1) {
+        return 0;
+    }
+    const ggml_tensor * w = rms_is_s0 ? mul_w->src[1] : mul_w->src[0];
+    if (!w || w->type != GGML_TYPE_F32 || w->ne[0] != rms->ne[0] ||
+        w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        w->nb[0] != sizeof(float) || !ggml_is_contiguous(w)) {
+        return 0;
+    }
+
+    const bool gate_pair = (mul_gate->src[0] == mul_w && mul_gate->src[1] == silu) ||
+                           (mul_gate->src[1] == mul_w && mul_gate->src[0] == silu);
+    if (!gate_pair) {
+        return 0;
+    }
+
+    const ggml_tensor * gate = silu->src[0];
+    if (!gate || gate->type != GGML_TYPE_F32 || !ggml_are_same_shape(x, gate) || !ggml_are_same_shape(x, mul_gate)) {
+        return 0;
+    }
+    if (!ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(gate) || !ggml_is_contiguous_rows(mul_gate)) {
+        return 0;
+    }
+
+    auto partial_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a->data == b->data) {
+            return false;
+        }
+        const char * ab = (const char *) a->data;
+        const char * bb = (const char *) b->data;
+        return ab < bb + ggml_nbytes(b) && bb < ab + ggml_nbytes(a);
+    };
+    const char * wb = (const char *) w->data;
+    const char * db = (const char *) mul_gate->data;
+    if ((wb < db + ggml_nbytes(mul_gate) && db < wb + ggml_nbytes(w)) ||
+        partial_overlap(x, mul_gate) || partial_overlap(gate, mul_gate)) {
+        return 0;
+    }
+
+    ggml_sycl_op_rms_norm_gated_fused(ctx, rms, w, gate, mul_gate);
+    return skip;
+}
+
 // Fused MoE decode expert reduction: {MUL(experts, weights), PERMUTE(1,0,2,3), CONT, SUM_ROWS}
 // collapses three kernels (mul + transpose copy + sum_rows) into one vectorized pass.
 static bool ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
@@ -7566,6 +7648,13 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
                 ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
                 i += 2;
                 continue;
+            }
+            if (node->op == GGML_OP_RMS_NORM) {
+                const int gated_skip = ggml_sycl_rms_norm_gated_fused(*sycl_ctx, cgraph, i);
+                if (gated_skip > 0) {
+                    i += gated_skip;
+                    continue;
+                }
             }
             if (node->op == GGML_OP_RMS_NORM &&
                 ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {

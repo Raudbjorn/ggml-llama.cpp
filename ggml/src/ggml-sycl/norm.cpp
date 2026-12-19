@@ -272,6 +272,84 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     }
 }
 
+static void rms_norm_gated_f32(
+        const float * x, const float * w, const float * gate, float * dst,
+        const int ncols,
+        const int64_t x_s1, const int64_t x_s2, const int64_t x_s3,
+        const int64_t g_s1, const int64_t g_s2, const int64_t g_s3,
+        const int64_t d_s1, const int64_t d_s2, const int64_t d_s3,
+        const float eps, const sycl::nd_item<3> & item_ct1, float * s_sum, const int block_size) {
+    const int sample  = item_ct1.get_group(0);
+    const int channel = item_ct1.get_group(1);
+    const int row     = item_ct1.get_group(2);
+    const int tid     = item_ct1.get_local_id(2);
+    const int nwarps  = item_ct1.get_local_range(2) / WARP_SIZE;
+
+    x    += (int64_t) sample * x_s3 + (int64_t) channel * x_s2 + (int64_t) row * x_s1;
+    gate += (int64_t) sample * g_s3 + (int64_t) channel * g_s2 + (int64_t) row * g_s1;
+    dst  += (int64_t) sample * d_s3 + (int64_t) channel * d_s2 + (int64_t) row * d_s1;
+
+    const bool contig4 = (ncols % 4 == 0) &&
+                         (((uintptr_t) x % 16) == 0) &&
+                         (((uintptr_t) w % 16) == 0) &&
+                         (((uintptr_t) gate % 16) == 0) &&
+                         (((uintptr_t) dst % 16) == 0);
+    const int n4 = ncols / 4;
+
+    float tmp = 0.0f;
+    if (contig4) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        for (int i = tid; i < n4; i += block_size) {
+            const sycl::float4 v = x4[i];
+            tmp += sycl::dot(v, v);
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float xi = x[col];
+            tmp += xi * xi;
+        }
+    }
+
+    tmp = warp_reduce_sum(tmp, item_ct1);
+    if (block_size > WARP_SIZE) {
+        const auto sub_group = item_ct1.get_sub_group();
+        const auto sg_id     = sub_group.get_group_linear_id();
+        const auto wi_in_sg  = sub_group.get_local_linear_id();
+        if (wi_in_sg == 0) {
+            s_sum[sg_id] = tmp;
+        }
+        item_ct1.barrier(sycl::access::fence_space::local_space);
+        const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
+        tmp = 0.0f;
+        for (size_t i = 0; i < nreduce; ++i) {
+            tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+        }
+        tmp = warp_reduce_sum(tmp, item_ct1);
+    }
+
+    const float scale = sycl::rsqrt(tmp / (float) ncols + eps);
+
+    if (contig4) {
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(w);
+        const sycl::float4 * g4 = reinterpret_cast<const sycl::float4 *>(gate);
+        sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+        for (int i = tid; i < n4; i += block_size) {
+            const sycl::float4 norm = scale * x4[i] * w4[i];
+            const sycl::float4 gv   = g4[i];
+            const sycl::float4 silu = gv / (sycl::float4(1.0f) + sycl::exp(-gv));
+            d4[i] = norm * silu;
+        }
+    } else {
+        for (int col = tid; col < ncols; col += block_size) {
+            const float norm = scale * x[col] * w[col];
+            const float gv   = gate[col];
+            const float silu = gv / (1.0f + sycl::exp(-gv));
+            dst[col] = norm * silu;
+        }
+    }
+}
+
 template<int warp_size>
 static void l2_norm_f32(const float * x, float * dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel,
@@ -872,6 +950,68 @@ void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context & ctx, ggml_tensor * 
     rms_norm_mul_f32_sycl(src0_dd, mul_dd, dst_dd, ne00, ne01, ne02, ne03,
         s00, s01, s02, s03, d00, d01, d02, d03,
         mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples, eps, main_stream, ctx.device);
+}
+
+void ggml_sycl_op_rms_norm_gated_fused(ggml_backend_sycl_context & ctx, ggml_tensor * rms,
+                                       const ggml_tensor * weight, const ggml_tensor * gate, ggml_tensor * dst) {
+    const ggml_tensor * x = rms->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 &&
+                gate->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(eps >= 0.0f);
+
+    dpct::queue_ptr stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const float * x_dd    = static_cast<const float *>(x->data);
+    const float * w_dd    = static_cast<const float *>(weight->data);
+    const float * gate_dd = static_cast<const float *>(gate->data);
+    float *       dst_dd  = static_cast<float *>(dst->data);
+
+    const int ncols     = (int) x->ne[0];
+    const int nrows     = (int) x->ne[1];
+    const int nchannels = (int) x->ne[2];
+    const int nsamples  = (int) x->ne[3];
+
+    const int64_t x_s1 = x->nb[1] / sizeof(float);
+    const int64_t x_s2 = x->nb[2] / sizeof(float);
+    const int64_t x_s3 = x->nb[3] / sizeof(float);
+    const int64_t g_s1 = gate->nb[1] / sizeof(float);
+    const int64_t g_s2 = gate->nb[2] / sizeof(float);
+    const int64_t g_s3 = gate->nb[3] / sizeof(float);
+    const int64_t d_s1 = dst->nb[1] / sizeof(float);
+    const int64_t d_s2 = dst->nb[2] / sizeof(float);
+    const int64_t d_s3 = dst->nb[3] / sizeof(float);
+
+    const sycl::range<3> global_dims(nsamples, nchannels, nrows);
+    if (ncols < 1024) {
+        const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    rms_norm_gated_f32(x_dd, w_dd, gate_dd, dst_dd, ncols,
+                                       x_s1, x_s2, x_s3, g_s1, g_s2, g_s3, d_s1, d_s2, d_s3,
+                                       eps, item_ct1, nullptr, WARP_SIZE);
+                });
+        });
+    } else {
+        const int work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
+        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        const sycl::range<3> block_dims(1, 1, work_group_size);
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    rms_norm_gated_f32(x_dd, w_dd, gate_dd, dst_dd, ncols,
+                                       x_s1, x_s2, x_s3, g_s1, g_s2, g_s3, d_s1, d_s2, d_s3,
+                                       eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size);
+                });
+        });
+    }
 }
 
 void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
