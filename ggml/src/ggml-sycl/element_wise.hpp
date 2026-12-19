@@ -137,4 +137,8 @@ void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor *
 void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add_node,
                                       ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// fused f32 MoE decode reduction: MUL(experts, weights) + PERMUTE(1,0,2,3) + CONT + SUM_ROWS
+void ggml_sycl_op_moe_weighted_sum(ggml_backend_sycl_context & ctx, const ggml_tensor * experts,
+                                   const ggml_tensor * weights, ggml_tensor * dst);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP

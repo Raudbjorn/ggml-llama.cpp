@@ -1498,3 +1498,55 @@ void ggml_sycl_trunc(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_trunc(ctx, dst);
 }
+
+void ggml_sycl_op_moe_weighted_sum(ggml_backend_sycl_context & ctx, const ggml_tensor * experts,
+                                   const ggml_tensor * weights, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2, " : fused MoE weighted sum");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const float * exp_dd = static_cast<const float *>(experts->data);
+    const float * w_dd   = static_cast<const float *>(weights->data);
+    float *       dst_dd = static_cast<float *>(dst->data);
+
+    const int64_t n_embd = experts->ne[0];
+    const int     n_exp  = (int) experts->ne[1];
+    dpct::queue_ptr stream = ctx.stream();
+
+    const bool vec4 = (n_embd % 4 == 0) && (((uintptr_t) exp_dd % 16) == 0) && (((uintptr_t) dst_dd % 16) == 0);
+    if (vec4) {
+        const int64_t n_vec = n_embd / 4;
+        const int     wg    = 256;
+        const int64_t grid  = ceil_div(n_vec, (int64_t) wg) * wg;
+        const sycl::float4 * exp4 = reinterpret_cast<const sycl::float4 *>(exp_dd);
+        sycl::float4 *       dst4 = reinterpret_cast<sycl::float4 *>(dst_dd);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) grid), sycl::range<1>((size_t) wg)),
+            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int64_t idx = (int64_t) item_ct1.get_global_linear_id();
+                if (idx >= n_vec) {
+                    return;
+                }
+                sycl::float4 acc(0.0f);
+                for (int e = 0; e < n_exp; ++e) {
+                    acc += exp4[(size_t) e * n_vec + idx] * w_dd[e];
+                }
+                dst4[idx] = acc;
+            });
+    } else {
+        const int     wg   = 256;
+        const int64_t grid = ceil_div(n_embd, (int64_t) wg) * wg;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) grid), sycl::range<1>((size_t) wg)),
+            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int64_t col = (int64_t) item_ct1.get_global_linear_id();
+                if (col >= n_embd) {
+                    return;
+                }
+                float acc = 0.0f;
+                for (int e = 0; e < n_exp; ++e) {
+                    acc += exp_dd[(size_t) e * n_embd + col] * w_dd[e];
+                }
+                dst_dd[col] = acc;
+            });
+    }
+}
