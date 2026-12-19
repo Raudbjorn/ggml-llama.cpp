@@ -239,7 +239,9 @@ class ProductCampaignTests(unittest.TestCase):
                           "sycl_ls": {"returncode": 0, "stdout": "Intel Arc A770"}}
 
             def dmesg(path):
-                path.write_text("xe: Timedout job" if failure == "fault" and calls else "")
+                # "aged": a pre-existing fault line leaves the rolling window mid-campaign.
+                path.write_text("xe: Timedout job" if failure == "fault" and calls else
+                                "xe: Timedout job" if failure == "aged" and not calls else "")
                 return 0
 
             def simulate(argv, env, timeout_s):
@@ -273,7 +275,7 @@ class ProductCampaignTests(unittest.TestCase):
                 ok = not (failure == "nonzero" and len(calls) == 6)
                 return dict(ok=ok, returncode=0 if ok else 1, stdout=json.dumps([row]), stderr=log if "-v" in argv else "")
 
-            for failure in ("none", "fit", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault"):
+            for failure in ("none", "fit", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault", "aged"):
                 out = root / failure
                 argv = [str(SCRIPT_PATH), "--campaign", "compare", "--experiment", "fa", "--bin-dir", td,
                         "--model", str(root / "model.gguf"), "--out-dir", str(out), "--depths", "8192"]
@@ -291,7 +293,7 @@ class ProductCampaignTests(unittest.TestCase):
                      mock.patch.object(HARNESS, "run", side_effect=simulate):
                     rc = HARNESS.main()
                     summary = out / "compare.json"
-                    if failure in ("none", "fit"):
+                    if failure in ("none", "fit", "aged"):
                         self.assertEqual(rc, 0)
                         if failure == "fit":
                             diag = json.loads((out / "d8192-serial-rep0.json").read_text())

@@ -428,6 +428,21 @@ def capture_dmesg(
     return len(matches)
 
 
+def _new_dmesg_lines(before_path: Path, after_path: Path) -> list[str]:
+    """Lines in the after capture with no unmatched counterpart in the before capture.
+
+    The capture window is rolling, so a line that merely aged out of it is not a new fault.
+    """
+    unmatched_before = before_path.read_text(encoding="utf-8").splitlines()
+    new_lines: list[str] = []
+    for line in after_path.read_text(encoding="utf-8").splitlines():
+        if line in unmatched_before:
+            unmatched_before.remove(line)
+        else:
+            new_lines.append(line)
+    return new_lines
+
+
 def _t_critical_95(df: int) -> float:
     table = {
         1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
@@ -1178,7 +1193,7 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
                 path = out / f"{tag}.json"
                 path.write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
                 after = out / "dmesg.after.txt"
-                if capture_dmesg(after) < 0 or after.read_bytes() != before.read_bytes():
+                if capture_dmesg(after) < 0 or _new_dmesg_lines(before, after):
                     print(f"kernel fault log changed or unavailable after {tag}", file=sys.stderr)
                     return 1
                 check_sole_tenancy()
@@ -1362,12 +1377,7 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
     if dmesg_after_n < 0:
         invalid_diagnostics.append("unable to capture post-run dmesg")
     else:
-        unmatched_before = dmesg_before_path.read_text(encoding="utf-8").splitlines()
-        for line in dmesg_after_path.read_text(encoding="utf-8").splitlines():
-            if line in unmatched_before:
-                unmatched_before.remove(line)
-            else:
-                dmesg_new_matches.append(line)
+        dmesg_new_matches = _new_dmesg_lines(dmesg_before_path, dmesg_after_path)
         if dmesg_new_matches:
             invalid_diagnostics.append(f"{len(dmesg_new_matches)} new i915/xe fault line(s) after campaign")
 
