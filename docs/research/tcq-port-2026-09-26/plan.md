@@ -835,8 +835,8 @@ plus a paragraph: TCQ = trellis-coded variant (Viterbi encode in SET_ROWS, windo
 - [ ] **Step 5: CPU smoke test (KV on CPU, small model)**
 
 ```bash
-cmake --build $BUILD --target llama-cli llama-perplexity
-$BUILD/bin/llama-cli -m /path/to/Qwen3-1.7B-Q8_0.gguf -ngl 0 -fa on -ctk turbo3_tcq -ctv turbo3_tcq -n 32 -no-cnv -p "The capital of Iceland is"
+cmake --build $BUILD --target llama-completion llama-perplexity
+$BUILD/bin/llama-completion -m /path/to/Qwen3-1.7B-Q8_0.gguf -ngl 0 -fa on -ctk turbo3_tcq -ctv turbo3_tcq -n 32 -no-cnv -p "The capital of Iceland is"
 for kv in turbo3 turbo3_tcq; do $BUILD/bin/llama-perplexity -m /path/to/Qwen3-1.7B-Q8_0.gguf -f $WIKI -c 512 --chunks 2 -ngl 0 -fa on -ctk $kv -ctv $kv 2>&1 | grep "Final estimate"; done
 ```
 Expected: coherent completion; `turbo3_tcq` PPL <= `turbo3` PPL on the two chunks (first quality signal; CPU-only so it is slow: budget ~10 min).
