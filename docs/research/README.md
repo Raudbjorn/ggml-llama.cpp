@@ -18,6 +18,11 @@ predate this layout.
 
 - [adaptive-kv-extraction-2026-10-11.md](adaptive-kv-extraction-2026-10-11.md) - buffer ownership/ranges, server UTF-8, VMM, and Meta fixes
 
+## fission/ - Fission integration plans (archived, never implemented)
+
+- [fission-llamalib-seam-research-2026-07-26.md](fission/fission-llamalib-seam-research-2026-07-26.md) - seam choice for using the fork from Fission: HTTP sidecar first, native addon only for tensor observation
+- [fission-port-plan-2026-07-26.md](fission/fission-port-plan-2026-07-26.md) - revision 2 port plan for a Fission inference sidecar, with adversarial-review corrections and open maintainer decisions
+
 ## sycl/ - SYCL backend on the Arc A770
 
 Baselines and A/B runs:
