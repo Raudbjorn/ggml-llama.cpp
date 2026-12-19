@@ -1,4 +1,5 @@
 #include "conv3d.hpp"
+#include "dpct/mkl.hpp"
 
 static inline int64_t ggml_sycl_conv3d_calc_patch_total(const ggml_tensor * dst, int32_t n) {
     return (int64_t) n * dst->ne[0] * dst->ne[1] * dst->ne[2];
