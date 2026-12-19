@@ -69,7 +69,6 @@ namespace syclexp = sycl::ext::oneapi::experimental;
 #pragma clang diagnostic ignored "-Wnested-anon-types"
 #include "ggml-common.h"
 #pragma clang diagnostic pop
-#include "ggml-impl.h"
 
 void* ggml_sycl_host_malloc(size_t size);
 void ggml_sycl_host_free(void* ptr);
@@ -319,16 +318,6 @@ static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
 }
 
-static int g_all_sycl_device_count = -1;
-static bool g_ggml_backend_sycl_buffer_type_initialized = false;
-
-static ggml_sycl_backend_gpu_mode g_ggml_sycl_backend_gpu_mode =
-    SYCL_UNSET_GPU_MODE;
-
-static void* g_scratch_buffer = nullptr;
-static size_t g_scratch_size = 0; // disabled by default
-static size_t g_scratch_offset = 0;
-
 [[noreturn]] static inline void bad_arch(const sycl::stream& stream_ct1) {
   stream_ct1 << "ERROR: ggml-sycl was compiled without support for the "
                 "current GPU architecture.\n";
@@ -509,8 +498,6 @@ struct ggml_sycl_grouped_gemm_tile {
     int32_t n1;
 };
 
-namespace sycl_ex = sycl::ext::oneapi::experimental;
-
 #ifdef GGML_SYCL_GRAPH
 struct ggml_sycl_graph {
     // Only the fields that affect what got recorded: comparing the raw ggml_tensor (its
@@ -530,7 +517,7 @@ struct ggml_sycl_graph {
         size_t      node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };
 
-    std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
+    std::unique_ptr<syclexp::command_graph<syclexp::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
     uint64_t uid             = 0;
@@ -1222,6 +1209,10 @@ template <typename T, int warp_size> struct block_reduce_policy<block_reduce_met
             static_assert(ggml_sycl_dependent_false_v<T>, "Unsupported type for block reduce sum");
         }
     }
+
+    static T combine(T a, T b) {
+        return a + b;
+    }
 };
 
 template <typename T, int warp_size> struct block_reduce_policy<block_reduce_method::MAX, T, warp_size> {
@@ -1231,6 +1222,10 @@ template <typename T, int warp_size> struct block_reduce_policy<block_reduce_met
         } else {
             static_assert(ggml_sycl_dependent_false_v<T>, "Unsupported type for block reduce max");
         }
+    }
+
+    static T combine(T a, T b) {
+        return sycl::fmax(a, b);
     }
 
     static T sentinel() {
@@ -1250,8 +1245,6 @@ static T block_reduce(T val, T * shared_vals, int block_size_template) {
     auto item_ct1                 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     val                           = block_reduce_policy<reduce_method_t, T,warp_size>::reduce(val);
     const int block_size = block_size_template == 0 ? item_ct1.get_local_range(2) : block_size_template;
-    const int nthreads = item_ct1.get_local_range(2);
-    const int nwarps = nthreads / WARP_SIZE;
 
     if (block_size > warp_size) {
         assert((block_size <= 1024) && (block_size % warp_size) == 0);
@@ -1262,13 +1255,10 @@ static T block_reduce(T val, T * shared_vals, int block_size_template) {
         }
         item_ct1.barrier(sycl::access::fence_space::local_space);
 
-        size_t nreduce = nwarps / WARP_SIZE;
-        float tmp = 0.f;
-        if (lane_id < (static_cast<int>(block_size) / warp_size)) {
-            for (size_t i = 0; i < nreduce; i += 1)
-            {
-                tmp += shared_vals[lane_id + i * WARP_SIZE];
-            }
+        const int n_active_warps = block_size / warp_size;
+        T tmp = block_reduce_policy<reduce_method_t, T, warp_size>::sentinel();
+        for (int idx = lane_id; idx < n_active_warps; idx += warp_size) {
+            tmp = block_reduce_policy<reduce_method_t, T, warp_size>::combine(tmp, shared_vals[idx]);
         }
         return block_reduce_policy<reduce_method_t, T, warp_size>::reduce(tmp);
     }
