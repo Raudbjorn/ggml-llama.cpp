@@ -241,24 +241,76 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
-                                          float *dst, const int ncols,
-                                          const int nrows,
-                                          dpct::queue_ptr stream) {
-    // The qk=1 kernel iterates with stride 2*GGML_SYCL_DMMV_X, so ncols must be a
-    // multiple of that — not just GGML_SYCL_DMMV_X — to avoid out-of-bounds reads.
-    GGML_ASSERT(ncols % (2*GGML_SYCL_DMMV_X) == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
-    const sycl::range<3> block_nums(1, 1, block_num_y);
-    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(block_nums * block_dims, block_dims),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, ncols,
-                                                           nrows, item_ct1);
-            });
+// Native BF16xF32 mat-vec reading F32 activations directly (no src1 to_fp16 launch).
+static void mul_mat_vec_bf16_f32_sycl(const void * vx, const float * y,
+                                      float * dst, const int ncols,
+                                      const int nrows,
+                                      dpct::queue_ptr stream) {
+    const uint16_t * x = (const uint16_t *) vx;
+    if (nrows <= 64) {
+        constexpr int nwarps = 8;
+        constexpr int nthreads = nwarps * WARP_SIZE;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>(nwarps), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) nrows * nthreads), sycl::range<1>(nthreads)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int row = item.get_group(0);
+                    const int tid = item.get_local_id(0);
+                    const uint16_t * x_row = x + (size_t) row * ncols;
+                    float sum = 0.0f;
+                    int k = tid;
+                    for (; k + 3 * nthreads < ncols; k += 4 * nthreads) {
+                        const float w0 = sycl::bit_cast<float>(uint32_t(x_row[k]) << 16);
+                        const float w1 = sycl::bit_cast<float>(uint32_t(x_row[k + nthreads]) << 16);
+                        const float w2 = sycl::bit_cast<float>(uint32_t(x_row[k + 2 * nthreads]) << 16);
+                        const float w3 = sycl::bit_cast<float>(uint32_t(x_row[k + 3 * nthreads]) << 16);
+                        sum += w0 * y[k] + w1 * y[k + nthreads] + w2 * y[k + 2 * nthreads] + w3 * y[k + 3 * nthreads];
+                    }
+                    for (; k < ncols; k += nthreads) {
+                        sum += sycl::bit_cast<float>(uint32_t(x_row[k]) << 16) * y[k];
+                    }
+                    auto sg = item.get_sub_group();
+                    sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                    const int wid = tid / WARP_SIZE;
+                    const int lid = tid % WARP_SIZE;
+                    if (lid == 0) {
+                        smem[wid] = sum;
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (wid == 0) {
+                        float total = (lid < nwarps) ? smem[lid] : 0.0f;
+                        total = sycl::reduce_over_group(sg, total, sycl::plus<float>());
+                        if (lid == 0) {
+                            dst[row] = total;
+                        }
+                    }
+                });
+        });
+        return;
     }
+
+    constexpr int rows_per_wg = 4;
+    const int n_groups = (nrows + rows_per_wg - 1) / rows_per_wg;
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_groups * rows_per_wg, WARP_SIZE),
+                          sycl::range<2>(rows_per_wg, WARP_SIZE)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int row = item.get_global_id(0);
+            const int lid = item.get_local_id(1);
+            if (row >= nrows) {
+                return;
+            }
+            const uint16_t * x_row = x + (size_t) row * ncols;
+            float sum = 0.0f;
+            for (int k = lid; k < ncols; k += WARP_SIZE) {
+                sum += sycl::bit_cast<float>(uint32_t(x_row[k]) << 16) * y[k];
+            }
+            sum = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
+            if (lid == 0) {
+                dst[row] = sum;
+            }
+        });
 }
 #endif
 
@@ -2326,8 +2378,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
         src0->type == GGML_TYPE_Q1_0 ||
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
-        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16 ||
-        src0->type == GGML_TYPE_BF16;
+        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16;
 
     if (src1_convert_f16) {
         scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -2491,7 +2542,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
-            convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
         default:

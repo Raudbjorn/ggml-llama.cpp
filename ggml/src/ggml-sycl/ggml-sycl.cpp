@@ -5482,19 +5482,20 @@ static bool is_tq_weight(ggml_type type) {
 
 static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
 #ifdef GGML_SYCL_F16
-    // TQ rotations and F32 dot products always consume f32 activations directly.
-    if (src0->type != GGML_TYPE_F32 && !is_tq_weight(src0->type) && !ggml_sycl_src1_f16_ok(dst)) {
+    // TQ rotations, F32, and BF16 dot products consume f32 activations directly.
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16 &&
+        !is_tq_weight(src0->type) && !ggml_sycl_src1_f16_ok(dst)) {
         return false;
     }
 #endif
-    if (src0->type == GGML_TYPE_F32 && (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst))) {
+    if ((src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) &&
+        (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst))) {
         return false;
     }
-    // The F16/BF16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
-    // a multiple of 2*DMMV_X. Quantized types use block-structured kernels that only
-    // need ne[0] % DMMV_X == 0. Pure F32 handles any column count.
-    const int64_t dmmv_x_required = (src0->type == GGML_TYPE_F32) ? 1 :
-                                    (src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16) ?
+    // The F16 qk=1 kernel iterates with stride 2*DMMV_X, requiring ne[0] to be
+    // a multiple of 2*DMMV_X. Quantized types need ne[0] % DMMV_X == 0. F32/BF16 handle any ncols.
+    const int64_t dmmv_x_required = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) ? 1 :
+                                    (src0->type == GGML_TYPE_F16) ?
                                     2*GGML_SYCL_DMMV_X : GGML_SYCL_DMMV_X;
     return ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1 &&
@@ -6230,7 +6231,7 @@ static int ggml_sycl_mul_mat_sibling_fused(ggml_backend_sycl_context & ctx, ggml
 static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     static const bool moe_esimd = ggml_sycl_get_env("GGML_SYCL_MOE_ESIMD", 1) != 0;
-    if (!moe_esimd || !g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd || !ggml_sycl_ffn_fusion_enabled()) {
+    if (!moe_esimd || !g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd) {
         return false;
     }
     if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU },
@@ -6403,6 +6404,7 @@ static int ggml_sycl_rms_norm_gated_fused(ggml_backend_sycl_context & ctx, ggml_
         return 0;
     }
 
+    scope_op_debug_print scope_dbg_print(__func__, mul_gate, /*num_src=*/2, " : fused GDN rms_norm_gated");
     ggml_sycl_op_rms_norm_gated_fused(ctx, rms, w, gate, mul_gate);
     return skip;
 }
@@ -6471,6 +6473,7 @@ static bool ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, gg
         return false;
     }
 
+    scope_op_debug_print scope_dbg_print(__func__, sum, /*num_src=*/1, " : fused MoE weighted_sum");
     ggml_sycl_op_moe_weighted_sum(ctx, experts, weights, sum);
     return true;
 }
@@ -8798,16 +8801,56 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
                                               ggml_backend_graph_optimize_params * params) {
     GGML_UNUSED(backend);
+    auto keep_until = [&](ggml_tensor * src, ggml_tensor * until) {
+        if (src != nullptr && until != nullptr) {
+            params->add_alloc_dep(params->user_data, src->view_src ? src->view_src : src, until);
+        }
+    };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
         ggml_sycl_conv_window_match match;
-        if (cgraph->nodes[i]->op != GGML_OP_CONCAT || !ggml_sycl_match_conv_window(cgraph, i, match)) {
+        if (node->op == GGML_OP_CONCAT && ggml_sycl_match_conv_window(cgraph, i, match)) {
+            // Inputs and delayed cache writes must stay allocated until the fused kernel.
+            for (ggml_tensor * t : { match.concat->src[0], match.concat->src[1], match.cpy[0]->src[1] }) {
+                keep_until(t, match.silu);
+            }
+            i = match.last_idx;
             continue;
         }
-        // Inputs and delayed cache writes must stay allocated until the fused kernel.
-        for (ggml_tensor * t : { match.concat->src[0], match.concat->src[1], match.cpy[0]->src[1] }) {
-            params->add_alloc_dep(params->user_data, t->view_src ? t->view_src : t, match.silu);
+        if (node->op == GGML_OP_MUL &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS }, { i + 3 })) {
+            ggml_tensor * sum = cgraph->nodes[i + 3];
+            keep_until(node->src[0], sum);
+            keep_until(node->src[1], sum);
+            i += 3;
+            continue;
         }
-        i = match.last_idx;
+        if (node->op == GGML_OP_RMS_NORM) {
+            int skip = 0;
+            if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL }, { i + 4 })) {
+                skip = 4;
+            } else if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL }, { i + 3 })) {
+                skip = 3;
+            }
+            if (skip > 0) {
+                ggml_tensor * mul_w    = cgraph->nodes[i + 1];
+                ggml_tensor * silu     = cgraph->nodes[i + skip - 1];
+                ggml_tensor * mul_gate = cgraph->nodes[i + skip];
+                keep_until(node->src[0], mul_gate);
+                keep_until(mul_w->src[0] == node ? mul_w->src[1] : mul_w->src[0], mul_gate);
+                keep_until(silu->src[0], mul_gate);
+                i += skip;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { i + 2 })) {
+            ggml_tensor * glu = cgraph->nodes[i + 2];
+            keep_until(node->src[1], glu);
+            keep_until(node->src[2], glu);
+            i += 2;
+            continue;
+        }
     }
 }
 
