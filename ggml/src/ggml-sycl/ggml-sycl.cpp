@@ -6075,13 +6075,26 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // reads the f32 activation itself, so the q8_1 quantize below is skipped
-    if (n_tokens == 1 && use_reorder && g_ggml_sycl_enable_esimd && src0->type == GGML_TYPE_Q3_K &&
-        ggml_sycl_mul_mat_vec_q_id_reorder_esimd(src0->type, src0->data, (const float *) src1->data,
-            (const int32_t *) ids->data, (float *) dst->data, (int) ne10, nrows, n_experts_used,
-            /*expert_weight_stride=*/ src0->nb[2], /*dst_row_stride=*/ dst->nb[1],
-            /*src1_row_stride=*/ ne11 == 1 ? 0 : src1->nb[1], stream)) {
-        GGML_SYCL_DEBUG("[SYCL] MUL_MAT_ID route=esimd type=q3_K tokens=1 reordered=1\n");
-        return true;
+    static const bool moe_esimd = ggml_sycl_get_env("GGML_SYCL_MOE_ESIMD", 1) != 0;
+    const bool allow_esimd_id = use_reorder && g_ggml_sycl_enable_esimd && dst->nb[0] == sizeof(float) &&
+                                ((n_tokens == 1 && src0->type == GGML_TYPE_Q3_K) || moe_esimd);
+    if (allow_esimd_id) {
+        const char * dst_begin  = (const char *) dst->data;
+        const char * src1_begin = (const char *) src1->data;
+        const char * ids_begin  = (const char *) ids->data;
+        const bool   overlap_s1 = src1_begin < dst_begin + ggml_nbytes(dst) && dst_begin < src1_begin + ggml_nbytes(src1);
+        const bool   overlap_id = ids_begin < dst_begin + ggml_nbytes(dst) && dst_begin < ids_begin + ggml_nbytes(ids);
+        if (!overlap_s1 && !overlap_id &&
+            ggml_sycl_mul_mat_vec_q_id_reorder_esimd(src0->type, src0->data, (const float *) src1->data,
+                (const int32_t *) ids->data, (float *) dst->data, (int) ne10, nrows, n_experts_used, n_tokens,
+                /*expert_weight_stride=*/ src0->nb[2], /*dst_row_stride=*/ dst->nb[1],
+                /*src1_row_stride=*/ ne11 == 1 ? 0 : src1->nb[1],
+                /*ids_token_stride=*/ ids->nb[1], /*dst_token_stride=*/ dst->nb[2],
+                /*src1_token_stride=*/ src1->nb[2], stream)) {
+            GGML_SYCL_DEBUG("[SYCL] MUL_MAT_ID route=esimd type=%s tokens=%d reordered=1\n",
+                            ggml_type_name(src0->type), n_tokens);
+            return true;
+        }
     }
 #endif
 
@@ -6109,6 +6122,106 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
                         ggml_type_name(src0->type), n_tokens, use_reorder);
     }
     return launched;
+}
+
+// Fused routed-MoE {mul_mat_id(gate), mul_mat_id(up), GLU} via ESIMD on reordered K-quant
+// slices: replaces five launches (2x q8_1 quant + 2x mmvq_id + glu) with one launch.
+static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    static const bool moe_esimd = ggml_sycl_get_env("GGML_SYCL_MOE_ESIMD", 1) != 0;
+    if (!moe_esimd || !g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd || !ggml_sycl_ffn_fusion_enabled()) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU },
+                                { node_idx + 2 })) {
+        return false;
+    }
+
+    ggml_tensor *       glu  = cgraph->nodes[node_idx + 2];
+    const ggml_glu_op   glu_op = ggml_get_glu_op(glu);
+    if ((glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) || ggml_get_op_params_i32(glu, 1) /* swapped */) {
+        return false;
+    }
+
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    const bool    pair_ok = (gate == cgraph->nodes[node_idx] && up == cgraph->nodes[node_idx + 1]) ||
+                            (gate == cgraph->nodes[node_idx + 1] && up == cgraph->nodes[node_idx]);
+    if (!pair_ok) {
+        return false;
+    }
+    if (ggml_get_src_scale(gate, 0) != nullptr || ggml_get_src_scale(up, 0) != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * wg  = gate->src[0];
+    const ggml_tensor * wu  = up->src[0];
+    const ggml_tensor * act = up->src[1];
+    const ggml_tensor * ids = up->src[2];
+    if (act != gate->src[1] || ids != gate->src[2]) {
+        return false;
+    }
+    if (wg->type != wu->type || !ggml_are_same_shape(wg, wu) || wg->nb[2] != wu->nb[2]) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_sycl_split(wg->buffer) || ggml_backend_buffer_is_sycl_split(wu->buffer)) {
+        return false;
+    }
+    switch (wg->type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            break;
+        default:
+            return false;
+    }
+    if (!ggml_sycl_mul_mat_id_mmvq_eligible(wg, act, ids, gate) ||
+        !ggml_sycl_mul_mat_id_mmvq_eligible(wu, act, ids, up)) {
+        return false;
+    }
+    if (glu->type != GGML_TYPE_F32 || glu->nb[0] != sizeof(float) ||
+        glu->ne[0] != wg->ne[1] || glu->ne[1] != ids->ne[0] || glu->ne[2] != act->ne[2] || glu->ne[3] != 1) {
+        return false;
+    }
+
+    const char * glu_begin = (const char *) glu->data;
+    const char * act_begin = (const char *) act->data;
+    const char * ids_begin = (const char *) ids->data;
+    if ((act_begin < glu_begin + ggml_nbytes(glu) && glu_begin < act_begin + ggml_nbytes(act)) ||
+        (ids_begin < glu_begin + ggml_nbytes(glu) && glu_begin < ids_begin + ggml_nbytes(ids))) {
+        return false;
+    }
+
+    opt_for_reorder_id(&ctx, wg);
+    opt_for_reorder_id(&ctx, wu);
+    const auto * extra_g = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
+    const auto * extra_u = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
+    if (!extra_g || !extra_u || !extra_g->optimized_feature.reorder || !extra_u->optimized_feature.reorder) {
+        return false;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/3, " : fused MoE gate+up+GLU (ESIMD)");
+    const int n_tokens = (int) act->ne[2];
+    const size_t src1_row_stride = (act->ne[1] == 1) ? 0 : act->nb[1];
+    if (ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(
+            wg->type, glu_op, wg->data, wu->data, (const float *) act->data, (const int32_t *) ids->data,
+            (float *) glu->data, (int) act->ne[0], (int) wg->ne[1], (int) ids->ne[0], n_tokens,
+            /*expert_weight_stride=*/ wg->nb[2], /*dst_row_stride=*/ glu->nb[1], src1_row_stride,
+            /*ids_token_stride=*/ ids->nb[1], /*dst_token_stride=*/ glu->nb[2],
+            /*src1_token_stride=*/ act->nb[2], ctx.stream())) {
+        GGML_SYCL_DEBUG("[SYCL] MUL_MAT_ID_GLU route=esimd type=%s tokens=%d\n",
+                        ggml_type_name(wg->type), n_tokens);
+        return true;
+    }
+    return false;
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+    return false;
+#endif
 }
 
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
@@ -7455,6 +7568,11 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
             }
 
             if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
+                i += 2;
+                continue;
+            }
+
+            if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
                 i += 2;
                 continue;
             }

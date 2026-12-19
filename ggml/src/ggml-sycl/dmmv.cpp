@@ -1958,15 +1958,84 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
 
 bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(enum ggml_type src0_type, const void * vx_base, const float * y,
                                               const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
-                                              int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
-                                              size_t src1_row_stride, dpct::queue_ptr stream) {
-    if (src0_type != GGML_TYPE_Q3_K || ncols % QK_K != 0) {
+                                              int n_experts_used, int n_tokens, size_t expert_weight_stride,
+                                              size_t dst_row_stride, size_t src1_row_stride, size_t ids_token_stride,
+                                              size_t dst_token_stride, size_t src1_token_stride,
+                                              dpct::queue_ptr stream) {
+    if (ncols % QK_K != 0 || ((uintptr_t) vx_base % 16) != 0 || (expert_weight_stride % 16) != 0) {
         return false;
     }
-    // one token: the token strides are never applied
-    moe_reorder_esimd_launch<GGML_TYPE_Q3_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
-        n_experts_used, 1, expert_weight_stride, dst_row_stride, src1_row_stride, 0, 0, 0, GGML_GLU_OP_SWIGLU, stream);
-    return true;
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q2_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q3_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q4_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q5_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q6_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
+                                                  const void * vx_gate, const void * vx_up, const float * y,
+                                                  const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+                                                  int n_experts_used, int n_tokens, size_t expert_weight_stride,
+                                                  size_t dst_row_stride, size_t src1_row_stride,
+                                                  size_t ids_token_stride, size_t dst_token_stride,
+                                                  size_t src1_token_stride, dpct::queue_ptr stream) {
+    if ((glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) || ncols % QK_K != 0 ||
+        ((uintptr_t) vx_gate % 16) != 0 || ((uintptr_t) vx_up % 16) != 0 || (expert_weight_stride % 16) != 0) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q2_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q3_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q4_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q5_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q6_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
