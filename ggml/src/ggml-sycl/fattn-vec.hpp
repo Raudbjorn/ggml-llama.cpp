@@ -724,7 +724,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     constexpr int nthreads_hw = 128;
     constexpr int nwarps = nthreads_hw / warp_size;
     if constexpr (type_V == GGML_TYPE_TURBO3_0 && cols_per_block == 1) {
-        static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO3_V4", 0) == 1;
+        static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO3_V4", D >= 256 ? 1 : 0) == 1;
         if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
             if (ggml_sycl_fattn_profile_enabled()) {
                 fprintf(stderr, "GGML_SYCL_TURBO3_V4: head_dim=%d\n", D);

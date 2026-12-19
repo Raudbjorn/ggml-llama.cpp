@@ -1102,20 +1102,45 @@ def run_product_cell(
 
 # One timed shape per process. The first arm of each experiment is its control.
 EXPERIMENTS = {
-    "fa": (512, 0, {"serial": {}, "parallel": {"MKL_FA_PARALLEL": "1"}, "tile": {"ENABLE_MKL_FA": "0"}}),
-    "accumulate": (512, 0, {"serial": {}, "accumulate": {"MKL_FA_ACCUMULATE": "1"}}),
-    "combine": (512, 0, {"serial": {}, "combine": {"MKL_FA_COMBINE_HEADS": "1"}}),
+    "fa": (
+        512,
+        0,
+        {
+            "serial": {"MKL_FA_PARALLEL": "0", "MKL_FA_ACCUMULATE": "0", "MKL_FA_COMBINE_HEADS": "0"},
+            "parallel": {"MKL_FA_PARALLEL": "1", "MKL_FA_ACCUMULATE": "0", "MKL_FA_COMBINE_HEADS": "0"},
+            "tile": {"ENABLE_MKL_FA": "0"},
+        },
+    ),
+    "accumulate": (
+        512,
+        0,
+        {
+            "serial": {"MKL_FA_PARALLEL": "0", "MKL_FA_ACCUMULATE": "0", "MKL_FA_COMBINE_HEADS": "0"},
+            "accumulate": {"MKL_FA_PARALLEL": "0", "MKL_FA_ACCUMULATE": "1", "MKL_FA_COMBINE_HEADS": "0"},
+        },
+    ),
+    "combine": (
+        512,
+        0,
+        {
+            "serial": {"MKL_FA_PARALLEL": "0", "MKL_FA_ACCUMULATE": "0", "MKL_FA_COMBINE_HEADS": "0"},
+            "combine": {"MKL_FA_PARALLEL": "0", "MKL_FA_ACCUMULATE": "0", "MKL_FA_COMBINE_HEADS": "1"},
+        },
+    ),
     "graph": (0, 128, {"eager": {}, "graph": {"ENABLE_GRAPH": "1"}}),
     "grf": (512, 0, {"small": {"FA_LARGE_GRF": "0"}, "large": {"FA_LARGE_GRF": "1"}}),
     "wg": (0, 64, {cap: {"MAX_WG_PER_CU": cap} for cap in ("16", "24", "32")}),
     "kv": (0, 512, {"quants": {}, "canonical": {"Q8_KV_QUANTS_FIRST": "0"}, "mixed": {}}),
-    "turbo3": (0, 512, {"scalar": {}, "packed": {"TURBO3_V4": "1"}}),
-    **{f"moe{n}": (n, 0, {"stock": {}, "fused": {"MOE_MMVQ_BATCH": "1"}}) for n in (2, 4, 8)},
+    "turbo3": (0, 512, {"scalar": {"TURBO3_V4": "0"}, "packed": {"TURBO3_V4": "1"}}),
+    **{
+        f"moe{n}": (n, 0, {"stock": {"MOE_MMVQ_BATCH": "0"}, "fused": {"MOE_MMVQ_BATCH": "1"}})
+        for n in (2, 4, 8)
+    },
     "mmid": (512, 0, {"device": {}, "host": {"MMID_SCHED": "0"}}),
-    "n4": (4, 0, {"two": {}, "one": {"Q4_K_ROWS_N4": "1"}}),
+    "n4": (4, 0, {"two": {"Q4_K_ROWS_N4": "2"}, "one": {"Q4_K_ROWS_N4": "1"}}),
     "n8": (8, 0, {"one": {}, "two": {"Q4_K_ROWS_N8": "2"}}),
     "unshared": (8, 0, {"shared": {}, "unshared": {"Q4_K_N8_UNSHARED": "1"}}),
-    "ffn": (0, 128, {"mmvq": {}, "esimd": {"Q4_K_ESIMD_FIRST": "1"}}),
+    "ffn": (0, 128, {"mmvq": {"Q4_K_ESIMD_FIRST": "0"}, "esimd": {"Q4_K_ESIMD_FIRST": "1"}}),
 }
 
 

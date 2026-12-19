@@ -5725,7 +5725,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     const bool q4_k_decode = act->ne[1] == 1 && wg->type == GGML_TYPE_Q4_K && wu->type == GGML_TYPE_Q4_K;
     static const bool profile = ggml_sycl_get_env("GGML_SYCL_FFN_FUSION_PROFILE", 0) != 0;
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    static const bool prefer_esimd = ggml_sycl_get_env("GGML_SYCL_Q4_K_ESIMD_FIRST", 0) == 1;
+    static const bool prefer_esimd = ggml_sycl_get_env("GGML_SYCL_Q4_K_ESIMD_FIRST", 1) == 1;
     const bool esimd_first = prefer_esimd && q4_k_decode &&
         ggml_sycl_info().devices[ctx.device].hw_info.arch == gpu_arch::intel_gpu_acm_g10;
     auto try_esimd = [&] {
@@ -5965,7 +5965,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const int64_t ne11 = src1->ne[1];
     const int64_t ne12 = src1->ne[2];
 
-    static const bool batch = ggml_sycl_get_env("GGML_SYCL_MOE_MMVQ_BATCH", 0) == 1;
+    static const bool batch = ggml_sycl_get_env("GGML_SYCL_MOE_MMVQ_BATCH", 1) == 1;
     if (ne12 < 1 || ne12 > (batch ? MMVQ_MAX_BATCH_SIZE : 1)) return false;
     if (!ggml_sycl_src1_allows(dst, GGML_PREC_Q8)) return false;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;

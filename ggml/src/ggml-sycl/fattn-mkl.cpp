@@ -411,9 +411,9 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     static int q_tile_env = ggml_sycl_get_env("GGML_SYCL_MKL_FA_Q_TILE", MKL_FA_Q_TILE);
     const int q_tile_rows = std::max(1, std::min(q_tile_env, n_query_rows));
 
-    static const bool parallel = ggml_sycl_get_env("GGML_SYCL_MKL_FA_PARALLEL", 0) == 1;
-    static const bool accumulate = ggml_sycl_get_env("GGML_SYCL_MKL_FA_ACCUMULATE", 0) == 1;
-    static const bool combine_heads = ggml_sycl_get_env("GGML_SYCL_MKL_FA_COMBINE_HEADS", 0) == 1;
+    static const bool parallel = ggml_sycl_get_env("GGML_SYCL_MKL_FA_PARALLEL", 1) == 1;
+    static const bool accumulate = ggml_sycl_get_env("GGML_SYCL_MKL_FA_ACCUMULATE", 1) == 1;
+    static const bool combine_heads = ggml_sycl_get_env("GGML_SYCL_MKL_FA_COMBINE_HEADS", 1) == 1;
     const auto softmax = parallel ? mkl_fa_online_softmax_chunk<true> : mkl_fa_online_softmax_chunk<false>;
     const int64_t wg_size = MKL_FA_WG_SIZE;
 
