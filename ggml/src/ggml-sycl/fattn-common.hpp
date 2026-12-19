@@ -1307,7 +1307,7 @@ void launch_fattn(
     //     multiple sequences of possibly different lengths.
     if (!bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
-        const int s33 = mask->nb[3] / sizeof(sycl::half2);
+        const int s33 = mask->ne[3] > 1 ? (mask->nb[3] / sizeof(sycl::half2)) : 0;
 
         const dpct::dim3 blocks_num_KV_max(ntiles_x, Q->ne[3], 1);
         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
@@ -1382,13 +1382,20 @@ void launch_fattn(
         // 15.08% (f16 pp512) and 3.48% (q8_0 pp512) at depth 0.
         parallel_blocks = 1;
 
-        // parallel_blocks must not be larger than what the tensor size allows:
-        const int max_parallel_blocks = std::min(max_blocks_per_sm, ntiles_KQ);
+        // parallel_blocks must not be larger than what the tensor size allows.
+        // For models with fewer than nsm query tiles (e.g. 16-head Qwen3.5 on 32-Xe-core A770),
+        // allow split-K above max_blocks_per_sm up to full-wave occupancy; cap Turbo KV at 24
+        // to avoid deep-context combine overhead while letting standard KV scale up to 64.
+        const int blocks_per_wave = nsm * max_blocks_per_sm;
+        const bool is_turbo_kv = ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type);
+        const int split_k_cap = is_turbo_kv ? 24 : 64;
+        const int wave_parallel_cap = std::max(max_blocks_per_sm,
+                                               std::min(split_k_cap, blocks_per_wave / std::max(1, ntiles_total)));
+        const int max_parallel_blocks = std::min(wave_parallel_cap, ntiles_KQ);
         parallel_blocks = std::min(parallel_blocks, max_parallel_blocks);
 
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
-        const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= max_parallel_blocks; ++parallel_blocks_test) {

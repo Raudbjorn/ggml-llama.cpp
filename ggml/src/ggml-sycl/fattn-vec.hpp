@@ -39,6 +39,20 @@ static __dpct_inline__ void dequantize_V_turbo3_four(const void * vx, void * dst
     }
 }
 
+// VEC assigns an aligned group of four values to each lane.
+template<typename T>
+static __dpct_inline__ void dequantize_V_turbo4_four(const void * vx, void * dst, const int64_t i0) {
+    const auto & block = static_cast<const block_turbo4_0 *>(vx)[i0 / QK_TURBO4];
+    const int i = i0 % QK_TURBO4;
+    const unsigned b0 = block.qs[i / 2 + 0];
+    const unsigned b1 = block.qs[i / 2 + 1];
+    const float norm = __half2float(block.norm);
+    static_cast<T *>(dst)[0] = (T) (TURBO_CENTROIDS_4BIT[b0 & 0xF] * norm);
+    static_cast<T *>(dst)[1] = (T) (TURBO_CENTROIDS_4BIT[(b0 >> 4) & 0xF] * norm);
+    static_cast<T *>(dst)[2] = (T) (TURBO_CENTROIDS_4BIT[b1 & 0xF] * norm);
+    static_cast<T *>(dst)[3] = (T) (TURBO_CENTROIDS_4BIT[(b1 >> 4) & 0xF] * norm);
+}
+
 // Currenlty llvm with the amdgcn target dose not support unrolling loops
 // that contain a break that can not be resolved at compile time.
 #ifdef __clang__
@@ -55,7 +69,7 @@ template <int D,
           bool q8_quants_first,
           bool use_logit_softcap,
           int warp_size,
-          int nthreads, bool turbo3_v4 = false>  // D == head size
+          int nthreads, bool turbo_v4 = false>  // D == head size
 static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const char* __restrict__ K,
                         const char* __restrict__ V,
@@ -157,9 +171,12 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     using v_type = float;
 #endif
     constexpr dequantize_V_t dequantize_V = [] {
-        if constexpr (turbo3_v4) {
-            static_assert(type_V == GGML_TYPE_TURBO3_0 && V_rows_per_thread == 4 && QK_TURBO3 % 4 == 0);
+        if constexpr (turbo_v4 && type_V == GGML_TYPE_TURBO3_0) {
+            static_assert(V_rows_per_thread == 4 && QK_TURBO3 % 4 == 0);
             return dequantize_V_turbo3_four<v_type>;
+        } else if constexpr (turbo_v4 && type_V == GGML_TYPE_TURBO4_0) {
+            static_assert(V_rows_per_thread == 4 && QK_TURBO4 % 4 == 0);
+            return dequantize_V_turbo4_four<v_type>;
         } else if constexpr (q8_quants_first) {
             return dequantize_V_q8_0_quants_first<v_type, V_rows_per_thread>;
         } else {
@@ -728,6 +745,18 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
         if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
             if (ggml_sycl_fattn_profile_enabled()) {
                 fprintf(stderr, "GGML_SYCL_TURBO3_V4: head_dim=%d\n", D);
+            }
+            return launch_fattn<D, cols_per_block, 1,
+                flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                                   warp_size, nthreads_hw, true>, warp_size, false, use_large_grf>(
+                    ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+        }
+    }
+    if constexpr (type_V == GGML_TYPE_TURBO4_0 && cols_per_block == 1) {
+        static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO4_V4", D >= 256 ? 1 : 0) == 1;
+        if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
+            if (ggml_sycl_fattn_profile_enabled()) {
+                fprintf(stderr, "GGML_SYCL_TURBO4_V4: head_dim=%d\n", D);
             }
             return launch_fattn<D, cols_per_block, 1,
                 flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
