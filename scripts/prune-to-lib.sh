@@ -50,6 +50,7 @@ PRUNE_PATHS=(
     tools/completion
     tools/cvector-generator
     tools/export-lora
+    tools/fission
     tools/fit-params
     tools/gguf-split
     tools/imatrix

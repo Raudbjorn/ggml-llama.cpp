@@ -1,0 +1,190 @@
+#pragma once
+
+// Code block extraction and execution verifier for Coding Mode Best-of-N + repair.
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace fission {
+
+struct CodeBlock {
+    std::string lang;
+    std::string code;
+};
+
+struct VerifyResult {
+    bool ran = false;
+    bool passed = false;
+    int exit_code = -1;
+    std::string output;
+    std::string code;
+};
+
+inline std::vector<CodeBlock> extract_code_blocks(const std::string & text) {
+    std::vector<CodeBlock> blocks;
+    std::istringstream iss(text);
+    std::string line;
+    bool in_fence = false;
+    std::string fence_marker;
+    std::string current_lang;
+    std::ostringstream current_code;
+
+    while (std::getline(iss, line)) {
+        std::string trimmed = line;
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+            trimmed.erase(trimmed.begin());
+        }
+        if (!in_fence) {
+            if (trimmed.rfind("```", 0) == 0) {
+                in_fence = true;
+                size_t ticks = 0;
+                while (ticks < trimmed.size() && trimmed[ticks] == '`') {
+                    ++ticks;
+                }
+                fence_marker.assign(ticks, '`');
+                current_lang = trimmed.substr(ticks);
+                while (!current_lang.empty() && std::isspace(static_cast<unsigned char>(current_lang.back()))) {
+                    current_lang.pop_back();
+                }
+                while (!current_lang.empty() && std::isspace(static_cast<unsigned char>(current_lang.front()))) {
+                    current_lang.erase(current_lang.begin());
+                }
+                current_code.str("");
+                current_code.clear();
+            }
+        } else {
+            if (trimmed.rfind(fence_marker, 0) == 0 && trimmed.size() >= fence_marker.size()) {
+                bool only_ticks_and_ws = true;
+                for (size_t i = fence_marker.size(); i < trimmed.size(); ++i) {
+                    if (trimmed[i] != '`' && !std::isspace(static_cast<unsigned char>(trimmed[i]))) {
+                        only_ticks_and_ws = false;
+                        break;
+                    }
+                }
+                if (only_ticks_and_ws) {
+                    blocks.push_back({ current_lang, current_code.str() });
+                    in_fence = false;
+                    continue;
+                }
+            }
+            current_code << line << "\n";
+        }
+    }
+    return blocks;
+}
+
+inline std::string pick_primary_code_block(const std::string & text) {
+    const auto blocks = extract_code_blocks(text);
+    if (blocks.empty()) {
+        return "";
+    }
+    const CodeBlock * best = &blocks[0];
+    for (const auto & b : blocks) {
+        if (b.code.size() > best->code.size()) {
+            best = &b;
+        }
+    }
+    return best->code;
+}
+
+inline std::string replace_all(std::string s, const std::string & from, const std::string & to) {
+    if (from.empty()) {
+        return s;
+    }
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return s;
+}
+
+inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, const std::string & candidate_text, int timeout_sec = 20) {
+    VerifyResult res;
+    res.code = pick_primary_code_block(candidate_text);
+    if (res.code.empty()) {
+        res.ran = true;
+        res.passed = false;
+        res.exit_code = 2;
+        res.output = "No fenced code block found in candidate response.";
+        return res;
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    char tmpl[] = "/tmp/llama-fission-cand-XXXXXX";
+    const int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        res.ran = false;
+        res.output = "Failed to create temp file for verification.";
+        return res;
+    }
+    close(fd);
+    const std::string path(tmpl);
+    {
+        std::ofstream ofs(path, std::ios::binary);
+        ofs << res.code;
+    }
+
+    std::string cmd = replace_all(verify_cmd_template, "{file}", path);
+    if (cmd == verify_cmd_template) {
+        cmd += " " + path;
+    }
+    std::ostringstream full_cmd;
+    full_cmd << "timeout " << timeout_sec << " bash -c '";
+    for (char c : cmd) {
+        if (c == '\'') {
+            full_cmd << "'\\''";
+        } else {
+            full_cmd << c;
+        }
+    }
+    full_cmd << "' 2>&1";
+
+    FILE * pipe = popen(full_cmd.str().c_str(), "r");
+    if (!pipe) {
+        std::remove(path.c_str());
+        res.ran = false;
+        res.output = "Failed to execute verifier command.";
+        return res;
+    }
+
+    char buf[4096];
+    std::string out;
+    while (fgets(buf, sizeof(buf), pipe) != nullptr) {
+        out.append(buf);
+        if (out.size() > 16384) {
+            out.append("\n[verifier output truncated]\n");
+            break;
+        }
+    }
+    const int status = pclose(pipe);
+    std::remove(path.c_str());
+
+    res.ran = true;
+    if (WIFEXITED(status)) {
+        res.exit_code = WEXITSTATUS(status);
+    } else {
+        res.exit_code = -1;
+    }
+    res.passed = (res.exit_code == 0);
+    res.output = std::move(out);
+    return res;
+#else
+    (void) verify_cmd_template;
+    (void) timeout_sec;
+    res.ran = false;
+    res.output = "Execution verifier is only supported on POSIX systems.";
+    return res;
+#endif
+}
+
+} // namespace fission
