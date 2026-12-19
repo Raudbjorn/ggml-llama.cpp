@@ -24,6 +24,7 @@ struct Config {
     std::string mode = "auto";           // auto | coding | creative | analysis
     std::string strategy = "auto";       // auto | self-fusion | debate | rank | code-verify | single
     int samples = 3;
+    int concurrency = 1; // 1 = sequential SYCL-graph optimal on MoE; >1 = parallel slots
     int rounds = 1;
     int max_tokens = 1536;
     size_t proposer_max_chars = 6000;
@@ -44,7 +45,8 @@ void print_usage(const char * prog) {
         << "  --url URL              llama-server base URL (default: http://127.0.0.1:8080)\n"
         << "  --mode MODE            auto | coding | creative | analysis (default: auto)\n"
         << "  --strategy STRAT       auto | self-fusion | debate | rank | code-verify | single\n"
-        << "  --samples N            parallel branch count 1..5 (default: 3)\n"
+        << "  --samples N            branch count 1..5 (default: 3)\n"
+        << "  --concurrency N        concurrent branch requests 1..5 (default: 1, optimal for MoE SYCL graph)\n"
         << "  --rounds R             debate or code-repair rounds 1..3 (default: 1)\n"
         << "  --max-tokens N         max tokens per completion (default: 1536)\n"
         << "  --verify-cmd CMD       verifier shell command with {file} placeholder (enables code-verify)\n"
@@ -145,6 +147,8 @@ int main(int argc, char ** argv) {
             cfg.strategy = need_val("--strategy");
         } else if (arg == "--samples") {
             cfg.samples = std::max(1, std::min(5, std::stoi(need_val("--samples"))));
+        } else if (arg == "--concurrency") {
+            cfg.concurrency = std::max(1, std::min(5, std::stoi(need_val("--concurrency"))));
         } else if (arg == "--rounds") {
             cfg.rounds = std::max(1, std::min(3, std::stoi(need_val("--rounds"))));
         } else if (arg == "--max-tokens") {
@@ -234,7 +238,8 @@ int main(int argc, char ** argv) {
         { "mode_prob", route.mode_prob },
         { "needs_multi_branch", route.needs_multi_branch },
         { "multi_prob", route.multi_prob },
-        { "latency_ms", route.latency_ms }
+        { "latency_ms", route.latency_ms },
+        { "error", route.error }
     };
 
     if (effective_strategy == "single" || cfg.samples == 1) {
@@ -255,10 +260,10 @@ int main(int argc, char ** argv) {
             { "tok_per_sec", r.tok_per_sec }
         } });
     } else {
-        // Stage 2: Parallel multi-branch generation sharing KV prompt prefix
+        // Stage 2: Multi-branch generation (reuses KV prompt prefix via cache_prompt=true)
         const auto br_t0 = std::chrono::steady_clock::now();
-        auto branches = client.run_parallel_branches(
-            sys_prompt, cfg.prompt, profile, cfg.samples, cfg.max_tokens, cfg.enable_thinking);
+        auto branches = client.run_branches(
+            sys_prompt, cfg.prompt, profile, cfg.samples, cfg.concurrency, cfg.max_tokens, cfg.enable_thinking);
         const auto br_t1 = std::chrono::steady_clock::now();
         const double branch_wall_s = std::chrono::duration<double>(br_t1 - br_t0).count();
 
@@ -281,7 +286,10 @@ int main(int argc, char ** argv) {
 
         auto proposers = fission::prepare_proposers(branches, cfg.proposer_max_chars);
         if (proposers.empty()) {
-            std::cerr << "Error: all parallel proposer branches failed.\n";
+            std::cerr << "Error: all proposer branches failed:\n";
+            for (const auto & b : branches) {
+                std::cerr << "  " << b.model << ": " << b.error << "\n";
+            }
             return 1;
         }
 

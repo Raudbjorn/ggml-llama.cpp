@@ -69,6 +69,7 @@ struct RouteDecision {
     double mode_prob = 0.0;
     double multi_prob = 0.0;
     double latency_ms = 0.0;
+    std::string error;
 };
 
 struct RankDecision {
@@ -76,6 +77,7 @@ struct RankDecision {
     int best_index = 0; // 0-based
     double probability = 0.0;
     double latency_ms = 0.0;
+    std::string error;
 };
 
 class LlamaServerClient {
@@ -168,32 +170,48 @@ public:
         return res;
     }
 
-    // Fan out N parallel branches concurrently to exploit llama-server's
-    // shared-prefix continuous batching (--parallel N).
-    std::vector<ProposerInput> run_parallel_branches(
+    // Run N branches with configurable concurrency.
+    // On sparse MoEs with SYCL Graph replay, concurrency=1 preserves unbroken
+    // single-token graphs (~68 t/s) and avoids multi-sequence expert-read bloat;
+    // on dense models, concurrency=N leverages shared-prefix continuous batching.
+    std::vector<ProposerInput> run_branches(
             const std::string & system_prompt,
             const std::string & user_prompt,
             const SamplingProfile & profile,
             int samples,
+            int concurrency,
             int max_tokens,
             bool enable_thinking) const {
-        std::vector<std::future<ProposerInput>> futures;
-        futures.reserve(static_cast<size_t>(samples));
-        for (int i = 0; i < samples; ++i) {
-            const double temp = profile.temperatures[static_cast<size_t>(i) % profile.temperatures.size()];
-            const std::string label = "branch#" + std::to_string(i + 1) + "(T=" + std::to_string(temp).substr(0, 4) + ")";
-            const int seed = 1001 + i * 97;
-            futures.push_back(std::async(std::launch::async, [=]() {
-                return chat_complete(
-                    label, system_prompt, user_prompt,
-                    temp, profile.top_p, profile.top_k, profile.presence_penalty,
-                    max_tokens, enable_thinking, seed);
-            }));
-        }
         std::vector<ProposerInput> results;
         results.reserve(static_cast<size_t>(samples));
-        for (auto & f : futures) {
-            results.push_back(f.get());
+        const int step = std::max(1, std::min(samples, concurrency));
+        for (int start = 0; start < samples; start += step) {
+            const int end = std::min(samples, start + step);
+            if (end - start == 1) {
+                const int i = start;
+                const double temp = profile.temperatures[static_cast<size_t>(i) % profile.temperatures.size()];
+                const std::string label = "branch#" + std::to_string(i + 1) + "(T=" + std::to_string(temp).substr(0, 4) + ")";
+                results.push_back(chat_complete(
+                    label, system_prompt, user_prompt,
+                    temp, profile.top_p, profile.top_k, profile.presence_penalty,
+                    max_tokens, enable_thinking, 1001 + i * 97));
+            } else {
+                std::vector<std::future<ProposerInput>> futures;
+                for (int i = start; i < end; ++i) {
+                    const double temp = profile.temperatures[static_cast<size_t>(i) % profile.temperatures.size()];
+                    const std::string label = "branch#" + std::to_string(i + 1) + "(T=" + std::to_string(temp).substr(0, 4) + ")";
+                    const int seed = 1001 + i * 97;
+                    futures.push_back(std::async(std::launch::async, [=]() {
+                        return chat_complete(
+                            label, system_prompt, user_prompt,
+                            temp, profile.top_p, profile.top_k, profile.presence_penalty,
+                            max_tokens, enable_thinking, seed);
+                    }));
+                }
+                for (auto & f : futures) {
+                    results.push_back(f.get());
+                }
+            }
         }
         return results;
     }
@@ -228,7 +246,12 @@ public:
         const auto t1 = std::chrono::steady_clock::now();
         out.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        if (!http_res || http_res->status != 200) {
+        if (!http_res) {
+            out.error = "HTTP connection failed";
+            return out;
+        }
+        if (http_res->status != 200) {
+            out.error = "HTTP " + std::to_string(http_res->status) + ": " + http_res->body.substr(0, 200);
             return out;
         }
         try {
@@ -280,7 +303,12 @@ public:
         const auto t1 = std::chrono::steady_clock::now();
         out.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        if (!http_res || http_res->status != 200) {
+        if (!http_res) {
+            out.error = "HTTP connection failed";
+            return out;
+        }
+        if (http_res->status != 200) {
+            out.error = "HTTP " + std::to_string(http_res->status) + ": " + http_res->body.substr(0, 200);
             return out;
         }
         try {

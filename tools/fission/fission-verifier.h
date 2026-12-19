@@ -84,16 +84,21 @@ inline std::vector<CodeBlock> extract_code_blocks(const std::string & text) {
 
 inline std::string pick_primary_code_block(const std::string & text) {
     const auto blocks = extract_code_blocks(text);
-    if (blocks.empty()) {
-        return "";
-    }
-    const CodeBlock * best = &blocks[0];
-    for (const auto & b : blocks) {
-        if (b.code.size() > best->code.size()) {
-            best = &b;
+    if (!blocks.empty()) {
+        const CodeBlock * best = &blocks[0];
+        for (const auto & b : blocks) {
+            if (b.code.size() > best->code.size()) {
+                best = &b;
+            }
         }
+        return best->code;
     }
-    return best->code;
+    // Fallback: if the model emitted raw source without markdown fences.
+    const size_t inc = text.find("#include");
+    if (inc != std::string::npos) {
+        return text.substr(inc);
+    }
+    return "";
 }
 
 inline std::string replace_all(std::string s, const std::string & from, const std::string & to) {

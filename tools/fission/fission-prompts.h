@@ -114,23 +114,6 @@ inline std::string strip_inbound_self_tags(const std::string & text) {
     return out;
 }
 
-// Separate inline <think>...</think> reasoning block from visible answer text.
-inline std::pair<std::string, std::string> split_think_trace(const std::string & text) {
-    const std::string open_tag = "<think>";
-    const std::string close_tag = "</think>";
-    const size_t start = text.find(open_tag);
-    if (start == std::string::npos) {
-        return { "", text };
-    }
-    const size_t end = text.find(close_tag, start + open_tag.size());
-    if (end == std::string::npos) {
-        return { text.substr(start + open_tag.size()), text.substr(0, start) };
-    }
-    std::string think = text.substr(start + open_tag.size(), end - (start + open_tag.size()));
-    std::string visible = text.substr(0, start) + text.substr(end + close_tag.size());
-    return { think, visible };
-}
-
 inline std::string trim_whitespace(const std::string & text) {
     size_t b = 0;
     while (b < text.size() && std::isspace(static_cast<unsigned char>(text[b]))) {
@@ -141,6 +124,27 @@ inline std::string trim_whitespace(const std::string & text) {
         --e;
     }
     return text.substr(b, e - b);
+}
+
+// Separate inline <think>...</think> reasoning block from visible answer text.
+inline std::pair<std::string, std::string> split_think_trace(const std::string & text) {
+    const std::string open_tag = "<think>";
+    const std::string close_tag = "</think>";
+    const size_t start = text.find(open_tag);
+    if (start == std::string::npos) {
+        return { "", text };
+    }
+    const size_t end = text.find(close_tag, start + open_tag.size());
+    if (end == std::string::npos) {
+        const std::string before = trim_whitespace(text.substr(0, start));
+        if (!before.empty()) {
+            return { text.substr(start + open_tag.size()), before };
+        }
+        return { "", text.substr(start + open_tag.size()) };
+    }
+    std::string think = text.substr(start + open_tag.size(), end - (start + open_tag.size()));
+    std::string visible = text.substr(0, start) + text.substr(end + close_tag.size());
+    return { think, visible };
 }
 
 inline std::string collapse_horizontal_whitespace(const std::string & text, bool preserve_newlines) {
