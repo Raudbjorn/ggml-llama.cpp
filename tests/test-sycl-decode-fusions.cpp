@@ -1,0 +1,466 @@
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-sycl.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+struct metrics {
+    float max_abs = 0.0f;
+    float nmse    = 0.0f;
+    float cosine  = 1.0f;
+};
+
+metrics compare_f32(const std::vector<float> & a, const std::vector<float> & b) {
+    metrics m;
+    double err2 = 0.0;
+    double dot  = 0.0;
+    double na   = 0.0;
+    double nb   = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float diff = std::fabs(a[i] - b[i]);
+        if (std::isnan(diff) || diff > m.max_abs) {
+            m.max_abs = diff;
+        }
+        err2 += (double) diff * (double) diff;
+        dot  += (double) a[i] * (double) b[i];
+        na   += (double) a[i] * (double) a[i];
+        nb   += (double) b[i] * (double) b[i];
+    }
+    if (na > 0.0) {
+        m.nmse = (float) (err2 / na);
+    }
+    if (na > 0.0 && nb > 0.0) {
+        m.cosine = (float) (dot / (std::sqrt(na) * std::sqrt(nb)));
+    }
+    return m;
+}
+
+std::vector<float> make_sin_vec(size_t n, float scale, float phase) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        v[i] = std::sinf((float) i * 0.0173f + phase) * scale;
+    }
+    return v;
+}
+
+bool check_result(const char * name, const metrics & vs_cpu, float nmse_tol, float min_cos, float det_diff) {
+    const bool ok = !std::isnan(vs_cpu.max_abs) && !std::isnan(vs_cpu.nmse) &&
+                    vs_cpu.nmse <= nmse_tol && vs_cpu.cosine >= min_cos && det_diff == 0.0f;
+    printf("[%s] %-40s nmse=%.3e max_abs=%.3e cos=%.7f det=%.1e\n",
+           ok ? "PASS" : "FAIL", name, vs_cpu.nmse, vs_cpu.max_abs, vs_cpu.cosine, det_diff);
+    if (!ok) {
+        g_failures++;
+    }
+    return ok;
+}
+
+// 1. GDN rms_norm_gated with intervening non-constant RESHAPE view (qwen35moe pattern)
+//    and without RESHAPE (direct 4-node pattern).
+void test_rms_norm_gated(ggml_backend_t sycl, ggml_backend_t cpu, bool with_reshape) {
+    const int64_t head_dim = 128;
+    const int64_t n_heads  = 32;
+    const int64_t n_elems  = head_dim * n_heads;
+    const float   eps      = 1e-6f;
+
+    const auto h_x    = make_sin_vec(n_elems, 1.5f, 0.3f);
+    const auto h_w    = make_sin_vec(head_dim, 0.5f, 1.1f);
+    const auto h_z0   = make_sin_vec(n_elems, 1.2f, 2.4f);
+    const auto h_bias = make_sin_vec(n_elems, 0.1f, 0.7f);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * x    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_heads, 1, 1);
+        ggml_tensor * w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor * z_in = with_reshape ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_elems, 1)
+                                          : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_heads, 1, 1);
+        ggml_tensor * b    = with_reshape ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_elems, 1)
+                                          : ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_heads, 1, 1);
+
+        // Produce non-constant gate activation before rms_norm, matching build_qkvz + build_norm_gated.
+        ggml_tensor * z_act = ggml_add(ctx, z_in, b);
+        ggml_tensor * norm  = ggml_rms_norm(ctx, x, eps);
+        ggml_tensor * nw    = ggml_mul(ctx, norm, w);
+        ggml_tensor * gate  = with_reshape ? ggml_reshape_4d(ctx, z_act, head_dim, n_heads, 1, 1) : z_act;
+        ggml_tensor * silu  = ggml_silu(ctx, gate);
+        ggml_tensor * out   = ggml_mul(ctx, nw, silu);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, z_act);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(w, h_w.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(z_in, h_z0.data(), 0, ggml_nbytes(z_in));
+        ggml_backend_tensor_set(b, h_bias.data(), 0, ggml_nbytes(b));
+
+        std::vector<float> first(n_elems), cur(n_elems);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 5, gpu_det);
+    check_result(with_reshape ? "rms_norm_gated (with RESHAPE view)" : "rms_norm_gated (direct 4-node)",
+                 compare_f32(ref, got), 1e-10f, 0.999999f, gpu_det);
+}
+
+// 1b. Negative case: self-gated {RMS_NORM, MUL(w), SILU(mul_w), MUL(mul_w, silu)} where
+//     gate originates inside the subgraph; must decline fusion and compute exact output.
+void test_rms_norm_self_gated_declines(ggml_backend_t sycl, ggml_backend_t cpu) {
+    const int64_t head_dim = 128;
+    const int64_t n_heads  = 32;
+    const int64_t n_elems  = head_dim * n_heads;
+    const float   eps      = 1e-6f;
+
+    const auto h_x = make_sin_vec(n_elems, 1.5f, 0.3f);
+    const auto h_w = make_sin_vec(head_dim, 0.5f, 1.1f);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * x    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_heads, 1, 1);
+        ggml_tensor * w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor * norm = ggml_rms_norm(ctx, x, eps);
+        ggml_tensor * nw   = ggml_mul(ctx, norm, w);
+        ggml_tensor * silu = ggml_silu(ctx, nw);
+        ggml_tensor * out  = ggml_mul(ctx, nw, silu);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(w, h_w.data(), 0, ggml_nbytes(w));
+
+        std::vector<float> first(n_elems), cur(n_elems);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 5, gpu_det);
+    check_result("rms_norm_gated (self-gated declined)", compare_f32(ref, got), 1e-10f, 0.999999f, gpu_det);
+}
+
+// 2. MoE weighted expert reduction: MUL + PERMUTE(1,0,2,3) + CONT + SUM_ROWS.
+void test_moe_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu) {
+    const int64_t n_embd = 2048;
+    const int64_t n_exp  = 8;
+    const auto h_exp = make_sin_vec(n_embd * n_exp, 1.0f, 0.4f);
+    const auto h_w   = make_sin_vec(n_exp, 0.25f, 1.7f);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * exp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_exp);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_exp);
+        ggml_tensor * mul  = ggml_mul(ctx, exp, w);
+        ggml_tensor * perm = ggml_permute(ctx, mul, 1, 0, 2, 3);
+        ggml_tensor * cont = ggml_cont(ctx, perm);
+        ggml_tensor * sum  = ggml_sum_rows(ctx, cont);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, sum);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(exp, h_exp.data(), 0, ggml_nbytes(exp));
+        ggml_backend_tensor_set(w, h_w.data(), 0, ggml_nbytes(w));
+
+        std::vector<float> first(n_embd), cur(n_embd);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(sum, cur.data(), 0, ggml_nbytes(sum));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 5, gpu_det);
+    check_result("moe_weighted_sum (MUL+PERM+CONT+SUM)", compare_f32(ref, got), 1e-10f, 0.999999f, gpu_det);
+}
+
+// 3. Sibling dense K-quant mat-vecs sharing one F32 activation with intervening RESHAPE.
+void test_sibling_matvec(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype) {
+    const int64_t ncols   = 512;
+    const int64_t nrows_a = 256;
+    const int64_t nrows_b = 128;
+
+    const auto h_wa_f32 = make_sin_vec(ncols * nrows_a, 0.2f, 0.1f);
+    const auto h_wb_f32 = make_sin_vec(ncols * nrows_b, 0.2f, 0.9f);
+    const auto h_x      = make_sin_vec(ncols, 1.0f, 0.5f);
+
+    std::vector<uint8_t> h_wa(ggml_row_size(wtype, ncols) * nrows_a);
+    std::vector<uint8_t> h_wb(ggml_row_size(wtype, ncols) * nrows_b);
+    ggml_quantize_chunk(wtype, h_wa_f32.data(), h_wa.data(), 0, nrows_a, ncols, nullptr);
+    ggml_quantize_chunk(wtype, h_wb_f32.data(), h_wb.data(), 0, nrows_b, ncols, nullptr);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * wa  = ggml_new_tensor_2d(ctx, wtype, ncols, nrows_a);
+        ggml_tensor * wb  = ggml_new_tensor_2d(ctx, wtype, ncols, nrows_b);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * ma  = ggml_mul_mat(ctx, wa, x);
+        ggml_tensor * mar = ggml_reshape_3d(ctx, ma, nrows_a, 1, 1);
+        ggml_tensor * mb  = ggml_mul_mat(ctx, wb, x);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, mar);
+        ggml_build_forward_expand(gf, mb);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(wa, h_wa.data(), 0, h_wa.size());
+        ggml_backend_tensor_set(wb, h_wb.data(), 0, h_wb.size());
+        ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
+
+        std::vector<float> first(nrows_a + nrows_b), cur(nrows_a + nrows_b);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(ma, cur.data(), 0, nrows_a * sizeof(float));
+            ggml_backend_tensor_get(mb, cur.data() + nrows_a, 0, nrows_b * sizeof(float));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 5, gpu_det);
+    char label[64];
+    std::snprintf(label, sizeof(label), "sibling_matvec (%s)", ggml_type_name(wtype));
+    check_result(label, compare_f32(ref, got), 1e-4f, 0.9999f, gpu_det);
+}
+
+// 4. Routed MoE MUL_MAT_ID_GLU (gate + up + SwiGLU) at n_tokens == 1.
+void test_mul_mat_id_glu(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype) {
+    const int64_t ncols  = 512;
+    const int64_t nrows  = 128;
+    const int64_t n_exps = 16;
+    const int64_t n_used = 4;
+
+    const auto h_wg_f32 = make_sin_vec(ncols * nrows * n_exps, 0.15f, 0.2f);
+    const auto h_wu_f32 = make_sin_vec(ncols * nrows * n_exps, 0.15f, 1.3f);
+    const auto h_x      = make_sin_vec(ncols, 0.8f, 0.6f);
+    const int32_t h_ids[n_used] = { 11, 2, 15, 7 };
+
+    std::vector<uint8_t> h_wg(ggml_row_size(wtype, ncols) * nrows * n_exps);
+    std::vector<uint8_t> h_wu(ggml_row_size(wtype, ncols) * nrows * n_exps);
+    ggml_quantize_chunk(wtype, h_wg_f32.data(), h_wg.data(), 0, nrows * n_exps, ncols, nullptr);
+    ggml_quantize_chunk(wtype, h_wu_f32.data(), h_wu.data(), 0, nrows * n_exps, ncols, nullptr);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * wg   = ggml_new_tensor_3d(ctx, wtype, ncols, nrows, n_exps);
+        ggml_tensor * wu   = ggml_new_tensor_3d(ctx, wtype, ncols, nrows, n_exps);
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ncols, 1, 1);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, wg, x, ids);
+        ggml_tensor * up   = ggml_mul_mat_id(ctx, wu, x, ids);
+        ggml_tensor * out  = ggml_swiglu_split(ctx, gate, up);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(wg, h_wg.data(), 0, h_wg.size());
+        ggml_backend_tensor_set(wu, h_wu.data(), 0, h_wu.size());
+        ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(ids, h_ids, 0, ggml_nbytes(ids));
+
+        std::vector<float> first(nrows * n_used), cur(nrows * n_used);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 5, gpu_det);
+    char label[64];
+    std::snprintf(label, sizeof(label), "mul_mat_id_glu (%s)", ggml_type_name(wtype));
+    check_result(label, compare_f32(ref, got), 1e-4f, 0.9999f, gpu_det);
+}
+
+// 5. Native F32 and BF16 single-token DMMV accuracy and 10x repeatability check.
+void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, int64_t nrows, int64_t ncols) {
+    const auto h_w_f32 = make_sin_vec(ncols * nrows, 0.1f, 0.8f);
+    const auto h_x     = make_sin_vec(ncols, 0.7f, 0.2f);
+
+    std::vector<uint8_t> h_w(ggml_row_size(wtype, ncols) * nrows);
+    if (wtype == GGML_TYPE_F32) {
+        std::memcpy(h_w.data(), h_w_f32.data(), h_w.size());
+    } else {
+        ggml_quantize_chunk(wtype, h_w_f32.data(), h_w.data(), 0, nrows, ncols, nullptr);
+    }
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, wtype, ncols, nrows);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(w, h_w.data(), 0, h_w.size());
+        ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
+
+        std::vector<float> first(nrows), cur(nrows);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 10, gpu_det);
+    char label[64];
+    std::snprintf(label, sizeof(label), "dmmv %s (%lldx%lld, n=1)",
+                  ggml_type_name(wtype), (long long) nrows, (long long) ncols);
+    check_result(label, compare_f32(ref, got), wtype == GGML_TYPE_F32 ? 1e-10f : 1e-5f, 0.999999f, gpu_det);
+}
+
+} // namespace
+
+int main() {
+    ggml_backend_t sycl = ggml_backend_sycl_init(0);
+    if (!sycl) {
+        fprintf(stderr, "Failed to initialize SYCL backend 0\n");
+        return 1;
+    }
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    if (!cpu) {
+        fprintf(stderr, "Failed to initialize CPU backend\n");
+        ggml_backend_free(sycl);
+        return 1;
+    }
+
+    test_rms_norm_gated(sycl, cpu, true);
+    test_rms_norm_gated(sycl, cpu, false);
+    test_rms_norm_self_gated_declines(sycl, cpu);
+    test_moe_weighted_sum(sycl, cpu);
+    test_sibling_matvec(sycl, cpu, GGML_TYPE_Q6_K);
+    test_sibling_matvec(sycl, cpu, GGML_TYPE_Q4_K);
+    test_mul_mat_id_glu(sycl, cpu, GGML_TYPE_Q3_K);
+    test_mul_mat_id_glu(sycl, cpu, GGML_TYPE_Q4_K);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 1, 2048);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 32, 2048);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 128, 2048);
+
+    ggml_backend_free(cpu);
+    ggml_backend_free(sycl);
+
+    printf("test-sycl-decode-fusions: %s (%d failures)\n", g_failures == 0 ? "OK" : "FAILED", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

@@ -241,24 +241,79 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
-                                          float *dst, const int ncols,
-                                          const int nrows,
-                                          dpct::queue_ptr stream) {
-    // The qk=1 kernel iterates with stride 2*GGML_SYCL_DMMV_X, so ncols must be a
-    // multiple of that — not just GGML_SYCL_DMMV_X — to avoid out-of-bounds reads.
-    GGML_ASSERT(ncols % (2*GGML_SYCL_DMMV_X) == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
-    const sycl::range<3> block_nums(1, 1, block_num_y);
-    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
-    {
-        stream->parallel_for(
-            sycl::nd_range<3>(block_nums * block_dims, block_dims),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, ncols,
-                                                           nrows, item_ct1);
-            });
+// Native BF16xF32 mat-vec reading F32 activations directly (no src1 to_fp16 launch).
+static void mul_mat_vec_bf16_f32_sycl(const void * vx, const float * y,
+                                      float * dst, const int ncols,
+                                      const int nrows,
+                                      dpct::queue_ptr stream) {
+    const uint16_t * x = (const uint16_t *) vx;
+    if (nrows <= 64) {
+        constexpr int nwarps = 8;
+        constexpr int nthreads = nwarps * WARP_SIZE;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>(nwarps), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) nrows * nthreads), sycl::range<1>(nthreads)),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int row = item.get_group(0);
+                    const int tid = item.get_local_id(0);
+                    const uint16_t * x_row = x + (size_t) row * ncols;
+                    float sum = 0.0f;
+                    int k = tid;
+                    for (; k + 3 * nthreads < ncols; k += 4 * nthreads) {
+                        const float w0 = sycl::bit_cast<float>(uint32_t(x_row[k]) << 16);
+                        const float w1 = sycl::bit_cast<float>(uint32_t(x_row[k + nthreads]) << 16);
+                        const float w2 = sycl::bit_cast<float>(uint32_t(x_row[k + 2 * nthreads]) << 16);
+                        const float w3 = sycl::bit_cast<float>(uint32_t(x_row[k + 3 * nthreads]) << 16);
+                        sum += w0 * y[k] + w1 * y[k + nthreads] + w2 * y[k + 2 * nthreads] + w3 * y[k + 3 * nthreads];
+                    }
+                    for (; k < ncols; k += nthreads) {
+                        sum += sycl::bit_cast<float>(uint32_t(x_row[k]) << 16) * y[k];
+                    }
+                    auto sg = item.get_sub_group();
+                    sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                    const int wid = tid / WARP_SIZE;
+                    const int lid = tid % WARP_SIZE;
+                    if (lid == 0) {
+                        smem[wid] = sum;
+                    }
+                    sycl::group_barrier(item.get_group());
+                    if (wid == 0) {
+                        float total = 0.0f;
+                        for (int i = lid; i < nwarps; i += WARP_SIZE) {
+                            total += smem[i];
+                        }
+                        total = sycl::reduce_over_group(sg, total, sycl::plus<float>());
+                        if (lid == 0) {
+                            dst[row] = total;
+                        }
+                    }
+                });
+        });
+        return;
     }
+
+    constexpr int rows_per_wg = 4;
+    const int n_groups = (nrows + rows_per_wg - 1) / rows_per_wg;
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_groups * rows_per_wg, WARP_SIZE),
+                          sycl::range<2>(rows_per_wg, WARP_SIZE)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int row = item.get_global_id(0);
+            const int lid = item.get_local_id(1);
+            if (row >= nrows) {
+                return;
+            }
+            const uint16_t * x_row = x + (size_t) row * ncols;
+            float sum = 0.0f;
+            for (int k = lid; k < ncols; k += WARP_SIZE) {
+                sum += sycl::bit_cast<float>(uint32_t(x_row[k]) << 16) * y[k];
+            }
+            sum = sycl::reduce_over_group(item.get_sub_group(), sum, sycl::plus<float>());
+            if (lid == 0) {
+                dst[row] = sum;
+            }
+        });
 }
 #endif
 
@@ -1958,15 +2013,84 @@ static void moe_reorder_esimd_launch(const void * vx_a, const void * vx_up, cons
 
 bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(enum ggml_type src0_type, const void * vx_base, const float * y,
                                               const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
-                                              int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
-                                              size_t src1_row_stride, dpct::queue_ptr stream) {
-    if (src0_type != GGML_TYPE_Q3_K || ncols % QK_K != 0) {
+                                              int n_experts_used, int n_tokens, size_t expert_weight_stride,
+                                              size_t dst_row_stride, size_t src1_row_stride, size_t ids_token_stride,
+                                              size_t dst_token_stride, size_t src1_token_stride,
+                                              dpct::queue_ptr stream) {
+    if (ncols % QK_K != 0 || ((uintptr_t) vx_base % 16) != 0 || (expert_weight_stride % 16) != 0) {
         return false;
     }
-    // one token: the token strides are never applied
-    moe_reorder_esimd_launch<GGML_TYPE_Q3_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
-        n_experts_used, 1, expert_weight_stride, dst_row_stride, src1_row_stride, 0, 0, 0, GGML_GLU_OP_SWIGLU, stream);
-    return true;
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q2_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q3_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q4_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q5_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q6_K, false>(vx_base, nullptr, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, GGML_GLU_OP_SWIGLU, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
+                                                  const void * vx_gate, const void * vx_up, const float * y,
+                                                  const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+                                                  int n_experts_used, int n_tokens, size_t expert_weight_stride,
+                                                  size_t dst_row_stride, size_t src1_row_stride,
+                                                  size_t ids_token_stride, size_t dst_token_stride,
+                                                  size_t src1_token_stride, dpct::queue_ptr stream) {
+    if ((glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) || ncols % QK_K != 0 ||
+        ((uintptr_t) vx_gate % 16) != 0 || ((uintptr_t) vx_up % 16) != 0 || (expert_weight_stride % 16) != 0) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q2_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q3_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q4_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q5_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            moe_reorder_esimd_launch<GGML_TYPE_Q6_K, true>(vx_gate, vx_up, y, ids_dev, dst_base, ncols, nrows,
+                n_experts_used, n_tokens, expert_weight_stride, dst_row_stride, src1_row_stride, ids_token_stride,
+                dst_token_stride, src1_token_stride, glu_op, stream);
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
@@ -1990,6 +2114,73 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
             return true;
         case GGML_TYPE_Q8_0:
             q8_0_esimd_launch_scaled(esimd_dmmv_glu_policy{ vgate, vx, dst, glu_op }, y, ncols, nrows, nrows, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+template <ggml_type T>
+static void dequantize_mul_mat_vec_sibling_reorder_esimd(
+        const void * vx_a, float * dst_a, const int nrows_a,
+        const void * vx_b, float * dst_b, const int nrows_b,
+        const float * y, const int ncols, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    const int num_blocks_per_row = ncols / QK_K;
+    const int ng_a = (nrows_a + 1) / 2;
+    const int ng_b = (nrows_b + 1) / 2;
+    const int workgroups = ng_a + ng_b;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) workgroups * GGML_SYCL_DMMV_ESIMD_WG_SIZE),
+                              sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                using traits = ggml_sycl_esimd::esimd_reorder_q_traits<T>;
+                const int g = it.get_group(0);
+                if (g < ng_a) {
+                    const size_t nb = (size_t) nrows_a * num_blocks_per_row;
+                    const auto   p  = traits::make_ptrs(vx_a, nb);
+                    dequantize_mul_mat_vec_reorder_esimd_rows<T>(
+                        esimd_dmmv_row_pair_policy{ vx_a, dst_a }, y, num_blocks_per_row, nrows_a, p, p, lmem, it, g,
+                        0);
+                } else {
+                    const size_t nb = (size_t) nrows_b * num_blocks_per_row;
+                    const auto   p  = traits::make_ptrs(vx_b, nb);
+                    dequantize_mul_mat_vec_reorder_esimd_rows<T>(
+                        esimd_dmmv_row_pair_policy{ vx_b, dst_b }, y, num_blocks_per_row, nrows_b, p, p, lmem, it,
+                        g - ng_a, 0);
+                }
+            });
+    });
+}
+
+bool ggml_sycl_dequantize_mul_mat_vec_sibling_reorder_esimd(
+        enum ggml_type src0_type, const void * vx_a, float * dst_a, int nrows_a,
+        const void * vx_b, float * dst_b, int nrows_b, const float * y, int ncols, dpct::queue_ptr stream) {
+    if (ncols % QK_K != 0 || ((uintptr_t) vx_a % 16) != 0 || ((uintptr_t) vx_b % 16) != 0) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q2_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q3_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q4_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q5_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            dequantize_mul_mat_vec_sibling_reorder_esimd<GGML_TYPE_Q6_K>(
+                vx_a, dst_a, nrows_a, vx_b, dst_b, nrows_b, y, ncols, stream);
             return true;
         default:
             return false;
@@ -2078,6 +2269,92 @@ static void dequantize_mul_mat_vec_tq3_1s_sycl(const void * vx, const float * y,
     });
 }
 
+static void mul_mat_vec_f32_sycl(const void * vx, const float * y, float * dst,
+                                 const int ncols, const int nrows, dpct::queue_ptr stream) {
+    const float * x = static_cast<const float *>(vx);
+    const bool vec4 = (ncols % 4 == 0) && (((uintptr_t) x % 16) == 0) && (((uintptr_t) y % 16) == 0);
+
+    // Multi-warp reduction for tiny-row matvecs (e.g., ffn_gate_inp_shexp with nrows == 1).
+    if (nrows <= 8 && ncols >= 512) {
+        constexpr int wg_size = 256;
+        constexpr int nwarps  = wg_size / WARP_SIZE;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> s_sum(sycl::range<1>(nwarps), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) nrows * wg_size), sycl::range<1>(wg_size)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int row = (int) it.get_group(0);
+                    const int tid = (int) it.get_local_id(0);
+                    float tmp = 0.0f;
+                    if (vec4) {
+                        const int n4 = ncols / 4;
+                        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) row * ncols);
+                        const sycl::float4 * y4 = reinterpret_cast<const sycl::float4 *>(y);
+                        for (int i = tid; i < n4; i += wg_size) {
+                            tmp += sycl::dot(x4[i], y4[i]);
+                        }
+                    } else {
+                        const float * xr = x + (size_t) row * ncols;
+                        for (int i = tid; i < ncols; i += wg_size) {
+                            tmp += xr[i] * y[i];
+                        }
+                    }
+                    auto sg = it.get_sub_group();
+                    tmp = sycl::reduce_over_group(sg, tmp, sycl::plus<float>());
+                    if (sg.get_local_linear_id() == 0) {
+                        s_sum[sg.get_group_linear_id()] = tmp;
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if (tid < WARP_SIZE) {
+                        float v = 0.0f;
+                        for (int i = tid; i < nwarps; i += WARP_SIZE) {
+                            v += s_sum[i];
+                        }
+                        v = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (tid == 0) {
+                            dst[row] = v;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+
+    // 4 rows per work-group (1 sub-group per row), vectorized float4 loads when aligned.
+    constexpr int rows_per_wg = 4;
+    const int n_wg = ceil_div(nrows, rows_per_wg);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_wg * rows_per_wg, WARP_SIZE),
+                              sycl::range<2>(rows_per_wg, WARP_SIZE)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int row  = (int) it.get_global_id(0);
+                const int lane = (int) it.get_local_id(1);
+                if (row >= nrows) {
+                    return;
+                }
+                float tmp = 0.0f;
+                if (vec4) {
+                    const int n4 = ncols / 4;
+                    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) row * ncols);
+                    const sycl::float4 * y4 = reinterpret_cast<const sycl::float4 *>(y);
+                    for (int i = lane; i < n4; i += WARP_SIZE) {
+                        tmp += sycl::dot(x4[i], y4[i]);
+                    }
+                } else {
+                    const float * xr = x + (size_t) row * ncols;
+                    for (int i = lane; i < ncols; i += WARP_SIZE) {
+                        tmp += xr[i] * y[i];
+                    }
+                }
+                tmp = sycl::reduce_over_group(it.get_sub_group(), tmp, sycl::plus<float>());
+                if (lane == 0) {
+                    dst[row] = tmp;
+                }
+            });
+    });
+}
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -2107,8 +2384,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
         src0->type == GGML_TYPE_Q1_0 ||
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
-        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16 ||
-        src0->type == GGML_TYPE_BF16;
+        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16;
 
     if (src1_convert_f16) {
         scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -2264,12 +2540,15 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
                 }
             }
             break;
+        case GGML_TYPE_F32:
+            mul_mat_vec_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
+            break;
         case GGML_TYPE_F16:
             convert_mul_mat_vec_f16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
-            convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
         default:
