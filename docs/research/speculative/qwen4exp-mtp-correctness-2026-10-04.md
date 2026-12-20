@@ -435,6 +435,134 @@ This supports the original three bug fixes on a real head. It does not validate
 chaining on real weights or an end-to-end run with the 54 GiB trunk. The original
 79-84% code acceptance remains an earlier workaround measurement, not a PR result.
 
+## Issue 91 fit-time vs runtime accounting follow-up
+
+Investigated remaining fit-time versus runtime memory discrepancies for MTP
+speculative decoding across target contexts, draft contexts, chained drafting,
+`f16` and `q8_0` K/V caches, shared-model configurations, and non-Qwen4Exp MTP
+architectures (Qwen3.5).
+
+Pinned environment: branch `fix/qwen4exp-mtp-fit-91` based on `origin/master`
+`918979dbd`, Intel Arc A770 (`0000:03:00.0`) on the `xe` kernel driver (not
+`i915`; numbers below are not comparable to `i915`-era baselines), oneAPI `icpx`
+2026.2 (`20260200`), oneDNN 2026.1, `GGML_SYCL=ON`, `GGML_SYCL_F16=ON`,
+`GGML_SYCL_DNN=ON` (JIT build). Real-head checks used
+`mtp-Qwen3.8-Flash-Next-Q8_0-bare.gguf` (2.60 GiB, QSA `compress_ratios[48]=4`,
+`n_embd=2560`, `hc=4`, `n_vocab=248320`, 32 tensors) paired with a synthetic
+Q4_0 lender supplying matching `token_embd.weight` and `output.weight`.
+
+### Findings and fixes
+
+1. **Unreported target `buf_h_nextn_dev` (and `buf_layer_inp_dev`)**:
+   sequential MTP calls `llama_set_embeddings_nextn_dev(ctx_tgt, true)` on
+   device backends, allocating `F32[n_embd_out, n_batch + n_seq_max]` on
+   `model.dev_output()`. On real Qwen3.8-Flash-Next dimensions (`n_embd_out =
+   10240`, `n_batch = 2048`, `n_seq_max = 1`), this is 80.0391 MiB of `SYCL0`
+   VRAM (plus 4096 B in `SYCL0` and `SYCL_Host` compute buffers for
+   `inp->idxs`). Neither `buf_h_nextn_dev` nor `buf_layer_inp_dev` was counted
+   in `llama_context::memory_breakdown()`, and neither allocator supported
+   `no_alloc` mode. Both allocators now support `no_alloc` using zero-size
+   placeholder buffers (no device memory or events allocated during `--fit`),
+   and `memory_breakdown()` reports both under `context`.
+2. **Target unmasked hidden-state export compute growth**: enabling
+   `llama_set_embeddings_nextn(ctx_tgt, true, false)` switches the last trunk
+   layer from `crop_before_nextn` to `crop_after_nextn`, keeping `t_h_nextn`
+   alive across `ggml_get_rows` and `result_output`. Whenever logits dominate
+   the compute peak (such as `n_outputs_max = n_batch`), this grows target
+   compute buffers by `n_hidden * n_ubatch * 4` (+8.0000 MiB at `n_embd=1024,
+   hc=4, n_vocab=32768, ubatch=512`). `--fit` (`common/fit.cpp`) now probes
+   target/draft MTP device compatibility once without adding extra contexts,
+   enables `llama_set_embeddings_nextn` (and `llama_set_embeddings_nextn_dev`
+   when sequential on matching devices), and calls `llama_sched_reserve()`
+   before reading `llama_get_memory_breakdown()`.
+3. **`no_alloc` high-water preservation in `sched_reserve()`**: `sched_new()`
+   now resets `backend_buf_exp_size` only when creating a new scheduler, and
+   `sched_reserve()` takes `std::max` across `pp`, `tg`, `catchup`,
+   `KIMI_LINEAR`/`MINIMAX_01`, and repeated `sched_reserve()` calls on a reused
+   scheduler. Previously `no_alloc` overwrote `backend_buf_exp_size`, causing a
+   2.0000 MiB underestimate on `Qwen3.5` targets where unmasked export removes
+   `crop_before_nextn` nodes while the allocated scheduler retains its initial
+   high-water mark.
+4. **General MTP zero-output catch-up reservation**: widened the 0-output
+   catch-up graph reservation in `llama_context::sched_reserve()` from
+   `model.arch == LLM_ARCH_QWEN4EXP` to all `cparams.ctx_type ==
+   LLAMA_CONTEXT_TYPE_MTP` contexts.
+5. **Shared-model and parent-backed `--fit` placement tracking**:
+   `add_extra_memory()` in `common/fit.cpp` previously cached extra-model
+   measurements only by `n_ctx` and ignored main-model placement changes
+   (`n_gpu_layers`, `use_extra_bufts`, `tensor_split`, `tensor_buft_overrides`).
+   It now keys the cache by `(n_ctx, placement)` and measures `shares_model`
+   and `extra_needs_parent` heads against the current main-model placement.
+
+### Measurements (`xe` driver, Arc A770 `SYCL0` and CPU)
+
+Before/after comparison on `SYCL0` (`n_ctx=4096, n_batch=2048, ubatch=512`
+unless noted; `Q4-NONQSA-MED`: `n_embd=1024, hc=4, n_vocab=32768, Q8_0`;
+`QWEN35-MTP`: `n_embd=1024, n_vocab=32768, F32`; `REAL-BARE-QSA`: real Q8_0
+bare head beside synthetic Q4_0 lender):
+
+| Case (`SYCL0`, `xe` driver) | Metric | Fit before | Fit after | Runtime peak |
+| --- | --- | ---: | ---: | ---: |
+| `Q4-NONQSA-MED` shared `q8_0` host | TGT `SYCL0` cmp | 76.0216 MiB | 84.0216 MiB | 84.0216 MiB |
+| `Q4-NONQSA-MED` shared `q8_0` `dev_rows` | TGT `SYCL0` cmp / ctx | 76.0216 / 2.9426 MiB | 84.0255 / 34.9582 MiB | 84.0255 / 34.9582 MiB |
+| `Q4-NONQSA-MED` chain d=6 cu=64 ub=512 | TGT / DFT `SYCL0` cmp | 76.0216 / 38.0157 MiB | 84.0216 / 38.0157 MiB | 84.0216 / 38.0157 MiB |
+| `QWEN35-MTP` `q8_0` `dev_rows` | TGT `SYCL0` cmp / ctx | 78.0216 / 2.4109 MiB | 78.0255 / 10.4148 MiB | 78.0255 / 10.4148 MiB |
+| `REAL-BARE-QSA` `q8_0` `dev_rows` | TGT `SYCL0` ctx / `SYCL_Host` cmp | 5.4946 / 24.0254 MiB | 85.5337 / 24.0293 MiB | 85.5337 / 24.0293 MiB |
+| `REAL-BARE-QSA` `q8_0` `dev_rows` | DFT `SYCL0` cmp / ctx | 140.6328 / 5.3129 MiB | 140.6328 / 5.3129 MiB | 140.6328 / 5.3129 MiB |
+| `REAL-BARE-QSA` `f16` `dev_rows` | TGT `SYCL0` ctx / `SYCL_Host` cmp | 9.7129 / 24.0254 MiB | 89.7520 / 24.0293 MiB | 89.7520 / 24.0293 MiB |
+| `REAL-BARE-QSA` `f16` `dev_rows` | DFT `SYCL0` cmp / ctx | 140.6328 / 10.0000 MiB | 140.6328 / 10.0000 MiB | 140.6328 / 10.0000 MiB |
+
+All 96 post-fix probe checks (CPU and `SYCL0`, covering `q8_0` and `f16` KV,
+`fa=1` and `fa=0`, host and `dev_rows`, sequential and chained drafting with
+depths 6 and 16 at ubatch 512/128/64, Qwen4Exp and Qwen3.5, and the real bare
+head) recorded 0 B of runtime growth over fit-time estimates and zero
+`does not match expectation` warnings.
+
+### Regression tests and validation
+
+`tests/test-qwen4exp-mtp.cpp` adds `test_fit_mtp_accounting()` (run by default
+and via `--fit-accounting-only`), verifying:
+
+- target unmasked export compute increase on a scaled Qwen4Exp fixture
+  (`n_embd=256, hc=4, n_vocab=8192, n_ubatch=64`),
+- `no_alloc` and allocated `buf_h_nextn_dev` accounting in `memory_breakdown()`,
+- per-buffer-type runtime compute `<=` fit estimate and context `==` fit
+  estimate across 1-row decode, 2-ubatch 0-output-prefix prefill, chained
+  depth-16 draft, and 64-row 0-output catch-up,
+- general MTP 0-output catch-up reservation and `no_alloc` high-water
+  preservation on a synthetic `Qwen3.5` MTP model,
+- `common_fit_apply()` with sequential and chained MTP enabled.
+
+`test_catchup_real_head()` now tests both `q8_0` and `f16` K/V caches and
+checks runtime catch-up compute bytes against both the `no_alloc` fit estimate
+and the runtime reservation.
+
+Validation runs:
+
+- CPU: `test-qwen4exp-mtp` (f16 and `--q8-kv`), `test-speculative-adaptive`,
+  `test-moe-cache-fit`, and `test-speculative-cycle` all passed.
+- Arc A770 (`SYCL0`, `xe` driver): `test-qwen4exp-mtp --backend SYCL0
+  --fit-accounting-only` passed for both `f16` and `--q8-kv` (byte-accounting
+  correctness checks only; another user `llama-perplexity` process held
+  `/dev/dri/renderD128` during this run, so no timings are reported).
+
+### Limits of this follow-up
+
+- The 54 GiB real Qwen3.8-Flash-Next trunk was not on disk; real-head checks
+  used a synthetic Q4_0 lender for `token_embd.weight` and `output.weight`.
+- On oneAPI 2026.2, running the real bare head on `SYCL0` hit a `SIGSEGV` in
+  `ProgramManager::getBuiltURProgram` with `SYCL_CACHE_PERSISTENT=1` due to
+  BF16 indexer weights (`blk.48.indexer.q_proj`/`k_proj`); real-head `SYCL0`
+  probe runs used `SYCL_CACHE_PERSISTENT=0`.
+- `test-qwen4exp-mtp --backend SYCL0` has a pre-existing failure in
+  `test_borrowed_tables` ("borrowed tables in a buffer the head's devices
+  cannot use are rejected") because `load_model()` passes `{nullptr, nullptr}`
+  when `test_device == nullptr` (selecting all devices including `SYCL0` rather
+  than CPU-only); this predates branch `fix/qwen4exp-mtp-fit-91` and was left
+  untouched.
+- Non-root `dmesg` was denied on this host, so kernel fault logs were not
+  directly queried after the GPU correctness runs.
+
 ## Not claimed
 
 - No improvement to target-model multi-token verification cost or a speedup target.
