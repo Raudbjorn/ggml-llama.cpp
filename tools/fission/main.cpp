@@ -84,10 +84,13 @@ int run_self_tests() {
         "Fact A . Fact B . Keep arr[i] and [note].",
         "strip_inbound_self_tags");
 
-    // 3. Inline <think> split
+    // 3. Inline <think> split (terminated and unterminated)
     auto [th, vis] = fission::split_think_trace("<think>internal reasoning</think>\nFinal answer.");
     ok &= assert_eq(th, "internal reasoning", "split_think_trace.think");
     ok &= assert_eq(fission::trim_whitespace(vis), "Final answer.", "split_think_trace.visible");
+    auto [th_u, vis_u] = fission::split_think_trace("<think>unfinished reasoning");
+    ok &= assert_eq(th_u, "unfinished reasoning", "split_think_trace.unterminated_think");
+    ok &= assert_eq(vis_u, "", "split_think_trace.unterminated_visible");
 
     // 4. Sentence-boundary and UTF-8 safe truncation
     auto [tr, was_tr] = fission::truncate_sentence_boundary("First sentence. Second sentence is longer.", 22);
@@ -374,6 +377,10 @@ int main(int argc, char ** argv) {
         auto [th, vis] = fission::split_think_trace(r.content);
         (void) th;
         final_answer = fission::trim_whitespace(vis);
+        if (final_answer.empty()) {
+            std::cerr << "Error: model produced no visible answer (empty or unterminated think block).\n";
+            return 1;
+        }
         report["branches"] = fission::json::array({ {
             { "model", r.model },
             { "tokens", r.predicted_tokens },

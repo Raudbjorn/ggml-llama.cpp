@@ -138,10 +138,7 @@ inline std::pair<std::string, std::string> split_think_trace(const std::string &
     const size_t end = text.find(close_tag, start + open_tag.size());
     if (end == std::string::npos) {
         const std::string before = trim_whitespace(text.substr(0, start));
-        if (!before.empty()) {
-            return { text.substr(start + open_tag.size()), before };
-        }
-        return { "", text.substr(start + open_tag.size()) };
+        return { text.substr(start + open_tag.size()), before };
     }
     std::string think = text.substr(start + open_tag.size(), end - (start + open_tag.size()));
     std::string visible = text.substr(0, start) + text.substr(end + close_tag.size());
