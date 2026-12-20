@@ -12,7 +12,7 @@ struct common_http_url {
     std::string path;
 };
 
-static common_http_url common_http_parse_url(const std::string & url) {
+inline common_http_url common_http_parse_url(const std::string & url) {
     common_http_url parts;
     auto scheme_end = url.find("://");
 
@@ -71,7 +71,20 @@ static common_http_url common_http_parse_url(const std::string & url) {
     }
 
     if (!port_str.empty()) {
-        parts.port = std::stoi(port_str);
+        int port = 0;
+        for (char c : port_str) {
+            if (c < '0' || c > '9') {
+                throw std::runtime_error("invalid URL port: " + port_str);
+            }
+            port = port * 10 + (c - '0');
+            if (port > 65535) {
+                throw std::runtime_error("invalid URL port: " + port_str);
+            }
+        }
+        if (port < 1) {
+            throw std::runtime_error("invalid URL port: " + port_str);
+        }
+        parts.port = port;
     } else if (parts.scheme == "http") {
         parts.port = 80;
     } else if (parts.scheme == "https") {

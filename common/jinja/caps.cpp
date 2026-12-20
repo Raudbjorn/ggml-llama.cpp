@@ -11,6 +11,7 @@
 #include <optional>
 #include <sstream>
 
+#undef FILENAME
 #define FILENAME "jinja-caps"
 
 using json = common_json;

@@ -24,6 +24,7 @@ static void test_prefix_tool_names(testing & t);
 static void test_tagged_peg_parser(testing & t);
 static void test_permute(testing & t);
 static void test_invalid_utf8(testing & t);
+static void test_mapper_tool_calls_reallocation(testing & t);
 
 int main(int argc, char * argv[]) {
     testing t(std::cout);
@@ -44,6 +45,7 @@ int main(int argc, char * argv[]) {
     t.test("tagged peg parser", test_tagged_peg_parser);
     t.test("permute", test_permute);
     t.test("invalid utf8", test_invalid_utf8);
+    t.test("mapper tool_calls reallocation", test_mapper_tool_calls_reallocation);
 
     return t.summary();
 }
@@ -1102,5 +1104,53 @@ static void test_invalid_utf8(testing & t) {
         mapper.from_ast(ctx.ast, result);
 
         t.assert_equal("content", "a\xEF\xBF\xBD" "b", msg.content);
+    });
+}
+
+static void test_mapper_tool_calls_reallocation(testing & t) {
+    t.test("active tool remains valid after tool_calls reallocation", [&](testing & t) {
+        common_chat_msg msg;
+        common_chat_peg_mapper mapper(msg);
+
+        common_peg_ast_node open_node;
+        open_node.tag = common_chat_peg_builder::TOOL_OPEN;
+        mapper.map(open_node);
+
+        common_peg_ast_node name_node;
+        name_node.tag  = common_chat_peg_builder::TOOL_NAME;
+        name_node.text = "lookup";
+        mapper.map(name_node);
+
+        // Force result.tool_calls to reallocate while the first tool is still active
+        const size_t initial_cap = msg.tool_calls.capacity();
+        for (size_t i = 0; i <= initial_cap + 8; ++i) {
+            common_chat_tool_call extra;
+            extra.name = "extra";
+            msg.tool_calls.push_back(extra);
+        }
+
+        common_peg_ast_node id_node;
+        id_node.tag  = common_chat_peg_builder::TOOL_ID;
+        id_node.text = "call_1";
+        mapper.map(id_node);
+
+        common_peg_ast_node args_node;
+        args_node.tag  = common_chat_peg_builder::TOOL_ARGS;
+        args_node.text = "{\"k\":1}";
+        mapper.map(args_node);
+
+        common_peg_ast_node close_node;
+        close_node.tag = common_chat_peg_builder::TOOL_CLOSE;
+        mapper.map(close_node);
+
+        // Trailing nodes after TOOL_CLOSE must not mutate the closed tool call
+        common_peg_ast_node late_id_node;
+        late_id_node.tag  = common_chat_peg_builder::TOOL_ID;
+        late_id_node.text = "late_id";
+        mapper.map(late_id_node);
+
+        t.assert_equal("first tool name", std::string("lookup"), msg.tool_calls[0].name);
+        t.assert_equal("first tool id", std::string("call_1"), msg.tool_calls[0].id);
+        t.assert_equal("first tool args", std::string("{\"k\":1}"), msg.tool_calls[0].arguments);
     });
 }

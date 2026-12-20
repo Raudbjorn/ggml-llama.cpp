@@ -18,6 +18,7 @@
 #include <optional>
 #include <algorithm>
 
+#undef FILENAME
 #define FILENAME "jinja-value"
 
 namespace jinja {

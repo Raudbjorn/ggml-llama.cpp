@@ -16,12 +16,12 @@
 #endif
 
 // bracket an IPv6 literal host for a URL authority (RFC 3986)
-static std::string common_http_format_host(const std::string & host) {
+inline std::string common_http_format_host(const std::string & host) {
     return host.find(':') != std::string::npos ? "[" + host + "]" : host;
 }
 
 // resolve a redirect Location against the URL it came from
-static std::string common_http_resolve_location(const std::string & base_url, const std::string & location) {
+inline std::string common_http_resolve_location(const std::string & base_url, const std::string & location) {
     if (location.find("://") != std::string::npos) {
         return location;
     }
@@ -43,7 +43,7 @@ static std::string common_http_resolve_location(const std::string & base_url, co
 // match a loopback destination: a remote proxy can never reach the client machine's own
 // loopback, so these hosts are always contacted directly, before NO_PROXY is consulted
 // (similar to Go's net/http)
-static bool common_http_is_loopback(const std::string & host) {
+inline bool common_http_is_loopback(const std::string & host) {
     auto lower = [](std::string s) {
         for (auto & c : s) {
             if (c >= 'A' && c <= 'Z') {
@@ -99,7 +99,7 @@ static bool common_http_is_loopback(const std::string & host) {
 
 // match a host against a NO_PROXY list: comma separated entries, "*" bypasses the proxy for every host,
 // an entry matches the host itself or any of its subdomains, a leading dot is optional, ports are ignored
-static bool common_http_proxy_bypass(const std::string & no_proxy, const std::string & host) {
+inline bool common_http_proxy_bypass(const std::string & no_proxy, const std::string & host) {
     auto lower = [](std::string s) {
         for (auto & c : s) {
             if (c >= 'A' && c <= 'Z') {
@@ -152,7 +152,7 @@ static bool common_http_proxy_bypass(const std::string & no_proxy, const std::st
     return false;
 }
 
-static std::pair<httplib::Client, common_http_url> common_http_client(const std::string & url) {
+inline std::pair<httplib::Client, common_http_url> common_http_client(const std::string & url) {
     common_http_url parts = common_http_parse_url(url);
 
     if (parts.host.empty()) {
@@ -208,11 +208,11 @@ static std::pair<httplib::Client, common_http_url> common_http_client(const std:
     return { std::move(cli), std::move(parts) };
 }
 
-static std::string common_http_show_masked_url(const common_http_url & parts) {
+inline std::string common_http_show_masked_url(const common_http_url & parts) {
     return parts.scheme + "://" + (parts.user.empty() ? "" : "****:****@") + common_http_format_host(parts.host) + parts.path;
 }
 
-static int common_http_get_free_port() {
+inline int common_http_get_free_port() {
 #ifdef _WIN32
     WSADATA wsaData;
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {

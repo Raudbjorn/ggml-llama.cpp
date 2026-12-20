@@ -10,6 +10,10 @@
 #include <string>
 #include <vector>
 
+#ifndef FILENAME
+#define FILENAME __FILE__
+#endif
+
 #define JJ_DEBUG(msg, ...)  do { if (g_jinja_debug) printf("%s:%-3d : " msg "\n", FILENAME, __LINE__, __VA_ARGS__); } while (0)
 
 extern bool g_jinja_debug;
