@@ -523,6 +523,8 @@ struct common_moe_cache_params {
     bool fit_selected          = false;
 };
 
+void common_moe_cache_apply_fit_selection(const common_moe_cache_params & moe_cache, llama_context_params & cparams);
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
