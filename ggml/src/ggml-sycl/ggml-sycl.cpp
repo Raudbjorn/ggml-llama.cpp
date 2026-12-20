@@ -580,9 +580,19 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_dynamic_required_precision =
             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_REQUIRED_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_F32);
 
-        // g_ggml_sycl_use_level_zero_api is initialized early in ggml_sycl_init()
-        // (before this function may run), since large buffers can be allocated
-        // ahead of ggml_check_sycl(). Do not overwrite it here.
+        // Ensure ggml_sycl_info() runs before checking g_ggml_sycl_use_level_zero_api:
+        // ggml_sycl_init() sets g_ggml_sycl_use_level_zero_api based on
+        // info.ext_oneapi_level_zero and GGML_SYCL_USE_LEVEL_ZERO_API. Checking it
+        // earlier left it stuck at 0, forcing GGML_SYCL_GET_MEM_API to SYCL API
+        // and mis-logging GGML_SYCL_USE_LEVEL_ZERO_API: 0 on startup.
+        if (CHECK_TRY_ERROR(g_all_sycl_device_count =
+                            ggml_sycl_info().device_count) != 0) {
+            initialized = true;
+            g_sycl_loaded = false;
+            return;
+        }
+        GGML_ASSERT(g_all_sycl_device_count <= GGML_SYCL_MAX_DEVICES);
+
         g_ggml_sycl_dev2dev_memcpy = ggml_sycl_get_env("GGML_SYCL_DEV2DEV_MEMCPY", DEV2DEV_MEMCPY_SYCL);
         g_ggml_sycl_get_mem_api = ggml_sycl_get_env("GGML_SYCL_GET_MEM_API", MEMORY_API_TYPE_LEVEL_ZERO);
         if (g_ggml_sycl_use_level_zero_api == 0) {
@@ -810,14 +820,6 @@ static void ggml_check_sycl() try {
         }
 #endif
 #endif
-        if (CHECK_TRY_ERROR(g_all_sycl_device_count =
-                            ggml_sycl_info().device_count) != 0) {
-            initialized = true;
-            g_sycl_loaded = false;
-            return;
-        }
-        GGML_ASSERT(g_all_sycl_device_count <= GGML_SYCL_MAX_DEVICES);
-
         if (g_all_sycl_device_count == 0) {
             GGML_LOG_WARN("%s: no usable SYCL GPU devices found; CPU fallback remains available\n", __func__);
         }
