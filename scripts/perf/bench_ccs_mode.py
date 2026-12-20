@@ -141,6 +141,7 @@ def require_sole_tenancy(
 
 def load_prompts(path: Path) -> list[dict[str, Any]]:
     prompts: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
@@ -155,11 +156,15 @@ def load_prompts(path: Path) -> list[dict[str, Any]]:
             raise HarnessError(f"invalid JSON in {path}:{index}: {exc}", EXIT_USAGE) from exc
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
             raise HarnessError(f"prompt row {index} missing string 'id'", EXIT_USAGE)
+        pid = row["id"]
+        if pid in seen_ids:
+            raise HarnessError(f"duplicate prompt id {pid!r} in {path}:{index}", EXIT_USAGE)
+        seen_ids.add(pid)
         if "messages" not in row and "prompt" not in row:
-            raise HarnessError(f"prompt {row['id']!r} must define 'messages' or 'prompt'", EXIT_USAGE)
+            raise HarnessError(f"prompt {pid!r} must define 'messages' or 'prompt'", EXIT_USAGE)
         n_predict = row.get("n_predict", 256)
         if type(n_predict) is not int or n_predict <= 0:
-            raise HarnessError(f"prompt {row['id']!r} has invalid n_predict={n_predict!r}", EXIT_USAGE)
+            raise HarnessError(f"prompt {pid!r} has invalid n_predict={n_predict!r}", EXIT_USAGE)
         prompts.append(row)
     if not prompts:
         raise HarnessError(f"no prompts found in {path}", EXIT_USAGE)
@@ -595,6 +600,14 @@ def execute_rounds(
             EXIT_USAGE,
         )
     validate_server_names([srv["name"] for srv in servers])
+    seen_prompt_ids: set[str] = set()
+    for prompt_row in prompts:
+        pid = prompt_row.get("id")
+        if not isinstance(pid, str) or not pid:
+            raise HarnessError("prompt row missing non-empty string 'id'", EXIT_USAGE)
+        if pid in seen_prompt_ids:
+            raise HarnessError(f"duplicate prompt id {pid!r}", EXIT_USAGE)
+        seen_prompt_ids.add(pid)
 
     resolved_by_server: dict[str, dict[str, str]] = {}
     for srv in servers:
@@ -1069,6 +1082,18 @@ def cmd_measure(args: argparse.Namespace) -> int:
     base_env["UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS"] = "1"
 
     procs: list[tuple[dict[str, Any], subprocess.Popen[Any], Any]] = []
+    prev_handlers: dict[int, Any] = {}
+
+    def _on_termination_signal(signum: int, _frame: Any) -> None:
+        raise HarnessError(f"interrupted by signal {signum}; terminating launched servers", 128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_termination_signal)
+        except (OSError, ValueError):
+            pass
+
     try:
         for spec in server_specs:
             log_path = out_dir / f"server-{spec['name']}.log"
@@ -1088,7 +1113,8 @@ def cmd_measure(args: argparse.Namespace) -> int:
                 start_new_session=True,
             )
             procs.append((spec, proc, log_fh))
-        for spec, proc, _ in procs:
+            # Wait for each server to finish loading and claim VRAM before launching
+            # the next one, preventing --fit allocation races in dual runs.
             wait_health(spec["base_url"], args.health_timeout, proc)
 
         run_data = execute_rounds(
@@ -1109,6 +1135,11 @@ def cmd_measure(args: argparse.Namespace) -> int:
         for _, proc, log_fh in reversed(procs):
             terminate_process(proc)
             log_fh.close()
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
 
     post_teardown_clean = False
     post_teardown_error: str | None = None

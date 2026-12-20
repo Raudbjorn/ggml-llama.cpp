@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -246,6 +247,29 @@ class DualServerTests(unittest.TestCase):
             CCS.execute_rounds("dual", servers, prompts, repeats=1, timeout_s=5.0, ignore_eos=True)
         self.assertEqual(raised.exception.exit_code, CCS.EXIT_USAGE)
         self.assertIn("duplicate server name", str(raised.exception))
+
+    def test_load_prompts_and_execute_rounds_reject_duplicate_prompt_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pfile = Path(td) / "prompts.jsonl"
+            pfile.write_text(
+                '{"id":"p1","prompt":"first","n_predict":16}\n'
+                '{"id":"p1","prompt":"second","n_predict":16}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(CCS.HarnessError) as raised:
+                CCS.load_prompts(pfile)
+            self.assertEqual(raised.exception.exit_code, CCS.EXIT_USAGE)
+            self.assertIn("duplicate prompt id", str(raised.exception))
+
+        servers = [{"name": "a", "base_url": "http://127.0.0.1:8771"}]
+        dup_prompts = [
+            {"id": "p1", "prompt": "first", "n_predict": 16},
+            {"id": "p1", "prompt": "second", "n_predict": 16},
+        ]
+        with self.assertRaises(CCS.HarnessError) as raised2:
+            CCS.execute_rounds("single", servers, dup_prompts, repeats=1, timeout_s=5.0, ignore_eos=True)
+        self.assertEqual(raised2.exception.exit_code, CCS.EXIT_USAGE)
+        self.assertIn("duplicate prompt id", str(raised2.exception))
 
 
 class EndpointOwnershipTests(unittest.TestCase):
@@ -499,6 +523,141 @@ class MeasurePreflightTests(FakeSysfsCase):
             self.assertEqual(rc, CCS.EXIT_USAGE)
             self.assertIn("duplicate server name", stderr.getvalue())
             self.assertFalse(out_dir.exists())
+
+    def test_dual_launch_waits_for_first_server_health_before_starting_second(self) -> None:
+        events: list[str] = []
+
+        class FakeProc:
+            def __init__(self, label: str) -> None:
+                self.label = label
+                self.pid = 99999
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+        def fake_popen(cmd, **_kwargs):
+            label = "a" if "8771" in cmd[-1] else "b"
+            events.append(f"popen:{label}")
+            return FakeProc(label)
+
+        def fake_wait_health(base_url, _timeout, _proc):
+            label = "a" if base_url.endswith(":8771") else "b"
+            events.append(f"health:{label}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "llama-server"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            fake_model = root / "m.gguf"
+            fake_model.write_text("gguf", encoding="utf-8")
+            pfile = root / "p.jsonl"
+            pfile.write_text('{"id":"p1","prompt":"hi","n_predict":8}\n', encoding="utf-8")
+
+            sample = {
+                "chunks": 1, "t_start_ns": 0, "t_end_ns": 1_000_000_000,
+                "wall_ms": 1000.0, "first_token_ms": 10.0, "stop_type": "limit", "truncated": False,
+                "timings": {
+                    "prompt_n": 4, "prompt_ms": 5.0, "prompt_per_second": 800.0,
+                    "predicted_n": 8, "predicted_ms": 100.0, "predicted_per_second": 80.0,
+                },
+            }
+            fake_run_data = {
+                "warmup": {},
+                "rounds": [{"prompt_id": "p1", "n_predict": 8, "repeat": 0, "servers": {"sa": sample, "sb": sample}}],
+                "summary": {
+                    "servers": {
+                        "sa": CCS.summarize_server_samples([sample]),
+                        "sb": CCS.summarize_server_samples([sample]),
+                    },
+                    "dual": {
+                        "n": 1, "aggregate_wall_tps_median": 16.0, "sum_server_tps_median": 160.0,
+                        "overlap_ratio_median": 1.0, "overlap_ratio_min": 1.0,
+                    },
+                },
+            }
+            with mock.patch.object(
+                CCS, "read_xe_ccs_state",
+                return_value={"node": "/dev/dri/renderD128", "pdev": PDEV, "driver": "xe", "ccs_mode": 1, "num_cslices": 4},
+            ), mock.patch.object(CCS, "require_sole_tenancy"), \
+               mock.patch.object(CCS, "require_port_available"), \
+               mock.patch.object(CCS.bench_spec, "dmesg_lines", return_value=[]), \
+               mock.patch.object(CCS.bench_spec, "new_gpu_faults", return_value=[]), \
+               mock.patch.object(CCS, "read_boot_id", return_value="boot-1"), \
+               mock.patch.object(CCS.subprocess, "Popen", side_effect=fake_popen), \
+               mock.patch.object(CCS, "wait_health", side_effect=fake_wait_health), \
+               mock.patch.object(CCS, "execute_rounds", return_value=fake_run_data), \
+               mock.patch.object(CCS, "terminate_process"), \
+               contextlib.redirect_stdout(io.StringIO()):
+                rc = CCS.main([
+                    "measure",
+                    "--scenario", "dual",
+                    "--out-dir", str(root / "out"),
+                    "--server-bin-a", str(fake_bin),
+                    "--model-a", str(fake_model),
+                    "--name-a", "sa",
+                    "--name-b", "sb",
+                    "--prompts", str(pfile),
+                    "--repeats", "1",
+                    "--setvars", "",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(events, ["popen:a", "health:a", "popen:b", "health:b"])
+
+    def test_sigterm_terminates_detached_server_session(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pid_file = root / "child.pid"
+            fake_bin = root / "fake-server"
+            fake_bin.write_text(
+                f"#!/usr/bin/env bash\necho $$ > {pid_file}\nexec sleep 60\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(0o755)
+            fake_model = root / "m.gguf"
+            fake_model.write_text("gguf", encoding="utf-8")
+            pfile = root / "p.jsonl"
+            pfile.write_text('{"id":"p1","prompt":"hi","n_predict":8}\n', encoding="utf-8")
+            runner = root / "run_sigterm.py"
+            runner.write_text(
+                "import sys\n"
+                "from unittest import mock\n"
+                f"sys.path.insert(0, {str(PERF_DIR)!r})\n"
+                "import bench_ccs_mode as CCS\n"
+                "with mock.patch.object(CCS, 'read_xe_ccs_state', return_value={'node': '/dev/dri/renderD128', 'pdev': '0000:03:00.0', 'driver': 'xe', 'ccs_mode': 1, 'num_cslices': 4}), \\\n"
+                "     mock.patch.object(CCS, 'require_sole_tenancy'), \\\n"
+                "     mock.patch.object(CCS, 'require_port_available'), \\\n"
+                "     mock.patch.object(CCS.bench_spec, 'dmesg_lines', return_value=[]), \\\n"
+                "     mock.patch.object(CCS, 'read_boot_id', return_value='boot-1'):\n"
+                f"    sys.exit(CCS.main(['measure', '--scenario', 'single', '--out-dir', {str(root / 'out')!r}, '--server-bin-a', {str(fake_bin)!r}, '--model-a', {str(fake_model)!r}, '--prompts', {str(pfile)!r}, '--setvars', '', '--health-timeout', '30']))\n",
+                encoding="utf-8",
+            )
+            harness = subprocess.Popen([sys.executable, str(runner)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(lambda: CCS.terminate_process(harness, grace_s=2.0))
+            deadline = time.monotonic() + 10.0
+            child_pid: int | None = None
+            while time.monotonic() < deadline:
+                if pid_file.exists():
+                    txt = pid_file.read_text(encoding="utf-8").strip()
+                    if txt.isdigit():
+                        child_pid = int(txt)
+                        break
+                time.sleep(0.05)
+            self.assertIsNotNone(child_pid, "fake detached server did not write pid file")
+            harness.send_signal(signal.SIGTERM)
+            rc = harness.wait(timeout=10.0)
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            # Verify detached server session was terminated cleanly.
+            alive = True
+            for _ in range(40):
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"detached child pid {child_pid} survived SIGTERM")
 
     def test_expect_ccs_mode_mismatch_fails_before_launch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
