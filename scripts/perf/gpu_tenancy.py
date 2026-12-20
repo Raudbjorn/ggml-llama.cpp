@@ -131,7 +131,11 @@ def sample_cycles(pids: list[int], pdev: str, runner: Callable[..., subprocess.C
         proc = runner(command, check=False, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
-    return parse_fdinfo_cycles(proc.stdout, pdev) if proc.returncode in (0, 1, 2) else None
+    if proc.returncode not in (0, 1, 2):
+        return None
+    # grep's exit 1 covers both "no match" and a refused sudo; with no counters either way,
+    # activity is unknown.
+    return parse_fdinfo_cycles(proc.stdout, pdev) or None
 
 
 def probe_holders(node: str = DEFAULT_NODE, *, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
@@ -150,6 +154,8 @@ def probe_holders(node: str = DEFAULT_NODE, *, runner: Callable[..., subprocess.
         return clients
     pids = sorted({client.tgid for client in clients})
     first = sample_cycles(pids, pdev, runner, timeout)
+    if first is None:
+        return clients  # activity cannot be decided; skip the second sample and its wait
     sleep(activity_interval_s)
     second = sample_cycles(pids, pdev, runner, timeout)
     result = []

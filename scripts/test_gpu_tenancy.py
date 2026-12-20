@@ -43,6 +43,7 @@ class FakeRunner:
         self.clients = clients
         self.fdinfo_outputs = list(fdinfo_outputs or [])
         self.calls: list[list[str]] = []
+        self.fdinfo_result: subprocess.CompletedProcess | None = None
 
     def __call__(self, command, **kwargs):
         self.calls.append(command)
@@ -54,6 +55,8 @@ class FakeRunner:
                 raise result
             return result
         if command[:4] == ["sudo", "-n", "grep", "-r"]:
+            if self.fdinfo_result is not None:
+                return self.fdinfo_result
             return subprocess.CompletedProcess(command, 0, self.fdinfo_outputs.pop(0), "")
         raise AssertionError(f"unexpected command {command}")
 
@@ -144,6 +147,13 @@ class ProbeTests(SysfsCase):
         runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")}, [first, second])
         holders, _ = self.probe(runner)
         self.assertEqual([(h.tgid, h.active) for h in holders], [(2840, False), (5000, True), (6000, None)])
+
+    def test_failed_first_sample_skips_the_wait(self) -> None:
+        text = HEADER + client_line("Xorg", 2840, 0, 7)
+        runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")})
+        runner.fdinfo_result = subprocess.CompletedProcess([], 1, "", "sudo: a password is required")
+        holders, sleeps = self.probe(runner)
+        self.assertEqual(([(h.tgid, h.active) for h in holders], sleeps), ([(2840, None)], []))
 
     def test_activity_sampling_can_be_skipped(self) -> None:
         text = HEADER + client_line("llama-server", 5000, 128, 8)
