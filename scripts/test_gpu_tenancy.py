@@ -113,6 +113,13 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(TENANCY.parse_fdinfo_cycles(text, PDEV), {(10, 7): 15})
 
 
+class SampleTests(unittest.TestCase):
+    def test_no_pids_runs_no_command(self) -> None:
+        runner = FakeRunner({})
+        self.assertEqual(TENANCY.sample_cycles([], PDEV, runner, 30), {})
+        self.assertEqual(runner.calls, [])
+
+
 class ProbeTests(SysfsCase):
     def test_empty_client_list_is_idle_without_activity_sampling(self) -> None:
         runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, HEADER, "")})
