@@ -262,6 +262,85 @@ class CollectSbomTest(unittest.TestCase):
             p2.write_text(json.dumps(doc), encoding="utf-8")
             self.assertEqual(SBOM.main(["--diff", str(p1), str(p2), "--fail-on-diff", "-o", str(Path(td) / "out2.md")]), 2)
 
+    def test_effective_compile_options_in_fingerprint_and_diff(self) -> None:
+        base = {
+            "source": {"commit": "111", "dirty": False},
+            "compile": {
+                "build_mode": "JIT",
+                "sycl_device_arch": "",
+                "build_type": "Release",
+                "sycl_xmx_gather_effective": "JIT",
+                "cmake_options": {"GGML_SYCL_F16": "OFF"},
+                "cmake_snapshot": {"sycl": {"f16": "OFF"}, "compilers": {"cxx_flags": "-O3"}},
+            },
+            "toolchain": {"tools": {"cxx_compiler": {"version": "icpx 2026.2.0"}}},
+            "driver_and_hardware": {"kernel_release": "7.3", "firmware": {}, "gpus": []},
+            "runtime_libraries": [],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand = json.loads(json.dumps(base))
+        cand["compile"]["cmake_options"]["GGML_SYCL_F16"] = "ON"
+        cand["compile"]["cmake_snapshot"]["sycl"]["f16"] = "ON"
+
+        fp_a = SBOM.compute_stack_fingerprint(base)
+        fp_b = SBOM.compute_stack_fingerprint(cand)
+        self.assertNotEqual(fp_a, fp_b)
+
+        base["sbom_fingerprint"] = fp_a
+        cand["sbom_fingerprint"] = fp_b
+        diff = SBOM.diff_sboms(base, cand)
+        self.assertFalse(diff["identical_fingerprint"])
+        self.assertEqual(diff["critical_count"], 1)
+        self.assertIn(
+            ("CRITICAL", "compile_option", "GGML_SYCL_F16"),
+            {(c["severity"], c["section"], c["key"]) for c in diff["changes"]},
+        )
+
+    def test_dpkg_query_preserves_multiarch_package_versions(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_lib = str(Path(td) / "libc.so.6")
+            Path(fake_lib).write_bytes(b"")
+
+            def fake_which(name: str) -> str | None:
+                return "/usr/bin/dpkg-query" if name == "dpkg-query" else None
+
+            def fake_run_cmd(cmd: list[str], timeout_s: int = 30) -> dict[str, object]:
+                if "-S" in cmd:
+                    return {"ok": True, "stdout": f"libc6:amd64: {fake_lib}\n", "stderr": "", "returncode": 0}
+                return {"ok": True, "stdout": "libc6:amd64\tlibc6\t2.39-0ubuntu8.7\n", "stderr": "", "returncode": 0}
+
+            with mock.patch.object(SBOM.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(SBOM, "_run_cmd", side_effect=fake_run_cmd):
+                owners = SBOM.lookup_package_owners([fake_lib])
+            self.assertEqual(owners[fake_lib], "libc6:amd64 2.39-0ubuntu8.7")
+
+    def test_wrapper_mode_honors_output_and_rejects_both_with_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "wrapped.json"
+            rc = SBOM.main([
+                "--no-runtime-probe",
+                "--format", "json",
+                "--output", str(out_json),
+                "--",
+                sys.executable, "-c", "print('hello')",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_json.is_file())
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["command"]["returncode"], 0)
+
+            rc_bad = SBOM.main([
+                "--no-runtime-probe",
+                "--format", "both",
+                "--output", str(Path(td) / "bad.out"),
+                "--",
+                sys.executable, "-c", "print('should-not-run')",
+            ])
+            self.assertEqual(rc_bad, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

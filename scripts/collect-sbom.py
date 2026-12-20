@@ -402,17 +402,22 @@ def lookup_package_owners(paths: list[str]) -> dict[str, str]:
         pkg_vers: dict[str, str] = {}
         if pkgs:
             vres = _run_cmd(
-                ["dpkg-query", "-W", "-f=${Package}\t${Version}\n", *sorted(pkgs)],
+                ["dpkg-query", "-W", "-f=${binary:Package}\t${Package}\t${Version}\n", *sorted(pkgs)],
                 timeout_s=20,
             )
             for line in vres["stdout"].splitlines():
-                if "\t" in line:
-                    k, v = line.split("\t", 1)
-                    pkg_vers[k] = v
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    bin_pkg, raw_pkg, ver = parts[0], parts[1], parts[2]
+                    if bin_pkg:
+                        pkg_vers[bin_pkg] = ver
+                    if raw_pkg and raw_pkg not in pkg_vers:
+                        pkg_vers[raw_pkg] = ver
         for p in unique:
             pkg = pkg_for_path.get(p) or pkg_for_path.get(os.path.realpath(p))
             if pkg:
-                owners[p] = f"{pkg} {pkg_vers.get(pkg, '')}".strip()
+                ver = pkg_vers.get(pkg) or pkg_vers.get(pkg.split(":", 1)[0], "")
+                owners[p] = f"{pkg} {ver}".strip()
         return owners
 
     if shutil.which("rpm"):
@@ -440,7 +445,7 @@ def collect_relevant_packages() -> dict[str, str]:
                     if any(rx.search(name) for rx in PACKAGE_RELEVANT_PATTERNS):
                         pkgs[name] = ver
     elif shutil.which("dpkg-query"):
-        res = _run_cmd(["dpkg-query", "-W", "-f=${Package}\t${Version}\n"], timeout_s=20)
+        res = _run_cmd(["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n"], timeout_s=20)
         if res["ok"]:
             for line in res["stdout"].splitlines():
                 if "\t" not in line:
@@ -1097,6 +1102,82 @@ def collect_inputs(paths: list[Path], skip_hash: bool = False) -> list[dict[str,
     return items
 
 
+CRITICAL_COMPILE_OPTION_KEYS = frozenset({
+    "GGML_SYCL",
+    "GGML_SYCL_TARGET",
+    "GGML_SYCL_F16",
+    "GGML_SYCL_GRAPH",
+    "GGML_SYCL_DEVICE_CODE_SPLIT",
+    "GGML_SYCL_SUPPORT_LEVEL_ZERO_API",
+    "GGML_SYCL_DNN_EFFECTIVE",
+    "GGML_SYCL_FA_LARGE_GRF",
+    "GGML_SYCL_TURBO_QUANT",
+    "CMAKE_C_FLAGS",
+    "CMAKE_CXX_FLAGS",
+})
+
+
+def extract_effective_compile_options(compile_section: dict[str, Any]) -> dict[str, str]:
+    """Normalize effective numerical/backend compile options and compiler flags."""
+    if not isinstance(compile_section, dict):
+        return {}
+    snap = compile_section.get("cmake_snapshot") or {}
+    if not isinstance(snap, dict):
+        snap = {}
+    sycl_snap = snap.get("sycl") if isinstance(snap.get("sycl"), dict) else {}
+    cpu_snap = snap.get("cpu") if isinstance(snap.get("cpu"), dict) else {}
+    comp_snap = snap.get("compilers") if isinstance(snap.get("compilers"), dict) else {}
+    raw_opts = compile_section.get("cmake_options") or {}
+    if not isinstance(raw_opts, dict):
+        raw_opts = {}
+
+    effective: dict[str, str] = {}
+
+    def put(key: str, *candidates: Any) -> None:
+        for val in candidates:
+            if val is not None and str(val) != "":
+                effective[key] = str(val)
+                return
+
+    put("GGML_SYCL", sycl_snap.get("enabled"), raw_opts.get("GGML_SYCL"))
+    put("GGML_SYCL_TARGET", sycl_snap.get("target"), raw_opts.get("GGML_SYCL_TARGET"))
+    put("GGML_SYCL_F16", sycl_snap.get("f16"), raw_opts.get("GGML_SYCL_F16"))
+    put("GGML_SYCL_GRAPH", sycl_snap.get("graph"), raw_opts.get("GGML_SYCL_GRAPH"))
+    put("GGML_SYCL_DEVICE_CODE_SPLIT", sycl_snap.get("device_code_split"), raw_opts.get("GGML_SYCL_DEVICE_CODE_SPLIT"))
+    put("GGML_SYCL_SUPPORT_LEVEL_ZERO_API", sycl_snap.get("level_zero_api"), raw_opts.get("GGML_SYCL_SUPPORT_LEVEL_ZERO_API"))
+    put("GGML_SYCL_DNN_EFFECTIVE", sycl_snap.get("dnn_effective"), raw_opts.get("GGML_SYCL_DNNL_EFFECTIVE"), raw_opts.get("GGML_SYCL_DNN"))
+    put("GGML_SYCL_FA_LARGE_GRF", sycl_snap.get("fa_large_grf"), raw_opts.get("GGML_SYCL_FA_LARGE_GRF"))
+    put("GGML_SYCL_TURBO_QUANT", sycl_snap.get("turbo_quant"), raw_opts.get("GGML_SYCL_TURBO_QUANT"))
+    put("CMAKE_C_FLAGS", comp_snap.get("c_flags"), raw_opts.get("CMAKE_C_FLAGS"))
+    put("CMAKE_CXX_FLAGS", comp_snap.get("cxx_flags"), raw_opts.get("CMAKE_CXX_FLAGS"))
+    put("GGML_CPU", cpu_snap.get("enabled"), raw_opts.get("GGML_CPU"))
+    put("GGML_NATIVE", cpu_snap.get("native"), raw_opts.get("GGML_NATIVE"))
+    put("GGML_OPENMP", cpu_snap.get("openmp"), raw_opts.get("GGML_OPENMP"))
+    put("GGML_CPU_REPACK", cpu_snap.get("repack"), raw_opts.get("GGML_CPU_REPACK"))
+    put("MKL_INTERFACE", sycl_snap.get("mkl_interface"), raw_opts.get("MKL_INTERFACE_FULL"))
+    put("MKL_LINK", sycl_snap.get("mkl_link"), raw_opts.get("MKL_LINK"))
+    put("MKL_THREADING", sycl_snap.get("mkl_threading"), raw_opts.get("MKL_THREADING"))
+
+    skip_raw = {
+        "GGML_SYCL_DEVICE_ARCH",
+        "GGML_SYCL_DEVICE_ARCH_NORMALIZED",
+        "GGML_SYCL_XMX_GATHER",
+        "GGML_SYCL_XMX_GATHER_EFFECTIVE",
+        "GGML_SYCL_DNN",
+        "GGML_SYCL_DNNL_EFFECTIVE",
+        "MKL_INTERFACE_FULL",
+    }
+    for k in sorted(raw_opts):
+        if k in effective or k in skip_raw:
+            continue
+        if k.startswith("GGML_SYCL_") and not k.endswith(("_DIR", "_LIB", "_PATH", "_INCLUDE_DIR")):
+            val = raw_opts[k]
+            if val is not None and str(val) != "":
+                effective[k] = str(val)
+
+    return effective
+
+
 def compute_stack_fingerprint(sbom: dict[str, Any]) -> str:
     """Compute a short deterministic fingerprint over key stack identity fields."""
     key_cats = {"sycl_compiler", "oneapi_math", "oneapi_runtime", "level_zero", "compute_runtime", "igc_spirv", "gmmlib"}
@@ -1118,8 +1199,10 @@ def compute_stack_fingerprint(sbom: dict[str, Any]) -> str:
         "source_commit": sbom.get("source", {}).get("commit"),
         "source_dirty": sbom.get("source", {}).get("dirty"),
         "build_mode": sbom.get("compile", {}).get("build_mode"),
+        "build_type": sbom.get("compile", {}).get("build_type"),
         "sycl_device_arch": sbom.get("compile", {}).get("sycl_device_arch"),
         "sycl_xmx_gather_effective": sbom.get("compile", {}).get("sycl_xmx_gather_effective"),
+        "compile_options": extract_effective_compile_options(sbom.get("compile", {})),
         "cxx_compiler_version": sbom.get("toolchain", {}).get("tools", {}).get("cxx_compiler", {}).get("version"),
         "kernel_release": sbom.get("driver_and_hardware", {}).get("kernel_release"),
         "gpus": intel_gpus,
@@ -1443,6 +1526,12 @@ def diff_sboms(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     ):
         add(sev, "compile", field, a.get("compile", {}).get(field), b.get("compile", {}).get(field))
 
+    a_opts = extract_effective_compile_options(a.get("compile", {}))
+    b_opts = extract_effective_compile_options(b.get("compile", {}))
+    for opt_key in sorted(set(a_opts) | set(b_opts)):
+        sev = "CRITICAL" if opt_key in CRITICAL_COMPILE_OPTION_KEYS else "WARN"
+        add(sev, "compile_option", opt_key, a_opts.get(opt_key), b_opts.get(opt_key))
+
     # Compiler & SPIR-V toolchain versions
     a_tools = a.get("toolchain", {}).get("tools", {})
     b_tools = b.get("toolchain", {}).get("tools", {})
@@ -1562,8 +1651,6 @@ def redact_home_paths(obj: Any, home_dir: str | None = None) -> Any:
 def _run_wrapped_command(
     argv: list[str],
     sbom: dict[str, Any],
-    out_dir: Path | None,
-    redact_home: bool = False,
 ) -> int:
     """Execute a wrapped test/benchmark command and attach run telemetry + fault delta."""
     before_lines = _collect_kernel_gpu_logs().splitlines()
@@ -1585,12 +1672,6 @@ def _run_wrapped_command(
         "new_gpu_fault_lines": len(new_faults),
         "new_gpu_faults": new_faults[:20],
     }
-    if redact_home:
-        sbom = redact_home_paths(sbom)
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "sbom.json").write_text(json.dumps(sbom, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-        (out_dir / "sbom.md").write_text(render_markdown(sbom), encoding="utf-8")
     return proc.returncode
 
 
@@ -1635,6 +1716,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0
 
+    if args.output is not None and args.format == "both":
+        sys.stderr.write("error: --output cannot be combined with --format both (use --out-dir instead)\n")
+        return 2
+
     sbom = collect_sbom(
         repo_root=args.repo_root,
         build_dir=args.build_dir,
@@ -1646,31 +1731,33 @@ def main(argv: list[str] | None = None) -> int:
         render_node=args.render_node,
     )
 
+    exit_code = 0
     if wrapped_cmd:
-        return _run_wrapped_command(wrapped_cmd, sbom, args.out_dir, redact_home=args.redact_home)
+        exit_code = _run_wrapped_command(wrapped_cmd, sbom)
 
     if args.redact_home:
         sbom = redact_home_paths(sbom)
 
+    wrote_file = False
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        if args.format in ("json", "both"):
-            (args.out_dir / "sbom.json").write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
-        if args.format in ("markdown", "both"):
+        if wrapped_cmd or args.format in ("json", "both"):
+            (args.out_dir / "sbom.json").write_text(json.dumps(sbom, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+        if wrapped_cmd or args.format in ("markdown", "both"):
             (args.out_dir / "sbom.md").write_text(render_markdown(sbom), encoding="utf-8")
-        return 0
-
-    if args.format == "json":
-        text = json.dumps(sbom, indent=2) + "\n"
-    else:
-        text = render_markdown(sbom)
+        wrote_file = True
 
     if args.output is not None:
+        text = json.dumps(sbom, indent=2, sort_keys=False) + "\n" if args.format == "json" else render_markdown(sbom)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
-    else:
+        wrote_file = True
+
+    if not wrote_file and not wrapped_cmd:
+        text = json.dumps(sbom, indent=2, sort_keys=False) + "\n" if args.format == "json" else render_markdown(sbom)
         sys.stdout.write(text)
-    return 0
+
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -271,7 +271,7 @@ void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> str
                 extra->events[i][is] = nullptr;
             }
         }
-        if (extra->data_device[i] != nullptr && streams.size() > 0) {
+        if (extra->data_device[i] != nullptr && streams.size() > (size_t) i && streams[i] != nullptr) {
             if (!dev_lost) {
                 try {
                     ggml_sycl_set_device(i);

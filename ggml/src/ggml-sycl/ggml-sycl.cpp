@@ -968,10 +968,23 @@ static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_t
 struct ggml_backend_sycl_device_context;
 static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_device(ggml_backend_dev_t dev);
 static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_backend(ggml_backend_t backend);
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_device_index(int device);
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_buffer(ggml_backend_buffer_t buffer);
 static void ggml_backend_sycl_record_failed_status(ggml_backend_sycl_device_context * dev_ctx);
 static void ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context * dev_ctx, ggml_backend_sycl_failure_cause cause, int raw_code);
 static void ggml_backend_sycl_record_failed_exception(ggml_backend_sycl_device_context * dev_ctx, const sycl::exception & exc);
 static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc);
+
+static void ggml_backend_sycl_record_buffer_exception(ggml_backend_buffer_t buffer, int device, const sycl::exception & exc) {
+    auto * dev_ctx = ggml_backend_sycl_device_context_from_buffer(buffer);
+    if (dev_ctx == nullptr) {
+        dev_ctx = ggml_backend_sycl_device_context_from_device_index(device);
+    }
+    ggml_backend_sycl_record_failed_exception(dev_ctx, exc);
+    if (dev_ctx == nullptr && ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+        ggml_sycl_device_mark_lost(device, true);
+    }
+}
 #ifdef GGML_SYCL_TESTING
 static void ggml_backend_sycl_test_maybe_record_sync_failure(ggml_backend_sycl_device_context * dev_ctx);
 #endif
@@ -1077,7 +1090,17 @@ catch (sycl::exception const &exc) {
 static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx) {
     const int n_slots = g_ggml_sycl_upload_staging_slots;
     if (n_slots > 0 && ctx->staging.data == nullptr) {
-        ctx->staging.data = sycl::malloc_host(n_slots * ctx->staging_slot_size, *ctx->stream);
+        try {
+            ctx->staging.data = sycl::malloc_host(n_slots * ctx->staging_slot_size, *ctx->stream);
+        } catch (sycl::exception const & exc) {
+            if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                throw;
+            }
+            GGML_LOG_WARN("%s: SYCL pinned upload staging allocation failed (%s); falling back to host bounce buffer\n",
+                          __func__, exc.what());
+            ctx->staging.data = nullptr;
+            return false;
+        }
         if (ctx->staging.data != nullptr) {
             ctx->staging.events.resize(n_slots);
             ctx->staging.submitted.assign(n_slots, false);
@@ -1096,6 +1119,8 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     if (ggml_sycl_device_is_lost(ctx->device)) {
         GGML_LOG_ERROR("%s: skipping set_tensor on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
         return;
     }
     ggml_sycl_set_device(ctx->device);
@@ -1140,9 +1165,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
 catch (sycl::exception const &exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_set_tensor failed: %s\n", __func__, exc.what());
     auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
-    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
-        ggml_sycl_device_mark_lost(ctx->device, true);
-    }
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 // Copy n_copies rows in one call. -sm tensor uploads split weights this way; the generic fallback does one set_tensor per row.
@@ -1153,6 +1176,8 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     if (ggml_sycl_device_is_lost(ctx->device)) {
         GGML_LOG_ERROR("%s: skipping set_tensor_2d on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
         return;
     }
     const char * src = (const char *) data;
@@ -1189,9 +1214,7 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
 catch (sycl::exception const &exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_set_tensor_2d failed: %s\n", __func__, exc.what());
     auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
-    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
-        ggml_sycl_device_mark_lost(ctx->device, true);
-    }
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 // Reads go through a pinned block, as a copy into pageable memory is slow, and the caller often hands over fresh
@@ -1252,6 +1275,8 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     if (ggml_sycl_device_is_lost(ctx->device)) {
         GGML_LOG_ERROR("%s: skipping get_tensor on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
         return;
     }
 
@@ -1265,9 +1290,7 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
 catch (sycl::exception const &exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_get_tensor failed: %s\n", __func__, exc.what());
     auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
-    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
-        ggml_sycl_device_mark_lost(ctx->device, true);
-    }
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
@@ -1376,6 +1399,10 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     GGML_UNUSED(buffer);
 } catch (const sycl::exception & exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_cpy_tensor failed: %s\n", __func__, exc.what());
+    if (dst != nullptr && dst->buffer != nullptr && ggml_backend_buffer_is_sycl(dst->buffer)) {
+        auto * dst_ctx = (ggml_backend_sycl_buffer_context *) dst->buffer->context;
+        ggml_backend_sycl_record_buffer_exception(dst->buffer, dst_ctx->device, exc);
+    }
     return false;
 }
 
@@ -1385,6 +1412,8 @@ static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     if (ggml_sycl_device_is_lost(ctx->device)) {
         GGML_LOG_ERROR("%s: skipping buffer_clear on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
         return;
     }
 
@@ -1402,6 +1431,8 @@ static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
 }
 catch (sycl::exception const &exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_clear failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value,
@@ -1412,6 +1443,8 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     if (ggml_sycl_device_is_lost(ctx->device)) {
         GGML_LOG_ERROR("%s: skipping memset_tensor on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
         return;
     }
     ggml_sycl_set_device(ctx->device);
@@ -1426,6 +1459,8 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     (*stream).memset(target_ptr, value, size).wait();
 } catch (sycl::exception const & exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_memset_tensor failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
@@ -1861,13 +1896,21 @@ ggml_backend_sycl_split_buffer_set_tensor(ggml_backend_buffer_t buffer,
         const char * buf_host = (const char *)data + offset_split;
         if (ggml_sycl_device_is_lost(i)) {
             GGML_LOG_ERROR("%s: skipping split_buffer_set_tensor on lost SYCL device %d\n", __func__, i);
+            ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_device_index(i),
+                                                  GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
             return;
         }
-        ggml_sycl_set_device(i);
-        const queue_ptr stream = ctx->streams[i];
-        (*stream)
-            .memcpy(extra->data_device[i], buf_host, original_size)
-            .wait();
+        try {
+            ggml_sycl_set_device(i);
+            const queue_ptr stream = ctx->streams[i];
+            (*stream)
+                .memcpy(extra->data_device[i], buf_host, original_size)
+                .wait();
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL split_buffer_set_tensor failed on device %d: %s\n", __func__, i, exc.what());
+            ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+            return;
+        }
     }
 }
 catch (sycl::exception const &exc) {
@@ -1913,13 +1956,21 @@ ggml_backend_sycl_split_buffer_get_tensor(ggml_backend_buffer_t buffer,
         char * buf_host = (char *)data + offset_split;
         if (ggml_sycl_device_is_lost(i)) {
             GGML_LOG_ERROR("%s: skipping split_buffer_get_tensor on lost SYCL device %d\n", __func__, i);
+            ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_device_index(i),
+                                                  GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
             return;
         }
-        ggml_sycl_set_device(i);
-        const queue_ptr stream = ctx->streams[i];
-        (*stream)
-            .memcpy(buf_host, extra->data_device[i], original_size)
-            .wait();
+        try {
+            ggml_sycl_set_device(i);
+            const queue_ptr stream = ctx->streams[i];
+            (*stream)
+                .memcpy(buf_host, extra->data_device[i], original_size)
+                .wait();
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL split_buffer_get_tensor failed on device %d: %s\n", __func__, i, exc.what());
+            ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+            return;
+        }
     }
 }
 catch (sycl::exception const &exc) {
@@ -8314,6 +8365,28 @@ static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_
     return ggml_backend_sycl_device_context_from_device(backend->device);
 }
 
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_device_index(int device) {
+    if (device < 0 || device >= ggml_sycl_info().device_count) {
+        return nullptr;
+    }
+    return ggml_backend_sycl_device_context_from_device(ggml_backend_reg_dev_get(ggml_backend_sycl_reg(), device));
+}
+
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_buffer(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    if (buffer->buft != nullptr && buffer->buft->device != nullptr &&
+        ggml_backend_dev_backend_reg(buffer->buft->device) == ggml_backend_sycl_reg()) {
+        return ggml_backend_sycl_device_context_from_device(buffer->buft->device);
+    }
+    if (ggml_backend_buffer_is_sycl(buffer) && buffer->context != nullptr) {
+        auto * ctx = static_cast<ggml_backend_sycl_buffer_context *>(buffer->context);
+        return ggml_backend_sycl_device_context_from_device_index(ctx->device);
+    }
+    return nullptr;
+}
+
 static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc) {
     const int raw_code = exc.code().value();
     const std::string_view category_name(exc.code().category().name());
@@ -8374,8 +8447,7 @@ static void ggml_backend_sycl_record_failed_exception(ggml_backend_sycl_device_c
     ggml_backend_sycl_record_failed_cause(dev_ctx, ggml_backend_sycl_classify_exception(exc), exc.code().value());
 }
 
-extern "C" ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml_backend_t backend) {
-    ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
+static ggml_backend_sycl_failure ggml_backend_sycl_consume_device_context_failure(ggml_backend_sycl_device_context * dev_ctx) {
     if (dev_ctx == nullptr) {
         return {
             GGML_STATUS_SUCCESS,
@@ -8390,6 +8462,21 @@ extern "C" ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml
         dev_ctx->pending_raw_code.exchange(0),
     };
     return out;
+}
+
+extern "C" ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml_backend_t backend) {
+    return ggml_backend_sycl_consume_device_context_failure(ggml_backend_sycl_device_context_from_backend(backend));
+}
+
+extern "C" ggml_backend_sycl_failure ggml_backend_sycl_device_consume_last_failure(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != ggml_backend_sycl_reg()) {
+        return {
+            GGML_STATUS_SUCCESS,
+            GGML_SYCL_FAILURE_CAUSE_NONE,
+            0,
+        };
+    }
+    return ggml_backend_sycl_consume_device_context_failure(ggml_backend_sycl_device_context_from_device(dev));
 }
 
 extern "C" ggml_status ggml_backend_sycl_consume_last_status(ggml_backend_t backend) {
