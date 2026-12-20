@@ -402,11 +402,17 @@ if(GGML_SYCL_DNN)
     if("${GGML_SYCL_TARGET}" STREQUAL "${DNNL_GPU_VENDOR}")
         target_link_libraries(ggml-sycl PRIVATE DNNL::dnnl)
         set(GGML_SYCL_DNNL 1)
+        set(_ggml_sycl_dnnl_lib "")
         get_target_property(CONFIGS DNNL::dnnl IMPORTED_CONFIGURATIONS)
         foreach(CONFIG ${CONFIGS})
             get_target_property(DNNL_LIB DNNL::dnnl IMPORTED_LOCATION_${CONFIG})
+            if (DNNL_LIB)
+                set(_ggml_sycl_dnnl_lib "${DNNL_LIB}")
+            endif()
             message(STATUS "Found oneDNN: ${DNNL_LIB}")
         endforeach()
+        set(GGML_SYCL_DNNL_LIB "${_ggml_sycl_dnnl_lib}" CACHE INTERNAL "Resolved oneDNN library path for SBOM")
+        set(GGML_SYCL_DNNL_VERSION "${DNNL_VERSION}" CACHE INTERNAL "Resolved oneDNN version for SBOM")
     else()
         message(FATAL_ERROR
             "oneDNN must be compiled for the same target as llama.cpp: "
@@ -417,6 +423,7 @@ else()
     message(STATUS "oneDNN support disabled by the user")
 endif()
 target_compile_definitions(ggml-sycl PRIVATE GGML_SYCL_DNNL=${GGML_SYCL_DNNL})
+set(GGML_SYCL_DNNL_EFFECTIVE "${GGML_SYCL_DNNL}" CACHE INTERNAL "Effective oneDNN enablement for SBOM")
 
 # 256-GRF variants of the flash-attention kernels (option in ggml/CMakeLists.txt, runtime
 # knob GGML_SYCL_FA_LARGE_GRF). Off by default: every FA tile kernel would carry a second
@@ -469,6 +476,7 @@ if (GGML_SYCL_TARGET STREQUAL "INTEL")
         set(SYCL_COMPILER ON)
     endif()
     find_package(MKL REQUIRED)
+    set(GGML_SYCL_MKL_VERSION "${MKL_VERSION}" CACHE INTERNAL "Resolved MKL version for SBOM")
     target_link_libraries(ggml-sycl PRIVATE MKL::MKL_SYCL::BLAS)
 else()
     # default for other target
