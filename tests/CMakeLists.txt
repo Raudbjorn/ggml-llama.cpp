@@ -694,6 +694,10 @@ if (GGML_SYCL AND NOT GGML_SYCL_SEPARATE_BUILD)
     target_include_directories(test-sycl-fa-large-grf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
     add_test(NAME test-sycl-fa-large-grf COMMAND test-sycl-fa-large-grf)
     set_property(TEST test-sycl-fa-large-grf PROPERTY LABELS sycl)
+    add_executable(test-sycl-decode-fusions test-sycl-decode-fusions.cpp)
+    target_link_libraries(test-sycl-decode-fusions PRIVATE ggml ggml-cpu ggml-sycl)
+    add_test(NAME test-sycl-decode-fusions COMMAND test-sycl-decode-fusions)
+    set_tests_properties(test-sycl-decode-fusions PROPERTIES LABELS sycl TIMEOUT 120 RESOURCE_LOCK sycl0)
     if (GGML_SYCL_FA_LARGE_GRF)
         # The oracle with the 256-GRF tile variants selected and the FA geometry profile on;
         # the wrapper requires the selection signal (a TILE prefill launch at grf=256, or the

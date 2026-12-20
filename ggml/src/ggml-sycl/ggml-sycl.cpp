@@ -6326,6 +6326,31 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
 #endif
 }
 
+// Match {RMS_NORM, MUL(w), [RESHAPE(gate)], UNARY(SILU), MUL}. When the optional RESHAPE is
+// present its view_src is an earlier activation outside the subgraph, which ggml_can_fuse_subgraph
+// rejects as a non-constant external view; validate the four compute nodes with _ext and check the
+// RESHAPE's single-use link explicitly. Returns extra nodes to skip (3 or 4), or 0.
+static int ggml_sycl_match_rms_norm_gated_skip(const ggml_cgraph * cgraph, int node_idx) {
+    if (node_idx + 4 < cgraph->n_nodes &&
+        cgraph->nodes[node_idx + 2]->op == GGML_OP_RESHAPE &&
+        cgraph->nodes[node_idx + 3]->src[0] == cgraph->nodes[node_idx + 2] &&
+        ggml_node_get_use_count(cgraph, node_idx + 2) == 1 &&
+        (cgraph->nodes[node_idx + 2]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+        const int idxs[4] = { node_idx + 0, node_idx + 1, node_idx + 3, node_idx + 4 };
+        const enum ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+        const int outs[1] = { node_idx + 4 };
+        if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 1)) {
+            return 4;
+        }
+    }
+    if (ggml_can_fuse_subgraph(cgraph, node_idx,
+                               { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL },
+                               { node_idx + 3 })) {
+        return 3;
+    }
+    return 0;
+}
+
 // Fused GDN norm_gated: {RMS_NORM, MUL(w), [RESHAPE], UNARY(SILU), MUL} collapses two
 // kernels (rms_norm_fused + unary_mul_fused) and one intermediate tensor into one launch.
 // Returns the number of extra graph nodes consumed (3 or 4), or 0 if declined.
@@ -6335,16 +6360,8 @@ static int ggml_sycl_rms_norm_gated_fused(ggml_backend_sycl_context & ctx, ggml_
         return 0;
     }
 
-    int skip = 0;
-    if (ggml_can_fuse_subgraph(cgraph, node_idx,
-                               { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL },
-                               { node_idx + 4 })) {
-        skip = 4;
-    } else if (ggml_can_fuse_subgraph(cgraph, node_idx,
-                                      { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL },
-                                      { node_idx + 3 })) {
-        skip = 3;
-    } else {
+    const int skip = ggml_sycl_match_rms_norm_gated_skip(cgraph, node_idx);
+    if (skip == 0) {
         return 0;
     }
 
@@ -6390,7 +6407,8 @@ static int ggml_sycl_rms_norm_gated_fused(ggml_backend_sycl_context & ctx, ggml_
     }
 
     auto partial_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
-        if (a->data == b->data) {
+        if (a->data == b->data &&
+            a->nb[1] == b->nb[1] && a->nb[2] == b->nb[2] && a->nb[3] == b->nb[3]) {
             return false;
         }
         const char * ab = (const char *) a->data;
@@ -8826,12 +8844,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             continue;
         }
         if (node->op == GGML_OP_RMS_NORM) {
-            int skip = 0;
-            if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL }, { i + 4 })) {
-                skip = 4;
-            } else if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL }, { i + 3 })) {
-                skip = 3;
-            }
+            const int skip = ggml_sycl_match_rms_norm_gated_skip(cgraph, i);
             if (skip > 0) {
                 ggml_tensor * mul_w    = cgraph->nodes[i + 1];
                 ggml_tensor * silu     = cgraph->nodes[i + skip - 1];
