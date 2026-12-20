@@ -12,12 +12,16 @@ import unittest
 from pathlib import Path
 
 MODULE_PATH = Path(__file__).with_name("perf") / "gpu_tenancy.py"
-SPEC = importlib.util.spec_from_file_location("gpu_tenancy", MODULE_PATH)
-if SPEC is None or SPEC.loader is None:
-    raise RuntimeError(f"cannot load {MODULE_PATH}")
-TENANCY = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = TENANCY
-SPEC.loader.exec_module(TENANCY)
+# Reuse a copy a harness already imported: a second copy would carry its own TenancyProbeError,
+# which that harness does not catch.
+TENANCY = sys.modules.get("gpu_tenancy")
+if TENANCY is None:
+    SPEC = importlib.util.spec_from_file_location("gpu_tenancy", MODULE_PATH)
+    if SPEC is None or SPEC.loader is None:
+        raise RuntimeError(f"cannot load {MODULE_PATH}")
+    TENANCY = importlib.util.module_from_spec(SPEC)
+    sys.modules[SPEC.name] = TENANCY
+    SPEC.loader.exec_module(TENANCY)
 
 HEADER = ("             command  tgid dev master a   uid      magic"
           "                                                             name                   id\n")
