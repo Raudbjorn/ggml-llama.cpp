@@ -2,6 +2,7 @@
 
 // Code block extraction and execution verifier for Coding Mode Best-of-N + repair.
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -113,7 +114,114 @@ inline std::string replace_all(std::string s, const std::string & from, const st
     return s;
 }
 
-inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, const std::string & candidate_text, int timeout_sec = 20) {
+inline bool is_env_assignment_token(const std::string & tok) {
+    const size_t eq = tok.find('=');
+    if (eq == std::string::npos || eq == 0) {
+        return false;
+    }
+    const unsigned char first = static_cast<unsigned char>(tok[0]);
+    if (!(std::isalpha(first) || first == '_')) {
+        return false;
+    }
+    for (size_t i = 1; i < eq; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(tok[i]);
+        if (!(std::isalnum(ch) || ch == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string path_basename(const std::string & path) {
+    const size_t slash = path.find_last_of('/');
+    return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+// Returns true when verify_cmd is a simple command invoking scripts/fission-verify.sh
+// or bwrap without shell chaining, redirection, or command substitution.
+inline bool is_sandboxed_verify_cmd(const std::string & verify_cmd) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    bool in_single = false;
+    bool in_double = false;
+    bool escaped = false;
+
+    for (size_t i = 0; i < verify_cmd.size(); ++i) {
+        const char c = verify_cmd[i];
+        if (escaped) {
+            cur.push_back(c);
+            escaped = false;
+            continue;
+        }
+        if (c == '\\' && !in_single) {
+            escaped = true;
+            continue;
+        }
+        if (c == '\'' && !in_double) {
+            in_single = !in_single;
+            continue;
+        }
+        if (c == '"' && !in_single) {
+            in_double = !in_double;
+            continue;
+        }
+        if (!in_single && !in_double) {
+            if (c == ';' || c == '&' || c == '|' || c == '`' || c == '$' ||
+                c == '<' || c == '>' || c == '(' || c == ')' || c == '\n' || c == '\r') {
+                return false;
+            }
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                if (!cur.empty()) {
+                    tokens.push_back(std::move(cur));
+                    cur.clear();
+                }
+                continue;
+            }
+        } else if (in_double && (c == '`' || c == '$')) {
+            return false;
+        }
+        cur.push_back(c);
+    }
+    if (in_single || in_double || escaped) {
+        return false;
+    }
+    if (!cur.empty()) {
+        tokens.push_back(std::move(cur));
+    }
+
+    size_t idx = 0;
+    while (idx < tokens.size() && is_env_assignment_token(tokens[idx])) {
+        ++idx;
+    }
+    if (idx < tokens.size() && path_basename(tokens[idx]) == "env") {
+        ++idx;
+        while (idx < tokens.size() && is_env_assignment_token(tokens[idx])) {
+            ++idx;
+        }
+        if (idx < tokens.size() && tokens[idx] == "--") {
+            ++idx;
+        }
+    }
+    if (idx < tokens.size()) {
+        const std::string base = path_basename(tokens[idx]);
+        if (base == "bash" || base == "sh") {
+            ++idx;
+            if (idx < tokens.size() && tokens[idx] == "--") {
+                ++idx;
+            } else if (idx < tokens.size() && !tokens[idx].empty() && tokens[idx][0] == '-') {
+                // Reject shell flags like -c that execute arbitrary inline shell code.
+                return false;
+            }
+        }
+    }
+    if (idx >= tokens.size()) {
+        return false;
+    }
+    const std::string cmd_base = path_basename(tokens[idx]);
+    return cmd_base == "fission-verify.sh" || cmd_base == "bwrap";
+}
+
+inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, const std::string & candidate_text, int timeout_sec = 90) {
     VerifyResult res;
     res.code = pick_primary_code_block(candidate_text);
     if (res.code.empty()) {
@@ -137,6 +245,12 @@ inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, cons
     {
         std::ofstream ofs(path, std::ios::binary);
         ofs << res.code;
+        if (!ofs.good()) {
+            std::remove(path.c_str());
+            res.ran = false;
+            res.output = "Failed to write candidate source to temp file.";
+            return res;
+        }
     }
 
     std::string cmd = replace_all(verify_cmd_template, "{file}", path);
@@ -144,7 +258,7 @@ inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, cons
         cmd += " " + path;
     }
     std::ostringstream full_cmd;
-    full_cmd << "timeout " << timeout_sec << " bash -c '";
+    full_cmd << "timeout --kill-after=2 " << timeout_sec << " bash -c '";
     for (char c : cmd) {
         if (c == '\'') {
             full_cmd << "'\\''";
@@ -164,11 +278,15 @@ inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, cons
 
     char buf[4096];
     std::string out;
+    bool truncated = false;
     while (fgets(buf, sizeof(buf), pipe) != nullptr) {
-        out.append(buf);
-        if (out.size() > 16384) {
-            out.append("\n[verifier output truncated]\n");
-            break;
+        if (!truncated) {
+            out.append(buf);
+            if (out.size() > 16384) {
+                out.resize(16384);
+                out.append("\n[verifier output truncated]\n");
+                truncated = true;
+            }
         }
     }
     const int status = pclose(pipe);

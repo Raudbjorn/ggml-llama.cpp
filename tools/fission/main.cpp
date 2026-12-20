@@ -28,11 +28,12 @@ struct Config {
     int rounds = 1;
     int max_tokens = 1536;
     size_t proposer_max_chars = 6000;
-    int verify_timeout_sec = 20;
+    int verify_timeout_sec = 90;
     bool use_decision_api = true;
     bool enable_thinking = true;
     bool json_output = false;
     bool self_test = false;
+    bool unsafe_unsandboxed_verify = false;
     std::string verify_cmd;
     std::string system_prompt;
     std::string prompt;
@@ -49,8 +50,11 @@ void print_usage(const char * prog) {
         << "  --concurrency N        concurrent branch requests 1..5 (default: 1, optimal for MoE SYCL graph)\n"
         << "  --rounds R             debate or code-repair rounds 1..3 (default: 1)\n"
         << "  --max-tokens N         max tokens per completion (default: 1536)\n"
-        << "  --verify-cmd CMD       verifier shell command with {file} placeholder (enables code-verify)\n"
-        << "  --verify-timeout SEC   timeout per verifier invocation (default: 20)\n"
+        << "  --verify-cmd CMD       verifier command with {file} placeholder (enables code-verify;\n"
+        << "                         recommended: scripts/fission-verify.sh {file})\n"
+        << "  --verify-timeout SEC   timeout per verifier invocation (default: 90)\n"
+        << "  --unsafe-unsandboxed-verify\n"
+        << "                         allow --verify-cmd without scripts/fission-verify.sh or bwrap (unsafe)\n"
         << "  --system TEXT          override system prompt\n"
         << "  --prompt TEXT          user prompt (otherwise reads --prompt-file or stdin)\n"
         << "  --prompt-file PATH     read user prompt from file\n"
@@ -114,8 +118,29 @@ int run_self_tests() {
         ok = false;
     }
 
+    // 8. Sandbox wrapper detection for --verify-cmd
+    auto assert_sandbox = [&](const std::string & cmd, bool want) {
+        const bool got = fission::is_sandboxed_verify_cmd(cmd);
+        if (got != want) {
+            std::cerr << "FAIL is_sandboxed_verify_cmd(" << cmd << "): got " << got << ", want " << want << "\n";
+            ok = false;
+        }
+    };
+    assert_sandbox("scripts/fission-verify.sh {file}", true);
+    assert_sandbox("/opt/repo/scripts/fission-verify.sh \"{file}\"", true);
+    assert_sandbox("bash scripts/fission-verify.sh {file}", true);
+    assert_sandbox("FISSION_VERIFY_RUN_TIMEOUT=5 scripts/fission-verify.sh {file}", true);
+    assert_sandbox("env FISSION_VERIFY_RUN_TIMEOUT=5 scripts/fission-verify.sh {file}", true);
+    assert_sandbox("bwrap --unshare-all -- /bin/true {file}", true);
+    assert_sandbox("g++ -std=c++17 {file} -o /tmp/out && /tmp/out", false);
+    assert_sandbox("scripts/fission-verify.sh {file} && echo escaped", false);
+    assert_sandbox("echo bwrap; g++ {file}", false);
+    assert_sandbox("bash -c 'scripts/fission-verify.sh {file}'", false);
+    assert_sandbox("env -S 'evil /bwrap' {file}", false);
+    assert_sandbox("", false);
+
     if (ok) {
-        std::cout << "ALL 7 llama-fission SELF-TESTS PASSED\n";
+        std::cout << "ALL 8 llama-fission SELF-TESTS PASSED\n";
         return 0;
     }
     return 1;
@@ -157,6 +182,8 @@ int main(int argc, char ** argv) {
             cfg.verify_cmd = need_val("--verify-cmd");
         } else if (arg == "--verify-timeout") {
             cfg.verify_timeout_sec = std::max(1, std::stoi(need_val("--verify-timeout")));
+        } else if (arg == "--unsafe-unsandboxed-verify") {
+            cfg.unsafe_unsandboxed_verify = true;
         } else if (arg == "--system") {
             cfg.system_prompt = need_val("--system");
         } else if (arg == "--prompt") {
@@ -178,6 +205,20 @@ int main(int argc, char ** argv) {
 
     if (cfg.self_test) {
         return run_self_tests();
+    }
+
+    if (!cfg.verify_cmd.empty() && !fission::is_sandboxed_verify_cmd(cfg.verify_cmd)) {
+        if (!cfg.unsafe_unsandboxed_verify) {
+            std::cerr
+                << "Error: --verify-cmd does not invoke scripts/fission-verify.sh or bwrap.\n"
+                << "Executing untrusted model-generated code directly on the host is unsafe.\n"
+                << "Use: --verify-cmd \"scripts/fission-verify.sh {file}\"\n"
+                << "Or pass --unsafe-unsandboxed-verify to override this check.\n";
+            return 2;
+        }
+        std::cerr
+            << "WARNING: running --verify-cmd without bwrap sandboxing (--unsafe-unsandboxed-verify).\n"
+            << "         Prefer: --verify-cmd \"scripts/fission-verify.sh {file}\"\n";
     }
 
     if (cfg.prompt.empty()) {
