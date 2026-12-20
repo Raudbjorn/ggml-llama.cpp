@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1135,6 +1136,97 @@ class ProductCampaignTests(unittest.TestCase):
             self.assertEqual(
                 summary["dmesg_new_matches"], ["[now] i915 GPU HANG detected"]
             )
+
+    def test_capture_dmesg_falls_back_to_journalctl_k(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dmesg.txt"
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                del kwargs
+                seen_cmds.append(list(cmd))
+                if cmd[0] in ("dmesg", "sudo"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "Dec 20 12:00:00 host kernel: xe 0000:03:00.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs\n",
+                    "",
+                )
+
+            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
+            self.assertEqual(count, 1)
+            self.assertEqual(
+                seen_cmds,
+                [
+                    ["dmesg", "-T", "--since", "-1h"],
+                    ["sudo", "-n", "dmesg", "-T", "--since", "-1h"],
+                    ["journalctl", "-k", "--since", "1 hour ago", "--no-pager"],
+                ],
+            )
+            self.assertIn("Engine reset: engine_class=bcs", out_path.read_text(encoding="utf-8"))
+
+    def test_capture_dmesg_falls_back_when_sudo_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dmesg.txt"
+
+            def fake_runner(cmd, **kwargs):
+                del kwargs
+                if cmd[0] == "dmesg":
+                    return subprocess.CompletedProcess(cmd, 1, "", "dmesg: read kernel buffer failed")
+                if cmd[0] == "sudo":
+                    raise FileNotFoundError("sudo")
+                return subprocess.CompletedProcess(cmd, 0, "Dec 20 12:00:00 host kernel: normal log\n", "")
+
+            count = HARNESS.capture_dmesg(out_path, since="-30m", runner=fake_runner)
+            self.assertEqual(count, 0)
+            self.assertEqual(out_path.read_text(encoding="utf-8"), "")
+
+    def test_capture_dmesg_all_sources_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dmesg.txt"
+
+            def fake_runner(cmd, **kwargs):
+                del kwargs
+                return subprocess.CompletedProcess(cmd, 1, "", f"{cmd[0]} denied")
+
+            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
+            self.assertEqual(count, -1)
+            self.assertIn("journalctl denied", out_path.read_text(encoding="utf-8"))
+
+    def test_collect_product_provenance_records_sha256_driver_and_model_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            bench = bin_dir / "llama-bench"
+            bench.write_bytes(b"fake-llama-bench")
+            sycl_lib = bin_dir / "libggml-sycl.so"
+            sycl_lib.write_bytes(b"fake-libggml-sycl")
+            model = root / "tiny.gguf"
+            model.write_bytes(b"GGUF-model-bytes")
+
+            with mock.patch.object(HARNESS, "_detect_gpu_driver", return_value="xe"), \
+                 mock.patch.object(
+                     HARNESS,
+                     "_capture_command",
+                     return_value={"argv": [], "returncode": 0, "stdout": "abc\n", "stderr": ""},
+                 ):
+                prov = HARNESS.collect_product_provenance(
+                    bin_dir, bin_dir, {}, None, model_path=model
+                )
+
+            self.assertEqual(prov["driver"], "xe")
+            self.assertEqual(prov["sha256"][str(bench)], HARNESS._sha256_file(bench))
+            self.assertEqual(prov["sha256"][str(sycl_lib)], HARNESS._sha256_file(sycl_lib))
+            self.assertEqual(prov["model_identity"]["mode"], "full_sha256")
+            self.assertEqual(prov["model_identity"]["sha256"], HARNESS._sha256_file(model))
+            self.assertEqual(prov["model_identity"]["size_bytes"], len(b"GGUF-model-bytes"))
+
+            sampled = HARNESS._file_content_identity(model, full_hash_max_bytes=4, sample_chunk_bytes=4)
+            self.assertEqual(sampled["mode"], "sampled_head_mid_tail_4mib")
+            self.assertEqual(sampled["size_bytes"], len(b"GGUF-model-bytes"))
+            self.assertIsNotNone(sampled["sha256"])
 
     def test_partial_model_shape_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as td:
