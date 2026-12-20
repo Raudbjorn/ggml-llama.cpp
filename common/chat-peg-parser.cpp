@@ -279,8 +279,19 @@ common_peg_parser common_chat_peg_builder::permute(const std::string &          
     return remaining_of((1u << parsers.size()) - 1);
 }
 
+common_chat_tool_call * common_chat_peg_mapper::current_tool() {
+    if (pending_tool_call.has_value()) {
+        return &pending_tool_call.value();
+    }
+    if (current_tool_idx.has_value() && *current_tool_idx < result.tool_calls.size()) {
+        return &result.tool_calls[*current_tool_idx];
+    }
+    return nullptr;
+}
+
 std::string & common_chat_peg_mapper::args_target() {
-    return (current_tool && !current_tool->name.empty()) ? current_tool->arguments : args_buffer;
+    auto * tool = current_tool();
+    return (tool && !tool->name.empty()) ? tool->arguments : args_buffer;
 }
 
 std::string common_chat_peg_mapper::normalize_container_value(const std::string & input) {
@@ -301,6 +312,7 @@ void common_chat_peg_mapper::from_ast(const common_peg_ast_arena &    arena,
         }
         result.tool_calls.push_back(pending_tool_call.value());
         pending_tool_call.reset();
+        current_tool_idx.reset();
     }
 
     // Discard whitespace-only reasoning content (e.g. from <think></think> prefill)
@@ -347,39 +359,43 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
 
     if (is_tool_open) {
         pending_tool_call     = common_chat_tool_call();
-        current_tool          = &pending_tool_call.value();
+        current_tool_idx.reset();
         arg_count             = 0;
         args_buffer.clear();
         closing_quote_pending = false;
     }
 
-    if (is_tool_id && current_tool) {
-        auto sanitized = node.sanitized_text();
-        auto text      = trim_trailing_space(sanitized);
-        if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
-            text = text.substr(1, text.size() - 2);
-        }
-        current_tool->id = std::string(text);
-    }
-
-    if (is_tool_name && current_tool) {
-        current_tool->name = std::string(trim_trailing_space(node.text));
-        // Now that we have the name, populate the arguments from the buffer
-        if (!args_buffer.empty()) {
-            current_tool->arguments = args_buffer;
-            args_buffer.clear();
-        } else if (current_tool->arguments.empty()) {
-            current_tool->arguments = "{";
-        }
-        // Add the tool call to results so streaming can see it
-        if (pending_tool_call.has_value()) {
-            result.tool_calls.push_back(pending_tool_call.value());
-            pending_tool_call.reset();
-            current_tool = &result.tool_calls.back();
+    if (is_tool_id) {
+        if (auto * tool = current_tool()) {
+            auto sanitized = node.sanitized_text();
+            auto text      = trim_trailing_space(sanitized);
+            if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
+                text = text.substr(1, text.size() - 2);
+            }
+            tool->id = std::string(text);
         }
     }
 
-    if (is_tool_args && current_tool) {
+    if (is_tool_name) {
+        if (auto * tool = current_tool()) {
+            tool->name = std::string(trim_trailing_space(node.text));
+            // Now that we have the name, populate the arguments from the buffer
+            if (!args_buffer.empty()) {
+                tool->arguments = args_buffer;
+                args_buffer.clear();
+            } else if (tool->arguments.empty()) {
+                tool->arguments = "{";
+            }
+            // Add the tool call to results so streaming can see it
+            if (pending_tool_call.has_value()) {
+                result.tool_calls.push_back(pending_tool_call.value());
+                pending_tool_call.reset();
+                current_tool_idx = result.tool_calls.size() - 1;
+            }
+        }
+    }
+
+    if (is_tool_args && current_tool()) {
         // For JSON format: arguments come as a complete JSON object
         // For tagged format: built up from individual arg_name/arg_value nodes
         auto text = trim_trailing_space(node.text);
@@ -392,7 +408,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         closing_quote_pending = false;
     }
 
-    if (is_arg_name && current_tool) {
+    if (is_arg_name && current_tool()) {
         std::string arg_entry;
         if (arg_count > 0) {
             arg_entry = ",";
@@ -407,7 +423,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         target += arg_entry;
     }
 
-    if ((is_arg_value || is_arg_string_value) && current_tool) {
+    if ((is_arg_value || is_arg_string_value) && current_tool()) {
         std::string value_content = node.sanitized_text();
 
         std::string value_to_add;
@@ -430,35 +446,37 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
         args_target() += value_to_add;
     }
 
-    if (is_arg_close && current_tool) {
+    if (is_arg_close && current_tool()) {
         if (closing_quote_pending) {
             args_target() += "\"";
             closing_quote_pending = false;
         }
     }
 
-    if (is_tool_close && current_tool) {
-        // Flush buffer to arguments if tool name was never seen
-        if (current_tool->name.empty() && !args_buffer.empty()) {
-            current_tool->arguments = args_buffer;
-            args_buffer.clear();
-        }
-        // Close any pending string quote
-        if (closing_quote_pending) {
-            current_tool->arguments += "\"";
-            closing_quote_pending = false;
-        }
-        // Close any unclosed braces (accounts for nested objects)
-        for (int d = json_brace_depth(current_tool->arguments); d > 0; d--) {
-            current_tool->arguments += "}";
-        }
-        // Add tool call to results if named; otherwise discard
-        if (pending_tool_call.has_value()) {
-            if (!current_tool->name.empty()) {
-                result.tool_calls.push_back(pending_tool_call.value());
+    if (is_tool_close) {
+        if (auto * tool = current_tool()) {
+            // Flush buffer to arguments if tool name was never seen
+            if (tool->name.empty() && !args_buffer.empty()) {
+                tool->arguments = args_buffer;
+                args_buffer.clear();
             }
-            pending_tool_call.reset();
-            current_tool = nullptr;
+            // Close any pending string quote
+            if (closing_quote_pending) {
+                tool->arguments += "\"";
+                closing_quote_pending = false;
+            }
+            // Close any unclosed braces (accounts for nested objects)
+            for (int d = json_brace_depth(tool->arguments); d > 0; d--) {
+                tool->arguments += "}";
+            }
+            // Add tool call to results if named; otherwise discard
+            if (pending_tool_call.has_value()) {
+                if (!tool->name.empty()) {
+                    result.tool_calls.push_back(pending_tool_call.value());
+                }
+                pending_tool_call.reset();
+            }
+            current_tool_idx.reset();
         }
     }
 }

@@ -9,7 +9,8 @@
 #include <string>
 #include <vector>
 
-#define FILENAME "jinja-lexer"
+#undef JJ_FILENAME
+#define JJ_FILENAME "jinja-lexer"
 
 namespace jinja {
 

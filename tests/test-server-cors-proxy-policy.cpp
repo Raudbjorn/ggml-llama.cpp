@@ -31,6 +31,27 @@ int main() {
 #endif
 
     for (const char * url : {
+            "http://example.com:not-a-port/",
+            "http://example.com:99999999999999999999/",
+            "http://example.com:65536/",
+            "http://example.com:0/",
+            "http://example.com:-1/",
+            "http://example.com:80abc/",
+            "http://[::1]:bad/",
+        }) {
+        bool caught_runtime_error = false;
+        try {
+            (void) common_http_parse_url(url);
+        } catch (const std::runtime_error &) {
+            caught_runtime_error = true;
+        }
+        if (!caught_runtime_error) {
+            std::cerr << "expected common_http_parse_url to throw std::runtime_error for: " << url << std::endl;
+            return 1;
+        }
+    }
+
+    for (const char * url : {
             "http://@example.com/",
             "http://example.com:/",
             "http://example.com:0/",

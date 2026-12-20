@@ -53,7 +53,7 @@ the bytes are not available, and the guides mark links to them "(not archived)".
 | Archived entries | 8,689 |
 | Regular files | 8,647 |
 | Symlinks, recorded without following targets | 42 |
-| Sum of regular-file lengths | 5,785,324,341 bytes |
+| Sum of regular-file lengths | 5,785,324,774 bytes |
 | Distinct regular-file SHA-256 values | 3,359 |
 | Regular files repeating an earlier digest | 5,288 |
 | Zero-byte regular files | 498 |
@@ -208,7 +208,8 @@ output directory and read the selected harness's validity diagnostics.
 ## Refresh the index and guides
 
 The [inventory script](../../scripts/index_benchmarks.py) uses only the Python
-standard library. It walks hidden and Git-ignored files, streams SHA-256 over
+standard library. It walks hidden and Git-ignored files (skipping local
+`.remember/` hook-state directories), streams SHA-256 over
 regular files, and records symlinks without opening their targets. It does
 not import archived Python, execute shell scripts or load captured binaries.
 Run from the repository root:

@@ -8,7 +8,8 @@
 #include <string>
 #include <vector>
 
-#define FILENAME "jinja-parser"
+#undef JJ_FILENAME
+#define JJ_FILENAME "jinja-parser"
 
 namespace jinja {
 

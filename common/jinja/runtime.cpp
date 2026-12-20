@@ -9,7 +9,8 @@
 #include <memory>
 #include <cmath>
 
-#define FILENAME "jinja-runtime"
+#undef JJ_FILENAME
+#define JJ_FILENAME "jinja-runtime"
 
 bool g_jinja_debug = false;
 

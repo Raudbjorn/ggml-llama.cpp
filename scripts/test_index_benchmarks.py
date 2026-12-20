@@ -43,6 +43,18 @@ class InventoryTests(unittest.TestCase):
             self.assertTrue(all(row["kind"] == "symlink" and not row["sha256"] for row in rows))
             self.assertEqual(rows[1]["link_target"], "/does/not/exist")
 
+    def test_excluded_hook_state_dir_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".remember").mkdir()
+            (root / ".remember/state.log").write_text("hook state, excluded")
+            (root / "case").mkdir()
+            (root / "case/.remember").mkdir()
+            (root / "case/.remember/nested.log").write_text("nested hook state, excluded")
+            (root / "case/.hidden.log").write_bytes(b"kept")
+            rows = {str(row["path"]): row for row in inventory(root)}
+            self.assertEqual(set(rows), {"case/.hidden.log"})
+
     def test_unresolved_lfs_pointer_aborts_the_scan(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

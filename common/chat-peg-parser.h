@@ -22,13 +22,15 @@ class common_chat_peg_mapper {
   private:
       // Tool call handling state
       std::optional<common_chat_tool_call> pending_tool_call;  // Tool call waiting for name
-      common_chat_tool_call *              current_tool          = nullptr;
+      std::optional<size_t>                current_tool_idx;   // Index into result.tool_calls once promoted
       int                                  arg_count             = 0;
       bool                                 closing_quote_pending = false;
       std::string                          args_buffer;  // Buffer to delay arguments until tool name is known
 
+      common_chat_tool_call * current_tool();
+
       // Returns a reference to the active argument destination string.
-      // Before tool_name is known, writes go to args_buffer; after, to current_tool->arguments.
+      // Before tool_name is known, writes go to args_buffer; after, to current_tool()->arguments.
       std::string & args_target();
 };
 
