@@ -8123,16 +8123,45 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                 // call: force a full re-record from a clean warmup.
                 graph->warmup_complete = false;
                 graph->exec_graph.reset();
+                graph->exec_graph_topology = {};
                 ggml_backend_sycl_record_failed_status(dev_ctx);
                 return graph_status;
             }
 
+            const bool use_native_recording   = false;
+            const bool can_finalize_updatable =
+                ggml_sycl_graph_can_finalize_updatable(graph_update_support, use_native_recording);
+            std::vector<ggml_sycl_graph_sycl_node_desc> recorded_sycl_nodes;
+            {
+                const auto sycl_nodes = model_sycl_graph.get_nodes();
+                recorded_sycl_nodes.reserve(sycl_nodes.size());
+                for (const auto & sn : sycl_nodes) {
+                    ggml_sycl_graph_sycl_node_desc desc;
+                    desc.node_type        = static_cast<int32_t>(sn.get_type());
+                    desc.num_predecessors = sn.get_predecessors().size();
+                    desc.num_successors   = sn.get_successors().size();
+                    recorded_sycl_nodes.push_back(desc);
+                }
+            }
+            ggml_sycl_graph_topology recorded_topology =
+                ggml_sycl_capture_graph_topology(cgraph, std::move(recorded_sycl_nodes));
+            const bool can_update_in_place = ggml_sycl_graph_can_update(
+                graph->exec_graph != nullptr,
+                graph_update_support,
+                use_native_recording,
+                graph->exec_graph_topology,
+                recorded_topology);
+
             const auto finalize_update_start = std::chrono::steady_clock::now();
-            if (!graph->exec_graph || !graph_update_support) {
-                auto exec_graph = graph_update_support ? model_sycl_graph.finalize(syclexp::property::graph::updatable{}) :
-                                                         model_sycl_graph.finalize();
+            if (!can_update_in_place) {
+                if (graph->exec_graph && graph_update_support) {
+                    GGML_SYCL_DEBUG("[SYCL-GRAPH] topology changed; re-finalizing instead of update()\n");
+                }
+                auto exec_graph = can_finalize_updatable ? model_sycl_graph.finalize(syclexp::property::graph::updatable{}) :
+                                                           model_sycl_graph.finalize();
                 graph->exec_graph = std::make_unique<
                     syclexp::command_graph<syclexp::graph_state::executable>>(exec_graph);
+                graph->exec_graph_topology = std::move(recorded_topology);
                 if (graph_profile != nullptr) {
                     graph_profile->finalize_calls.fetch_add(1, std::memory_order_relaxed);
                     graph_profile->finalize_us.fetch_add(
@@ -8141,6 +8170,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             } else {
                 try {
                     graph->exec_graph->update(model_sycl_graph);
+                    graph->exec_graph_topology = std::move(recorded_topology);
                     GGML_SYCL_DEBUG("[SYCL-GRAPH] update success\n");
                     if (graph_profile != nullptr) {
                         graph_profile->update_calls.fetch_add(1, std::memory_order_relaxed);
@@ -8148,12 +8178,14 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                             ggml_sycl_elapsed_us(finalize_update_start), std::memory_order_relaxed);
                     }
                 } catch (sycl::exception const & e) {
-                    // the executable graph cannot be updated due to violated constraints,
-                    // so finalize the recorded graph again
+                    // Runtime constraint rejection on an identical topology: re-finalize cleanly.
                     GGML_SYCL_DEBUG("[SYCL-GRAPH] Exception when updating graph, %s\n", e.what());
-                    auto exec_graph = model_sycl_graph.finalize({syclexp::property::graph::updatable{}});
+                    auto exec_graph = can_finalize_updatable ?
+                        model_sycl_graph.finalize({syclexp::property::graph::updatable{}}) :
+                        model_sycl_graph.finalize();
                     graph->exec_graph = std::make_unique<
                         syclexp::command_graph<syclexp::graph_state::executable>>(exec_graph);
+                    graph->exec_graph_topology = std::move(recorded_topology);
                     if (graph_profile != nullptr) {
                         graph_profile->update_calls.fetch_add(1, std::memory_order_relaxed);
                         graph_profile->update_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -8185,6 +8217,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             // resubmit; force a full re-record next time rather than retrying it as-is.
             graph->warmup_complete = false;
             graph->exec_graph.reset();
+            graph->exec_graph_topology = {};
             ggml_backend_sycl_record_failed_exception(dev_ctx, e);
             return GGML_STATUS_FAILED;
         }
