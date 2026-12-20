@@ -466,6 +466,63 @@ def _journalctl_since(since: str) -> str:
     return f"{amount} {singular if amount == 1 else plural} ago"
 
 
+_JOURNALCTL_UNAVAILABLE_RE = re.compile(
+    r"no journal files were found|"
+    r"not seeing messages from other users and the system|"
+    r"permission denied|"
+    r"insufficient permissions|"
+    r"access denied|"
+    r"failed to open|"
+    r"not running",
+    re.IGNORECASE,
+)
+
+
+def _journalctl_real_lines(stdout: str) -> list[str]:
+    """Return kernel log lines excluding blank lines and journalctl status headers."""
+    lines: list[str] = []
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("-- ") and line.endswith(" --"):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _journalctl_is_usable(proc: Any, runner=subprocess.run) -> tuple[bool, str]:
+    """Verify journalctl -k actually has readable kernel log coverage.
+
+    journalctl can exit 0 with 'No journal files were found.' on stderr and
+    '-- No entries --' on stdout when no journal is accessible; accepting that
+    would silently skip kernel fault gating. Reject access diagnostics on stderr
+    and, when the requested time window has no log lines, require a current-boot
+    probe (`journalctl -k -b -n 1 --no-pager`) to return at least one real entry.
+    """
+    stderr = (proc.stderr or "").strip()
+    if stderr and _JOURNALCTL_UNAVAILABLE_RE.search(stderr):
+        return False, f"journalctl: {stderr}"
+    if _journalctl_real_lines(proc.stdout or ""):
+        return True, ""
+    try:
+        probe = runner(
+            ["journalctl", "-k", "-b", "-n", "1", "--no-pager"],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+    except Exception as exc:
+        return False, f"journalctl probe failed: {exc}"
+    probe_err = (probe.stderr or "").strip()
+    if probe.returncode != 0:
+        detail = probe_err or (probe.stdout or "").strip() or f"exited {probe.returncode}"
+        return False, f"journalctl probe: {detail}"
+    if probe_err and _JOURNALCTL_UNAVAILABLE_RE.search(probe_err):
+        return False, f"journalctl probe: {probe_err}"
+    if not _journalctl_real_lines(probe.stdout or ""):
+        return False, "journalctl: no readable kernel journal entries available"
+    return True, ""
+
+
 def capture_dmesg(
     out_path: Path,
     since: str = "-1h",
@@ -474,7 +531,7 @@ def capture_dmesg(
     """Capture i915/xe reset, hang, timeout, or device-loss lines.
 
     Tries dmesg, sudo -n dmesg, and journalctl -k in order, failing closed
-    (-1) if all three sources are unavailable.
+    (-1) if all three sources are unavailable or lack readable kernel log coverage.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     commands = (
@@ -495,6 +552,12 @@ def capture_dmesg(
             proc = None
             continue
         if proc.returncode == 0:
+            if cmd[0] == "journalctl":
+                usable, reason = _journalctl_is_usable(proc, runner=runner)
+                if not usable:
+                    last_error = reason
+                    proc = None
+                    continue
             break
         err = (proc.stderr or proc.stdout or f"{cmd[0]} exited {proc.returncode}").strip()
         last_error = f"{cmd[0]}: {err}"
@@ -1398,7 +1461,7 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
             "repository_commit": head,
             "driver": driver,
             "model": str(model),
-            "model_sha256": provenance.get("model_sha256"),
+            "model_sha256": provenance.get("model_sha256") or provenance.get("model_identity", {}).get("sha256"),
             "sha256": provenance.get("sha256", {}),
         },
         "cells": cells,

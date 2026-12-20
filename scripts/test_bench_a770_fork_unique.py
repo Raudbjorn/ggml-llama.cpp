@@ -1194,6 +1194,74 @@ class ProductCampaignTests(unittest.TestCase):
             self.assertEqual(count, -1)
             self.assertIn("journalctl denied", out_path.read_text(encoding="utf-8"))
 
+    def test_capture_dmesg_rejects_missing_journal_files_on_zero_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dmesg.txt"
+
+            def fake_runner(cmd, **kwargs):
+                del kwargs
+                if cmd[0] in ("dmesg", "sudo"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+                return subprocess.CompletedProcess(
+                    cmd, 0, "-- No entries --\n", "No journal files were found.\n"
+                )
+
+            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
+            self.assertEqual(count, -1)
+            self.assertIn("No journal files were found.", out_path.read_text(encoding="utf-8"))
+
+    def test_capture_dmesg_rejects_unprivileged_journal_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dmesg.txt"
+
+            def fake_runner(cmd, **kwargs):
+                del kwargs
+                if cmd[0] in ("dmesg", "sudo"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "Dec 20 12:00:00 host kernel: user-only line\n",
+                    "Hint: You are currently not seeing messages from other users and the system.\n",
+                )
+
+            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
+            self.assertEqual(count, -1)
+            self.assertIn("not seeing messages", out_path.read_text(encoding="utf-8"))
+
+    def test_capture_dmesg_probes_boot_journal_when_window_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dmesg.txt"
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner_no_boot_entries(cmd, **kwargs):
+                del kwargs
+                seen_cmds.append(list(cmd))
+                if cmd[0] in ("dmesg", "sudo"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+                return subprocess.CompletedProcess(cmd, 0, "-- No entries --\n", "")
+
+            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner_no_boot_entries)
+            self.assertEqual(count, -1)
+            self.assertIn(["journalctl", "-k", "-b", "-n", "1", "--no-pager"], seen_cmds)
+            self.assertIn("no readable kernel journal entries", out_path.read_text(encoding="utf-8"))
+
+            def fake_runner_quiet_window_with_boot_coverage(cmd, **kwargs):
+                del kwargs
+                if cmd[0] in ("dmesg", "sudo"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
+                if "-b" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "Dec 20 01:00:00 host kernel: Linux version 7.3\n", ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "-- No entries --\n", "")
+
+            count_ok = HARNESS.capture_dmesg(
+                out_path, since="-1h", runner=fake_runner_quiet_window_with_boot_coverage
+            )
+            self.assertEqual(count_ok, 0)
+            self.assertEqual(out_path.read_text(encoding="utf-8"), "")
+
     def test_collect_product_provenance_records_sha256_driver_and_model_identity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

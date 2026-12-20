@@ -53,7 +53,7 @@ std::string fmt(const char * format, ...) {
         return {};
     }
     std::string out(static_cast<size_t>(n) + 1, '\0');
-    std::vsnprintf(out.data(), out.size(), format, ap);
+    std::vsnprintf(&out[0], out.size(), format, ap);
     va_end(ap);
     out.resize(static_cast<size_t>(n));
     return out;
