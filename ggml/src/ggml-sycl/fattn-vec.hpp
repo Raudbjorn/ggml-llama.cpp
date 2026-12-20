@@ -140,10 +140,11 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
     constexpr int nthreads_KQ = (type_K == GGML_TYPE_F16) ? 128 / cpy_nb : nthreads_KQ_q;
 #ifdef GGML_SYCL_F16
-    // F16 KQ buffer halves SLM -- turbo_V_div=8 (nthreads_V=2) fits for all D.
+    // F16 KQ buffer: turbo_V_div=8 (nthreads_V=2); the warp-chunked combine below keeps SLM
+    // inside the 64 KB work-group limit at every D.
     constexpr int turbo_V_div = 8;
 #else
-    // Float KQ buffer: D>256 needs turbo_V_div=4 (nthreads_V=4) to stay under 128KB SLM.
+    // Float KQ buffer: D>256 uses turbo_V_div=4 (nthreads_V=4) to bound the combine size.
     constexpr int turbo_V_div = (D > 256) ? 4 : 8;
 #endif
     constexpr int nthreads_V  = V_is_unquantized
@@ -203,9 +204,10 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     __builtin_assume(tid < nthreads);
 
     constexpr int ne_KQ      = ncols*D;
-    // Stage combine partials in warp chunks so work-group SLM fits comfortably in 64 KB
-    // on Xe-HPG/DG2 even for Turbo V at D=256/512 (V_cols_per_iter=8). Non-turbo shapes
-    // fit within 16 KB and keep combine_warp_chunk == nwarps (zero extra barriers).
+    // Stage combine partials in warp chunks of at most 16 KB so work-group SLM fits in 64 KB
+    // on Xe-HPG/DG2 even for Turbo V at D=256/512 (V_cols_per_iter=8). Shapes whose full
+    // combine fits in 16 KB (F16 builds at 128 threads) keep combine_warp_chunk == nwarps and
+    // add no barriers; F32 builds at D=512 and 256-thread launches take more than one pass.
     constexpr int max_combine_bytes      = 16384;
     constexpr int bytes_per_warp_combine = V_cols_per_iter * D * (int) sizeof(v_type);
     constexpr int combine_warp_chunk     = (bytes_per_warp_combine > 0 && nwarps * bytes_per_warp_combine > max_combine_bytes)
@@ -680,10 +682,15 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                 for (int ia = 0; ia < n_acc; ++ia) {
                     const int i0 = ia * nthreads;
                     if (i0 + tid < D) {
-                        for (int w = 0; w < w_chunk; ++w) {
+                        // constexpr bound keeps the loop unrollable; the guard folds away when
+                        // combine_warp_chunk == nwarps
 #pragma unroll
-                            for (int v = 0; v < V_cols_per_iter; ++v) {
-                                dst_acc[ia] += float(KQ[w*V_cols_per_iter*D + v*D + i0 + tid]);
+                        for (int w = 0; w < combine_warp_chunk; ++w) {
+                            if (w < w_chunk) {
+#pragma unroll
+                                for (int v = 0; v < V_cols_per_iter; ++v) {
+                                    dst_acc[ia] += float(KQ[w*V_cols_per_iter*D + v*D + i0 + tid]);
+                                }
                             }
                         }
                     }
