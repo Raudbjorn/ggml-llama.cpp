@@ -987,6 +987,8 @@ static void ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_conte
 static void ggml_backend_sycl_record_failed_exception(ggml_backend_sycl_device_context * dev_ctx, const sycl::exception & exc);
 static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc);
 
+static thread_local int g_sycl_attributed_failed_device = -1;
+
 static void ggml_backend_sycl_record_buffer_exception(ggml_backend_buffer_t buffer, int device, const sycl::exception & exc) {
     auto * dev_ctx = ggml_backend_sycl_device_context_from_buffer(buffer);
     if (dev_ctx == nullptr) {
@@ -4213,6 +4215,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
             } catch (sycl::exception const & exc) {
                 if (i != ctx.device) {
                     ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+                    g_sycl_attributed_failed_device = i;
                 }
                 throw;
             }
@@ -7464,7 +7467,15 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
         } catch (sycl::exception const & e) {
             GGML_LOG_ERROR("%s: SYCL op failed on %s (%s): %s\n",
                            __func__, node->name, ggml_op_name(node->op), e.what());
-            ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+            const int attributed_dev = std::exchange(g_sycl_attributed_failed_device, -1);
+            if (attributed_dev >= 0 && dev_ctx != nullptr && attributed_dev != dev_ctx->device) {
+                // Secondary device already latched; record status on primary dev_ctx without mis-marking primary device lost.
+                dev_ctx->pending_status.store(GGML_STATUS_FAILED);
+                dev_ctx->pending_cause.store(ggml_backend_sycl_classify_exception(e));
+                dev_ctx->pending_raw_code.store(e.code().value());
+            } else {
+                ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+            }
             return GGML_STATUS_FAILED;
         }
     }

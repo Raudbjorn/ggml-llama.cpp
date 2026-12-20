@@ -391,15 +391,16 @@ def lookup_package_owners(paths: list[str]) -> dict[str, str]:
         return owners
 
     if shutil.which("dpkg-query"):
-        res = _run_cmd(["dpkg-query", "-S", *unique], timeout_s=30)
         pkg_for_path: dict[str, str] = {}
         pkgs: set[str] = set()
-        for line in res["stdout"].splitlines():
-            if ": " in line:
-                pkg_part, path_part = line.split(": ", 1)
-                pkg_name = pkg_part.split(",", 1)[0].strip()
-                pkg_for_path[path_part.strip()] = pkg_name
-                pkgs.add(pkg_name)
+        for p in unique:
+            res = _run_cmd(["dpkg-query", "-S", p], timeout_s=5)
+            for line in res["stdout"].splitlines():
+                if ": " in line:
+                    pkg_part, path_part = line.split(": ", 1)
+                    pkg_name = pkg_part.split(",", 1)[0].strip()
+                    pkg_for_path[path_part.strip()] = pkg_name
+                    pkgs.add(pkg_name)
         pkg_vers: dict[str, str] = {}
         if pkgs:
             vres = _run_cmd(
@@ -1632,6 +1633,8 @@ def diff_sboms(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     for bdf in sorted(set(a_gpus) | set(b_gpus)):
         ag = a_gpus.get(bdf) or {}
         bg = b_gpus.get(bdf) or {}
+        add("CRITICAL", "gpu", f"{bdf}.vendor", ag.get("vendor"), bg.get("vendor"))
+        add("CRITICAL", "gpu", f"{bdf}.device", ag.get("device"), bg.get("device"))
         add("CRITICAL", "gpu", f"{bdf}.driver", ag.get("driver"), bg.get("driver"))
         add("CRITICAL", "gpu", f"{bdf}.ccs_mode",
             (ag.get("sysfs") or {}).get("tile0/gt0/ccs_mode"),
@@ -1748,7 +1751,12 @@ def _run_wrapped_command(
     before_lines = _collect_kernel_gpu_logs().splitlines()
     t0 = time.monotonic()
     started = _utc_now_iso()
-    proc = subprocess.run(argv, check=False)
+    try:
+        proc = subprocess.run(argv, check=False)
+        returncode = proc.returncode
+    except FileNotFoundError:
+        sys.stderr.write(f"error: command not found: {argv[0]}\n")
+        returncode = 127
     elapsed_s = round(time.monotonic() - t0, 3)
     finished = _utc_now_iso()
     after_lines = _collect_kernel_gpu_logs().splitlines()
@@ -1760,11 +1768,11 @@ def _run_wrapped_command(
         "started_at_utc": started,
         "finished_at_utc": finished,
         "elapsed_s": elapsed_s,
-        "returncode": proc.returncode,
+        "returncode": returncode,
         "new_gpu_fault_lines": len(new_faults),
         "new_gpu_faults": new_faults[:20],
     }
-    return proc.returncode
+    return returncode
 
 
 def main(argv: list[str] | None = None) -> int:

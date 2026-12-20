@@ -301,8 +301,8 @@ file(GENERATE
     CONTENT "{\n  \"source_sha\": \"${LLAMA_BUILD_COMMIT_FULL}\",\n  \"build_mode\": \"${LLAMA_SYCL_BUILD_MODE}\",\n  \"sycl_device_arch\": \"${GGML_SYCL_DEVICE_ARCH}\",\n  \"sycl_xmx_gather_requested\": \"${GGML_SYCL_XMX_GATHER}\",\n  \"sycl_xmx_gather_effective\": \"${GGML_SYCL_XMX_GATHER_EFFECTIVE}\"\n}\n"
 )
 
-function(llama_sbom_json_escape out_var raw_val)
-    set(_val "${raw_val}")
+function(llama_sbom_json_escape out_var raw_val_var)
+    set(_val "${${raw_val_var}}")
     string(ASCII 8 _ch_bs)
     string(ASCII 12 _ch_ff)
     string(REPLACE "\\" "\\\\" _val "${_val}")
@@ -376,7 +376,7 @@ set(_sbom_fields
     "GGML_CPU_REPACK"
 )
 foreach(_sbom_k IN LISTS _sbom_fields)
-    llama_sbom_json_escape("_SBOM_ESC_${_sbom_k}" "${${_sbom_k}}")
+    llama_sbom_json_escape("_SBOM_ESC_${_sbom_k}" "${_sbom_k}")
 endforeach()
 
 file(GENERATE

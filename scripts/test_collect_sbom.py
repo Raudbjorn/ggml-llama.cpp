@@ -425,6 +425,33 @@ class CollectSbomTest(unittest.TestCase):
         rc_missing_dest = SBOM.main(["--no-runtime-probe", "--", sys.executable, "-c", "print('nope')"])
         self.assertEqual(rc_missing_dest, 2)
 
+        # GPU hardware device ID change at same PCI BDF must be CRITICAL
+        base_gpu = {
+            "source": {"commit": "1", "dirty": False},
+            "compile": {},
+            "toolchain": {"tools": {}},
+            "driver_and_hardware": {
+                "kernel_release": "7.3",
+                "firmware": {},
+                "gpus": [{"bdf": "0000:03:00.0", "vendor": "0x8086", "device": "0x56a0", "driver": "xe", "sysfs": {}}],
+            },
+            "runtime_libraries": [],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand_gpu = json.loads(json.dumps(base_gpu))
+        cand_gpu["driver_and_hardware"]["gpus"][0]["device"] = "0x56a1"
+        gpu_diff = SBOM.diff_sboms(base_gpu, cand_gpu)
+        self.assertGreaterEqual(gpu_diff["critical_count"], 1)
+        self.assertIn(("CRITICAL", "gpu", "0000:03:00.0.device"), {(c["severity"], c["section"], c["key"]) for c in gpu_diff["changes"]})
+
+        # Missing wrapped command returns 127 cleanly instead of crashing
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "missing_cmd.json"
+            rc_127 = SBOM.main(["--no-runtime-probe", "--format", "json", "--output", str(out_json), "--", "nonexistent_cmd_xyz_12345"])
+            self.assertEqual(rc_127, 127)
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["command"]["returncode"], 127)
+
 
 if __name__ == "__main__":
     unittest.main()

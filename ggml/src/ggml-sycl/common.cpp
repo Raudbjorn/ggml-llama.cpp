@@ -222,8 +222,7 @@ void * ggml_sycl_malloc_device(size_t size, sycl::queue &q, ggml_sycl_mem_type t
     return ptr;
 }
 
-void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
-    if (!ptr) return;
+static int ggml_sycl_dev_alloc_untrack(void * ptr) {
     int alloc_device = -1;
     {
         std::lock_guard<std::mutex> lock(g_ggml_sycl_dev_alloc_mutex);
@@ -238,6 +237,12 @@ void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
         }
     }
     ggml_sycl_memtrace_del(ptr);
+    return alloc_device;
+}
+
+void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
+    if (!ptr) return;
+    const int alloc_device = ggml_sycl_dev_alloc_untrack(ptr);
     // Guardrail A: avoid blocking/crashing inside zeMemFree/sycl::free on a lost device.
     if (alloc_device >= 0 && ggml_sycl_device_is_lost(alloc_device)) {
         return;
@@ -275,10 +280,14 @@ void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> str
             if (!dev_lost) {
                 try {
                     ggml_sycl_set_device(i);
+                    streams[i]->wait();
                     ggml_sycl_free_device(extra->data_device[i], *(streams[i]));
                 } catch (sycl::exception const& exc) {
                     GGML_LOG_ERROR("%s: SYCL free extra data_device failed: %s\n", __func__, exc.what());
                 }
+            } else {
+                // Keep allocation accounting clean without touching the lost device.
+                ggml_sycl_dev_alloc_untrack(extra->data_device[i]);
             }
             extra->data_device[i] = nullptr;
         }
