@@ -573,7 +573,9 @@ static bool ggml_sycl_fattn_kv_type_supported(ggml_type type) {
     }
 }
 
-static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+// allow_onednn = false picks the native kernel that recovers a declined or failed oneDNN SDPA.
+static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst,
+                                                         bool allow_onednn = true) {
 #ifndef SYCL_FLASH_ATTN
     GGML_UNUSED(dst);
     return BEST_FATTN_KERNEL_NONE;
@@ -629,12 +631,19 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
             (d != 128 && d != 256 && d != 512)) {
             return BEST_FATTN_KERNEL_NONE;
         }
-        if (getenv("GGML_SYCL_FA_XMX") && xmx_features_ok && K->type == V->type && d <= 256) {
-            return BEST_FATTN_KERNEL_XMX;
-        }
+        const bool xmx_ok = getenv("GGML_SYCL_FA_XMX") && xmx_features_ok && K->type == V->type && d <= 256;
         // VEC reads a whole work-group of K/V rows per iteration, without a checked tail.
         const int nthreads = d == 512 ? 128 : ggml_sycl_fattn_vec_get_nthreads_device(ggml_sycl_info().devices[device].hw_info.arch);
-        return K->ne[1] % nthreads == 0 ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+        const bool vec_ok = K->ne[1] % nthreads == 0;
+        // oneDNN only where XMX or VEC can take over if the partition is declined or execute throws.
+        if (allow_onednn && (xmx_ok || vec_ok) && Q->ne[1] >= 32 &&
+            !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+            return BEST_FATTN_KERNEL_ONEDNN;
+        }
+        if (xmx_ok) {
+            return BEST_FATTN_KERNEL_XMX;
+        }
+        return vec_ok ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
 #endif
     }
 
@@ -658,6 +667,14 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         V->ne[0] == 512 && gqa_ratio == 20 &&
         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
+    // Prefer fused oneDNN SDPA over oneMKL FA when supported: oneDNN runs systolic SDPA
+    // in a single fused partition (up to 1.96x faster than parallel MKL FA on Arc A770).
+    // MKL FA remains the fallback for unsupported shapes (e.g. MLA 576/512) or GGML_SYCL_FA_ONEDNN=0.
+    if (allow_onednn && Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
+        ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+        return BEST_FATTN_KERNEL_ONEDNN;
+    }
+
     if (g_ggml_sycl_enable_mkl_fa == 1 && kv_types_ok && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
@@ -680,11 +697,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         if (kv_strides_ok) {
             return BEST_FATTN_KERNEL_MKL;
         }
-    }
-
-    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
-        ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
-        return BEST_FATTN_KERNEL_ONEDNN;
     }
     if (!kv_types_ok) {
         return BEST_FATTN_KERNEL_NONE;
@@ -805,13 +817,15 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     if (can_use_vector_kernel) {
         if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
             if (Q->ne[1] == 1) {
-                // BMG, D=256: single-query decode runs materially faster on the vector
-                // kernel than on the GQA-optimized tile config (832 vs 1150 us at
-                // kv=65536, GQA4, B70-measured; +4..+18% end-to-end tg at 8k..64k
-                // context on spark2_5/qwen35 D=256 models). Other archs and head sizes
-                // keep the tile dispatcher's original preference.
-                const bool vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
-                                         arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
+                // BMG (D=256) and Alchemist (D=128, 256): single-query f16 decode runs
+                // substantially faster on VEC than on GQA-optimized TILE (+37%..+40% on A770).
+                const bool bmg_vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
+                                             arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
+                const bool acm_vec_decode = (arch == gpu_arch::intel_gpu_acm_g10 ||
+                                             arch == gpu_arch::intel_gpu_acm_g11 ||
+                                             arch == gpu_arch::intel_gpu_acm_g12) &&
+                                            (Q->ne[0] == 128 || Q->ne[0] == 256);
+                const bool vec_decode = bmg_vec_decode || acm_vec_decode;
                 if (vec_decode || !gqa_opt_applies) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
@@ -832,6 +846,45 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 bool ggml_backend_sycl_flash_attn_ext_uses_mkl(int device, const ggml_tensor * op) {
     return op && op->op == GGML_OP_FLASH_ATTN_EXT &&
         ggml_sycl_get_best_fattn_kernel(device, op) == BEST_FATTN_KERNEL_MKL;
+}
+
+static void ggml_sycl_fattn_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst, best_fattn_kernel route) {
+    switch (route) {
+        case BEST_FATTN_KERNEL_NONE:
+            GGML_ABORT("Not support Flash-Attention");
+        case BEST_FATTN_KERNEL_ONEDNN:
+            // guarded: ggml_sycl_flash_attn_ext_onednn() is only defined under GGML_SYCL_DNNL;
+            // the reference must be compiled out here or the GGML_SYCL_DNNL=0 build fails to link.
+#if GGML_SYCL_DNNL
+            ggml_sycl_flash_attn_ext_onednn(ctx, dst);
+#endif
+            break;
+        case BEST_FATTN_KERNEL_TILE:
+            ggml_sycl_flash_attn_ext_tile(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_VEC:
+            ggml_sycl_flash_attn_ext_vec(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_DPAS:
+            ggml_sycl_flash_attn_ext_dpas(ctx, dst);
+            break;
+        case BEST_FATTN_KERNEL_XMX:
+#if GGML_SYCL_FA_XMX_BUILD
+            ggml_sycl_flash_attn_ext_xmx(ctx, dst);
+#else
+            GGML_ABORT("sub-group 8 XMX flash attention not compiled");
+#endif
+            break;
+        case BEST_FATTN_KERNEL_MKL:
+            ggml_sycl_flash_attn_ext_mkl(ctx, dst);
+            break;
+    }
+}
+
+void ggml_sycl_flash_attn_ext_onednn_fallback(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const best_fattn_kernel route = ggml_sycl_get_best_fattn_kernel(ctx.device, dst, /*allow_onednn=*/false);
+    // TILE when no native route exists: the behaviour before the router chose the fallback
+    ggml_sycl_fattn_run(ctx, dst, route == BEST_FATTN_KERNEL_NONE ? BEST_FATTN_KERNEL_TILE : route);
 }
 
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -889,36 +942,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 (long long)V_dbg->ne[1]);
     }
 
-    switch (route) {
-        case BEST_FATTN_KERNEL_NONE:
-            GGML_ABORT("Not support Flash-Attention");
-        case BEST_FATTN_KERNEL_ONEDNN:
-            // guarded: ggml_sycl_flash_attn_ext_onednn() is only defined under GGML_SYCL_DNNL;
-            // the reference must be compiled out here or the GGML_SYCL_DNNL=0 build fails to link.
-#if GGML_SYCL_DNNL
-            ggml_sycl_flash_attn_ext_onednn(ctx, dst);
-#endif
-            break;
-        case BEST_FATTN_KERNEL_TILE:
-            ggml_sycl_flash_attn_ext_tile(ctx, dst);
-            break;
-        case BEST_FATTN_KERNEL_VEC:
-            ggml_sycl_flash_attn_ext_vec(ctx, dst);
-            break;
-        case BEST_FATTN_KERNEL_DPAS:
-            ggml_sycl_flash_attn_ext_dpas(ctx, dst);
-            break;
-        case BEST_FATTN_KERNEL_XMX:
-#if GGML_SYCL_FA_XMX_BUILD
-            ggml_sycl_flash_attn_ext_xmx(ctx, dst);
-#else
-            GGML_ABORT("sub-group 8 XMX flash attention not compiled");
-#endif
-            break;
-        case BEST_FATTN_KERNEL_MKL:
-            ggml_sycl_flash_attn_ext_mkl(ctx, dst);
-            break;
-    }
+    ggml_sycl_fattn_run(ctx, dst, route);
 
     // --- Output fingerprint (GGML_SYCL_MKL_FA_DIAG=1) ---
     // Copy first 64 float output values to host for fingerprinting.
