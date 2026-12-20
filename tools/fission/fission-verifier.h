@@ -109,12 +109,18 @@ inline std::string pick_primary_code_block(const std::string & text) {
         }
         return best->code;
     }
-    // Fallback: if the model emitted raw source without markdown fences.
-    const size_t inc = text.find("#include");
-    if (inc != std::string::npos) {
-        return text.substr(inc);
+    // Fallback: if the model emitted raw source without markdown fences,
+    // preserve the complete trimmed text so unfenced C++17 (including leading
+    // #define directives or main() without #include) can be compiled.
+    size_t b = 0;
+    while (b < text.size() && std::isspace(static_cast<unsigned char>(text[b]))) {
+        ++b;
     }
-    return "";
+    size_t e = text.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(text[e - 1]))) {
+        --e;
+    }
+    return text.substr(b, e - b);
 }
 
 inline std::string shell_single_quote(const std::string & s) {
@@ -167,8 +173,117 @@ inline std::string path_basename(const std::string & path) {
     return (slash == std::string::npos) ? path : path.substr(slash + 1);
 }
 
-// Returns true when verify_cmd is a simple command invoking scripts/fission-verify.sh
-// or bwrap without shell chaining, redirection, or command substitution.
+inline bool has_parent_dir_segment(const std::string & path) {
+    size_t start = 0;
+    while (start <= path.size()) {
+        const size_t slash = path.find('/', start);
+        const std::string seg = (slash == std::string::npos)
+            ? path.substr(start)
+            : path.substr(start, slash - start);
+        if (seg == "..") {
+            return true;
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+    return false;
+}
+
+inline bool is_bundled_verify_script_path(const std::string & path) {
+    if (path.empty() || has_parent_dir_segment(path)) {
+        return false;
+    }
+    static const std::string suffix = "/scripts/fission-verify.sh";
+    const bool path_matches =
+        path == "scripts/fission-verify.sh" ||
+        path == "./scripts/fission-verify.sh" ||
+        (path.size() >= suffix.size() &&
+         path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0);
+    if (!path_matches) {
+        return false;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    char resolved_buf[4096];
+    if (realpath(path.c_str(), resolved_buf) != nullptr) {
+        const std::string resolved(resolved_buf);
+        if (resolved.size() < suffix.size() ||
+            resolved.compare(resolved.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            return false;
+        }
+        std::ifstream ifs(resolved);
+        if (!ifs) {
+            return false;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string body = oss.str();
+        if (body.find("bwrap") == std::string::npos ||
+            body.find("--unshare-all") == std::string::npos) {
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+inline bool is_root_path_arg(const std::string & p) {
+    if (p.empty()) {
+        return false;
+    }
+    for (char c : p) {
+        if (c != '/') {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_hardened_bwrap_args(const std::vector<std::string> & tokens, size_t bwrap_idx) {
+    bool has_unshare_all = false;
+    bool has_die_with_parent = false;
+    for (size_t i = bwrap_idx + 1; i < tokens.size(); ++i) {
+        const std::string & tok = tokens[i];
+        if (tok == "--") {
+            break;
+        }
+        if (tok == "--unshare-all") {
+            has_unshare_all = true;
+        } else if (tok == "--die-with-parent") {
+            has_die_with_parent = true;
+        } else if (tok == "--share-net") {
+            return false;
+        } else if (tok == "--bind" || tok == "--bind-try" ||
+                   tok == "--dev-bind" || tok == "--dev-bind-try") {
+            if (i + 2 >= tokens.size()) {
+                return false;
+            }
+            if (is_root_path_arg(tokens[i + 1]) || is_root_path_arg(tokens[i + 2])) {
+                return false;
+            }
+            i += 2;
+        } else if (tok == "--ro-bind" || tok == "--ro-bind-try" ||
+                   tok == "--symlink" || tok == "--setenv") {
+            if (i + 2 >= tokens.size()) {
+                return false;
+            }
+            i += 2;
+        } else if (tok == "--chdir" || tok == "--tmpfs" || tok == "--proc" ||
+                   tok == "--dev" || tok == "--dir" || tok == "--remount-ro" ||
+                   tok == "--size" || tok == "--unsetenv" || tok == "--hostname") {
+            if (i + 1 >= tokens.size()) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    return has_unshare_all && has_die_with_parent;
+}
+
+// Returns true when verify_cmd is a simple command invoking the bundled
+// scripts/fission-verify.sh wrapper or a hardened bwrap command without shell
+// chaining, redirection, or command substitution.
 inline bool is_sandboxed_verify_cmd(const std::string & verify_cmd) {
     std::vector<std::string> tokens;
     std::string cur;
@@ -232,9 +347,11 @@ inline bool is_sandboxed_verify_cmd(const std::string & verify_cmd) {
             ++idx;
         }
     }
+    bool via_shell = false;
     if (idx < tokens.size()) {
         const std::string base = path_basename(tokens[idx]);
         if (base == "bash" || base == "sh") {
+            via_shell = true;
             ++idx;
             if (idx < tokens.size() && tokens[idx] == "--") {
                 ++idx;
@@ -247,8 +364,13 @@ inline bool is_sandboxed_verify_cmd(const std::string & verify_cmd) {
     if (idx >= tokens.size()) {
         return false;
     }
-    const std::string cmd_base = path_basename(tokens[idx]);
-    return cmd_base == "fission-verify.sh" || cmd_base == "bwrap";
+    if (is_bundled_verify_script_path(tokens[idx])) {
+        return true;
+    }
+    if (!via_shell && path_basename(tokens[idx]) == "bwrap") {
+        return is_hardened_bwrap_args(tokens, idx);
+    }
+    return false;
 }
 
 inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, const std::string & candidate_text, int timeout_sec = 90) {

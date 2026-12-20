@@ -68,6 +68,9 @@ done
 work="$(mktemp -d "${TMPDIR:-/tmp}/fission-verify.XXXXXX")"
 cleanup() {
     if [[ -n "${work:-}" && -d "$work" ]]; then
+        # Restore owner permissions on candidate-created directories without
+        # following symlinks so chmod 000 cannot defeat cleanup.
+        find "$work" -type d -exec chmod u+rwx -- {} + 2>/dev/null || true
         rm -rf -- "$work"
     fi
 }
@@ -84,7 +87,12 @@ bwrap_args=(
 
 for p in /bin /sbin /lib /lib64; do
     if [[ -L "$p" ]]; then
-        bwrap_args+=(--symlink "$(readlink "$p")" "$p")
+        target="$(readlink -- "$p" || true)"
+        if [[ -z "$target" ]]; then
+            echo "fission-verify: failed to read symlink target for $p" >&2
+            exit 1
+        fi
+        bwrap_args+=(--symlink "$target" "$p")
     elif [[ -d "$p" ]]; then
         bwrap_args+=(--ro-bind "$p" "$p")
     fi
@@ -110,9 +118,11 @@ bwrap_args+=(
     --setenv TMPDIR /tmp
 )
 
-# Compile inside the sandbox so #include / #embed cannot read host files.
+# Compile inside the sandbox so #include / #embed cannot read host files and
+# compiler resource consumption is bounded by the same memory/file-size caps.
 timeout --kill-after=5 "$compile_timeout" \
     bwrap "${bwrap_args[@]}" \
+    -- prlimit --as="$mem_bytes" --fsize="$fsize_bytes" \
     -- g++ -std=c++17 -O2 -Wall -Wextra -o /work/cand /work/cand.cpp
 
 # Execute inside the sandbox with 2 GiB virtual memory cap and 10 s wall cap.

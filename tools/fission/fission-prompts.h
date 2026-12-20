@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstddef>
 #include <sstream>
 #include <string>
@@ -199,7 +200,11 @@ inline std::pair<std::string, bool> truncate_sentence_boundary(const std::string
     if (clean_content.size() <= cap) {
         return { clean_content, false };
     }
-    const std::string prefix = clean_content.substr(0, cap);
+    size_t safe_cap = cap;
+    while (safe_cap > 0 && (static_cast<unsigned char>(clean_content[safe_cap]) & 0xC0) == 0x80) {
+        --safe_cap;
+    }
+    const std::string prefix = clean_content.substr(0, safe_cap);
     size_t boundary = 0;
     for (size_t idx = prefix.size(); idx > 0; --idx) {
         const char ch = prefix[idx - 1];
@@ -422,14 +427,23 @@ inline std::string build_code_repair_prompt(
 }
 
 inline int parse_rank_choice(const std::string & text, int candidate_count) {
+    if (candidate_count < 1) {
+        return 0;
+    }
     for (size_t i = 0; i < text.size(); ++i) {
         if (std::isdigit(static_cast<unsigned char>(text[i]))) {
             int val = 0;
+            bool overflow = false;
             while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
-                val = val * 10 + (text[i] - '0');
+                const int digit = text[i] - '0';
+                if (val > (INT_MAX - digit) / 10) {
+                    overflow = true;
+                } else {
+                    val = val * 10 + digit;
+                }
                 ++i;
             }
-            if (val >= 1 && val <= candidate_count) {
+            if (!overflow && val >= 1 && val <= candidate_count) {
                 return val - 1;
             }
         }

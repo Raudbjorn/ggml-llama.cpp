@@ -89,11 +89,18 @@ int run_self_tests() {
     ok &= assert_eq(th, "internal reasoning", "split_think_trace.think");
     ok &= assert_eq(fission::trim_whitespace(vis), "Final answer.", "split_think_trace.visible");
 
-    // 4. Sentence-boundary truncation
+    // 4. Sentence-boundary and UTF-8 safe truncation
     auto [tr, was_tr] = fission::truncate_sentence_boundary("First sentence. Second sentence is longer.", 22);
     ok &= assert_eq(tr, "First sentence.", "truncate_sentence_boundary.text");
     if (!was_tr) {
         std::cerr << "FAIL truncate_sentence_boundary.flag\n";
+        ok = false;
+    }
+    const std::string utf8_s = std::string("ab") + "\xE4\xB8\xAD\xE6\x96\x87";
+    auto [tr_u8, was_tr_u8] = fission::truncate_sentence_boundary(utf8_s, 4);
+    ok &= assert_eq(tr_u8, "ab", "truncate_sentence_boundary.utf8");
+    if (!was_tr_u8) {
+        std::cerr << "FAIL truncate_sentence_boundary.utf8_flag\n";
         ok = false;
     }
 
@@ -108,13 +115,19 @@ int run_self_tests() {
         ok = false;
     }
 
-    // 6. Code block extraction (prefers C/C++ block over larger non-C++ block)
+    // 6. Code block extraction (prefers C/C++ block over larger non-C++ block;
+    //    preserves raw unfenced C++ without requiring #include)
     const std::string md = "Intro\n```bash\necho hi this is a much longer shell snippet for building and running\n```\nMain:\n```cpp\nint main() {\n    return 0;\n}\n```\n";
     ok &= assert_eq(fission::pick_primary_code_block(md), "int main() {\n    return 0;\n}\n", "pick_primary_code_block");
+    ok &= assert_eq(fission::pick_primary_code_block("  int main() { return 0; }\n"), "int main() { return 0; }", "pick_primary_code_block.raw");
 
-    // 7. Rank parser
+    // 7. Rank parser (including overflow resilience)
     if (fission::parse_rank_choice("Candidate 3 is best", 4) != 2) {
         std::cerr << "FAIL parse_rank_choice\n";
+        ok = false;
+    }
+    if (fission::parse_rank_choice("999999999999999999999999999999 then 2", 4) != 1) {
+        std::cerr << "FAIL parse_rank_choice.overflow\n";
         ok = false;
     }
 
@@ -131,7 +144,13 @@ int run_self_tests() {
     assert_sandbox("bash scripts/fission-verify.sh {file}", true);
     assert_sandbox("FISSION_VERIFY_RUN_TIMEOUT=5 scripts/fission-verify.sh {file}", true);
     assert_sandbox("env FISSION_VERIFY_RUN_TIMEOUT=5 scripts/fission-verify.sh {file}", true);
-    assert_sandbox("bwrap --unshare-all -- /bin/true {file}", true);
+    assert_sandbox("bwrap --unshare-all --die-with-parent --ro-bind /usr /usr -- /bin/true {file}", true);
+    assert_sandbox("bwrap --bind / / -- bash -c 'g++ {file}'", false);
+    assert_sandbox("bwrap --unshare-all --die-with-parent --share-net -- /bin/true {file}", false);
+    assert_sandbox("bwrap --unshare-all --die-with-parent --bind / / -- /bin/true {file}", false);
+    assert_sandbox("/tmp/fission-verify.sh {file}", false);
+    assert_sandbox("bash /tmp/malicious_script.sh {file}", false);
+    assert_sandbox("scripts/../tmp/scripts/fission-verify.sh {file}", false);
     assert_sandbox("g++ -std=c++17 {file} -o /tmp/out && /tmp/out", false);
     assert_sandbox("scripts/fission-verify.sh {file} && echo escaped", false);
     assert_sandbox("echo bwrap; g++ {file}", false);
@@ -183,6 +202,20 @@ int main(int argc, char ** argv) {
             }
             return argv[++i];
         };
+        auto parse_int_arg = [&](const char * flag) -> int {
+            const std::string raw = need_val(flag);
+            try {
+                size_t pos = 0;
+                const int val = std::stoi(raw, &pos);
+                if (pos != raw.size()) {
+                    throw std::invalid_argument("trailing characters");
+                }
+                return val;
+            } catch (const std::exception &) {
+                std::cerr << "Invalid integer value for " << flag << ": " << raw << "\n";
+                std::exit(2);
+            }
+        };
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -195,17 +228,17 @@ int main(int argc, char ** argv) {
         } else if (arg == "--strategy") {
             cfg.strategy = need_val("--strategy");
         } else if (arg == "--samples") {
-            cfg.samples = std::max(1, std::min(5, std::stoi(need_val("--samples"))));
+            cfg.samples = std::max(1, std::min(5, parse_int_arg("--samples")));
         } else if (arg == "--concurrency") {
-            cfg.concurrency = std::max(1, std::min(5, std::stoi(need_val("--concurrency"))));
+            cfg.concurrency = std::max(1, std::min(5, parse_int_arg("--concurrency")));
         } else if (arg == "--rounds") {
-            cfg.rounds = std::max(1, std::min(3, std::stoi(need_val("--rounds"))));
+            cfg.rounds = std::max(1, std::min(3, parse_int_arg("--rounds")));
         } else if (arg == "--max-tokens") {
-            cfg.max_tokens = std::max(32, std::stoi(need_val("--max-tokens")));
+            cfg.max_tokens = std::max(32, parse_int_arg("--max-tokens"));
         } else if (arg == "--verify-cmd") {
             cfg.verify_cmd = need_val("--verify-cmd");
         } else if (arg == "--verify-timeout") {
-            cfg.verify_timeout_sec = std::max(1, std::stoi(need_val("--verify-timeout")));
+            cfg.verify_timeout_sec = std::max(1, parse_int_arg("--verify-timeout"));
         } else if (arg == "--unsafe-unsandboxed-verify") {
             cfg.unsafe_unsandboxed_verify = true;
         } else if (arg == "--system") {
@@ -229,6 +262,22 @@ int main(int argc, char ** argv) {
 
     if (cfg.self_test) {
         return run_self_tests();
+    }
+
+    if (cfg.mode != "auto" && cfg.mode != "coding" && cfg.mode != "creative" && cfg.mode != "analysis") {
+        std::cerr << "Error: unknown --mode '" << cfg.mode
+                  << "' (expected: auto | coding | creative | analysis)\n";
+        return 2;
+    }
+    if (cfg.strategy != "auto" && cfg.strategy != "self-fusion" && cfg.strategy != "debate" &&
+        cfg.strategy != "rank" && cfg.strategy != "code-verify" && cfg.strategy != "single") {
+        std::cerr << "Error: unknown --strategy '" << cfg.strategy
+                  << "' (expected: auto | self-fusion | debate | rank | code-verify | single)\n";
+        return 2;
+    }
+    if (cfg.strategy == "code-verify" && cfg.verify_cmd.empty()) {
+        std::cerr << "Error: --strategy code-verify requires --verify-cmd.\n";
+        return 2;
     }
 
     if (!cfg.verify_cmd.empty() && !fission::is_sandboxed_verify_cmd(cfg.verify_cmd)) {
@@ -432,8 +481,8 @@ int main(int argc, char ** argv) {
                         { "tok_per_sec", rep.tok_per_sec },
                         { "output", vr.output.substr(0, 600) }
                     };
-                    final_answer = clean_rep;
                     if (vr.passed) {
+                        final_answer = clean_rep;
                         repaired = true;
                     } else {
                         fission::PreparedProposer rp;
@@ -447,9 +496,6 @@ int main(int argc, char ** argv) {
                 report["verified"] = repaired;
                 if (!repaired) {
                     verification_failed = true;
-                    if (final_answer.empty()) {
-                        final_answer = proposers[0].clean_content;
-                    }
                 }
             }
         } else if (effective_strategy == "rank") {
@@ -530,7 +576,7 @@ int main(int argc, char ** argv) {
             const std::string synth_prompt = fission::build_synthesis_prompt(
                 cfg.prompt, proposers, effective_mode == "creative");
             auto agg = client.chat_complete(
-                "synthesizer", "", synth_prompt,
+                "synthesizer", cfg.system_prompt, synth_prompt,
                 profile.agg_temperature, profile.top_p, profile.top_k,
                 (effective_mode == "creative") ? 1.1 : 0.0,
                 cfg.max_tokens, cfg.enable_thinking, 9001);

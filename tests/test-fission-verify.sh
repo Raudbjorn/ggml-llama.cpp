@@ -231,7 +231,8 @@ out="$("$verify_script" "$tmp_dir/inf_loop.cpp" "$orphan_marker" 2>&1)" || rc=$?
 t1="$(date +%s)"
 elapsed=$((t1 - t0))
 [[ "$rc" -eq 124 || "$rc" -eq 137 ]] || fail "case 5 (infinite loop): expected timeout rc 124 or 137, got rc=$rc, out=$out"
-[[ "$elapsed" -le 13 ]] || fail "case 5 (infinite loop): took ${elapsed}s (expected ~10s compile+run)"
+# Allow compile overhead plus 10 s execution timeout and termination grace.
+[[ "$elapsed" -le 25 ]] || fail "case 5 (infinite loop): took ${elapsed}s (expected <=25s incl. compile)"
 # Verify zero orphan processes remain with our unique marker.
 sleep 0.2
 if pgrep -f "$orphan_marker" >/dev/null 2>&1; then
@@ -240,17 +241,37 @@ if pgrep -f "$orphan_marker" >/dev/null 2>&1; then
 fi
 pass "5. infinite loop + forked child killed cleanly in ${elapsed}s (rc=$rc, 0 orphans)"
 
-# 6. Concurrent invocations use unique work dirs and leave zero work dirs behind.
+# 6. Concurrent invocations and chmod-000 dir cleanup leave zero work dirs behind.
+cat > "$tmp_dir/chmod000.cpp" <<'EOF'
+#include <cstdio>
+#include <sys/stat.h>
+
+int main() {
+    if (::mkdir("locked_dir", 0700) != 0) {
+        return 1;
+    }
+    FILE * f = std::fopen("locked_dir/file.txt", "w");
+    if (!f) {
+        return 1;
+    }
+    std::fputs("data\n", f);
+    std::fclose(f);
+    if (::chmod("locked_dir", 0000) != 0) {
+        return 1;
+    }
+    return 0;
+}
+EOF
 sandbox_tmpdir="$tmp_dir/work_parent"
 mkdir -p "$sandbox_tmpdir"
 TMPDIR="$sandbox_tmpdir" "$verify_script" "$tmp_dir/valid.cpp" >/dev/null &
 p1=$!
-TMPDIR="$sandbox_tmpdir" "$verify_script" "$tmp_dir/valid.cpp" >/dev/null &
+TMPDIR="$sandbox_tmpdir" "$verify_script" "$tmp_dir/chmod000.cpp" >/dev/null &
 p2=$!
 wait "$p1" || fail "case 6 concurrent invocation 1 failed"
-wait "$p2" || fail "case 6 concurrent invocation 2 failed"
+wait "$p2" || fail "case 6 chmod-000 cleanup invocation failed"
 leftover="$(find "$sandbox_tmpdir" -mindepth 1 -maxdepth 1 | wc -l)"
 [[ "$leftover" -eq 0 ]] || fail "case 6 left $leftover work directories behind in $sandbox_tmpdir"
-pass "6. concurrent invocations isolated and cleaned up all work dirs"
+pass "6. concurrent invocations and chmod-000 directory cleaned up all work dirs"
 
 echo "ALL FISSION-VERIFY SANDBOX TESTS PASSED"
