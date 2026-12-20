@@ -31,12 +31,14 @@ import os
 import platform
 import shlex
 import signal
+import socket
 import statistics
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -206,15 +208,144 @@ def build_server_shell_command(args: Sequence[str], setvars: str) -> str:
     return f"exec {quoted}"
 
 
-def wait_health(base_url: str, timeout_s: float, proc: subprocess.Popen[Any] | None = None) -> None:
+def require_port_available(host: str, port: int) -> None:
+    """Fail closed if anything is already listening on host:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        if probe.connect_ex((host, port)) == 0:
+            raise HarnessError(
+                f"port {host}:{port} is already occupied before launching llama-server",
+                EXIT_USAGE,
+            )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            srv.bind((host, port))
+        except OSError as exc:
+            raise HarnessError(
+                f"port {host}:{port} is unavailable before launching llama-server: {exc}",
+                EXIT_USAGE,
+            ) from exc
+
+
+def _listening_inodes_for_port(port: int, proc_root: Path = Path("/proc")) -> set[str]:
+    """Return socket inode strings for LISTEN sockets bound to port on loopback or wildcard."""
+    inodes: set[str] = set()
+    port_hex = f"{port:04X}"
+    loopback_v4 = {"0100007F", "00000000"}
+    loopback_v6 = {
+        "00000000000000000000000001000000",
+        "00000000000000000000000000000000",
+        "0000000000000000FFFF00000100007F",
+    }
+    for fname, allowed_addrs in (("net/tcp", loopback_v4), ("net/tcp6", loopback_v6)):
+        table = proc_root / fname
+        try:
+            lines = table.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            cols = line.split()
+            if len(cols) < 10 or cols[3] != "0A":
+                continue
+            local = cols[1]
+            if ":" not in local:
+                continue
+            addr_hex, p_hex = local.rsplit(":", 1)
+            if p_hex.upper() == port_hex and addr_hex.upper() in allowed_addrs:
+                inodes.add(cols[9])
+    return inodes
+
+
+def _process_tree_socket_inodes(root_pid: int, proc_root: Path = Path("/proc")) -> set[str]:
+    """Collect socket inodes held by root_pid and its descendant processes only."""
+    children_by_ppid: dict[int, list[int]] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            status_text = (entry / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in status_text.splitlines():
+            if line.startswith("PPid:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    children_by_ppid.setdefault(int(parts[1]), []).append(pid)
+                break
+
+    pids: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        if cur in pids:
+            continue
+        pids.add(cur)
+        stack.extend(children_by_ppid.get(cur, ()))
+
+    inodes: set[str] = set()
+    for pid in pids:
+        fd_dir = proc_root / str(pid) / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+    return inodes
+
+
+def process_owns_listening_port(
+    pid: int,
+    port: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Verify via /proc that pid (or a descendant) owns a LISTEN socket on port."""
+    listening = _listening_inodes_for_port(port, proc_root=proc_root)
+    if not listening:
+        return False
+    owned = _process_tree_socket_inodes(pid, proc_root=proc_root)
+    return bool(listening & owned)
+
+
+def wait_health(
+    base_url: str,
+    timeout_s: float,
+    proc: subprocess.Popen[Any] | None = None,
+    *,
+    owns_port_fn: Callable[[int, int], bool] = process_owns_listening_port,
+) -> None:
+    parsed = urllib.parse.urlparse(base_url)
+    port = parsed.port
     deadline = time.monotonic() + timeout_s
     url = f"{base_url}/health"
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             raise HarnessError(f"llama-server at {base_url} exited early with code {proc.returncode}")
+        if proc is not None and port is not None and not owns_port_fn(proc.pid, port):
+            time.sleep(0.2)
+            continue
         try:
             with urllib.request.urlopen(url, timeout=5) as resp:
                 if resp.status == 200:
+                    if proc is not None and proc.poll() is not None:
+                        raise HarnessError(
+                            f"llama-server at {base_url} exited with code {proc.returncode} while answering /health"
+                        )
+                    if proc is not None and port is not None and not owns_port_fn(proc.pid, port):
+                        time.sleep(0.2)
+                        continue
                     return
         except (urllib.error.URLError, urllib.error.HTTPError, ConnectionError, OSError):
             pass
@@ -433,6 +564,18 @@ def summarize_dual_rounds(rounds: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def validate_server_names(names: Sequence[str]) -> None:
+    seen: set[str] = set()
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise HarnessError("server names must be non-empty strings", EXIT_USAGE)
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise HarnessError(f"invalid server name {name!r}", EXIT_USAGE)
+        if name in seen:
+            raise HarnessError(f"duplicate server name {name!r}; server names must be distinct", EXIT_USAGE)
+        seen.add(name)
+
+
 def execute_rounds(
     scenario: str,
     servers: list[dict[str, Any]],
@@ -445,6 +588,14 @@ def execute_rounds(
     complete_fn: Callable[..., dict[str, Any]] = run_streaming_completion,
 ) -> dict[str, Any]:
     """Run 1 discarded warmup round followed by `repeats` measured rounds per prompt."""
+    expected_count = 2 if scenario == "dual" else 1
+    if len(servers) != expected_count:
+        raise HarnessError(
+            f"scenario {scenario!r} requires {expected_count} server(s), got {len(servers)}",
+            EXIT_USAGE,
+        )
+    validate_server_names([srv["name"] for srv in servers])
+
     resolved_by_server: dict[str, dict[str, str]] = {}
     for srv in servers:
         resolved_by_server[srv["name"]] = {
@@ -517,6 +668,81 @@ def pct_delta(baseline: float, candidate: float) -> float:
     return 100.0 * (candidate / baseline - 1.0)
 
 
+def _normalize_server_args_for_compare(args: Any) -> list[str]:
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise HarnessError("servers_config entry missing string list 'args'", EXIT_USAGE)
+    norm: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--port":
+            i += 2
+            continue
+        if tok.startswith("--port="):
+            i += 1
+            continue
+        norm.append(tok)
+        i += 1
+    return norm
+
+
+def _extract_workload_signature(run: dict[str, Any], label: str) -> dict[str, Any]:
+    raw_cfg = run.get("servers_config")
+    if not isinstance(raw_cfg, list) or not raw_cfg:
+        raise HarnessError(f"{label} is missing non-empty 'servers_config'", EXIT_USAGE)
+    cfg_by_name: dict[str, dict[str, Any]] = {}
+    for entry in raw_cfg:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise HarnessError(f"{label} has malformed servers_config entry", EXIT_USAGE)
+        name = entry["name"]
+        if name in cfg_by_name:
+            raise HarnessError(f"{label} has duplicate servers_config name {name!r}", EXIT_USAGE)
+        server_sha = entry.get("server_sha256")
+        model = entry.get("model")
+        if not isinstance(server_sha, str) or not server_sha:
+            raise HarnessError(f"{label} servers_config[{name!r}] missing 'server_sha256'", EXIT_USAGE)
+        if not isinstance(model, str) or not model:
+            raise HarnessError(f"{label} servers_config[{name!r}] missing 'model'", EXIT_USAGE)
+        cfg_by_name[name] = {
+            "server_sha256": server_sha,
+            "model": model,
+            "args_no_port": _normalize_server_args_for_compare(entry.get("args")),
+        }
+
+    repeats = run.get("repeats")
+    if type(repeats) is not int or repeats < 1:
+        raise HarnessError(f"{label} is missing valid positive integer 'repeats'", EXIT_USAGE)
+    ignore_eos = run.get("ignore_eos")
+    if type(ignore_eos) is not bool:
+        raise HarnessError(f"{label} is missing boolean 'ignore_eos'", EXIT_USAGE)
+
+    rounds = run.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        raise HarnessError(f"{label} is missing non-empty 'rounds' workload trace", EXIT_USAGE)
+    round_workload: list[tuple[str, int, Any]] = []
+    for idx, row in enumerate(rounds):
+        if not isinstance(row, dict):
+            raise HarnessError(f"{label} rounds[{idx}] is not an object", EXIT_USAGE)
+        pid = row.get("prompt_id")
+        n_pred = row.get("n_predict")
+        rep = row.get("repeat")
+        if not isinstance(pid, str) or not pid or type(n_pred) is not int or n_pred <= 0:
+            raise HarnessError(f"{label} rounds[{idx}] missing valid prompt_id/n_predict", EXIT_USAGE)
+        round_workload.append((pid, n_pred, rep))
+
+    prompts_sha = run.get("prompts_sha256")
+    if prompts_sha is not None and (not isinstance(prompts_sha, str) or not prompts_sha):
+        raise HarnessError(f"{label} has invalid 'prompts_sha256'", EXIT_USAGE)
+
+    return {
+        "servers_config": cfg_by_name,
+        "repeats": repeats,
+        "ignore_eos": ignore_eos,
+        "prompts_sha256": prompts_sha,
+        "round_workload": round_workload,
+    }
+
+
 def compare_results(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
@@ -565,6 +791,56 @@ def compare_results(
     if list(b_servers.keys()) != list(c_servers.keys()):
         raise HarnessError(
             f"server set mismatch: {list(b_servers.keys())} vs {list(c_servers.keys())}",
+            EXIT_USAGE,
+        )
+
+    b_sig = _extract_workload_signature(baseline, "baseline")
+    c_sig = _extract_workload_signature(candidate, "candidate")
+    if set(b_sig["servers_config"].keys()) != set(b_servers.keys()):
+        raise HarnessError("baseline servers_config does not match summary servers", EXIT_USAGE)
+    if set(c_sig["servers_config"].keys()) != set(c_servers.keys()):
+        raise HarnessError("candidate servers_config does not match summary servers", EXIT_USAGE)
+    for name in b_servers:
+        bc = b_sig["servers_config"][name]
+        cc = c_sig["servers_config"][name]
+        if bc["server_sha256"] != cc["server_sha256"]:
+            raise HarnessError(
+                f"server binary hash mismatch for {name!r}: "
+                f"{bc['server_sha256']} vs {cc['server_sha256']}",
+                EXIT_USAGE,
+            )
+        if bc["model"] != cc["model"]:
+            raise HarnessError(
+                f"model mismatch for {name!r}: {bc['model']!r} vs {cc['model']!r}",
+                EXIT_USAGE,
+            )
+        if bc["args_no_port"] != cc["args_no_port"]:
+            raise HarnessError(
+                f"server args mismatch for {name!r}: "
+                f"{bc['args_no_port']!r} vs {cc['args_no_port']!r}",
+                EXIT_USAGE,
+            )
+    if b_sig["repeats"] != c_sig["repeats"]:
+        raise HarnessError(
+            f"repeats mismatch: baseline={b_sig['repeats']} vs candidate={c_sig['repeats']}",
+            EXIT_USAGE,
+        )
+    if b_sig["ignore_eos"] != c_sig["ignore_eos"]:
+        raise HarnessError(
+            f"ignore_eos mismatch: baseline={b_sig['ignore_eos']} vs candidate={c_sig['ignore_eos']}",
+            EXIT_USAGE,
+        )
+    if (b_sig["prompts_sha256"] is not None or c_sig["prompts_sha256"] is not None) and (
+        b_sig["prompts_sha256"] != c_sig["prompts_sha256"]
+    ):
+        raise HarnessError(
+            f"prompts_sha256 mismatch: baseline={b_sig['prompts_sha256']!r} "
+            f"vs candidate={c_sig['prompts_sha256']!r}",
+            EXIT_USAGE,
+        )
+    if b_sig["round_workload"] != c_sig["round_workload"]:
+        raise HarnessError(
+            "round workload mismatch (prompt_id / n_predict / repeat sequence differs between runs)",
             EXIT_USAGE,
         )
 
@@ -696,8 +972,12 @@ def cmd_measure(args: argparse.Namespace) -> int:
     if result_path.exists():
         raise HarnessError(f"refusing to overwrite existing {result_path}; use a fresh --out-dir", EXIT_USAGE)
 
-    if args.scenario == "dual" and args.port_a == args.port_b:
-        raise HarnessError("--port-a and --port-b must differ for --scenario dual", EXIT_USAGE)
+    if args.scenario == "dual":
+        validate_server_names([args.name_a, args.name_b])
+        if args.port_a == args.port_b:
+            raise HarnessError("--port-a and --port-b must differ for --scenario dual", EXIT_USAGE)
+    else:
+        validate_server_names([args.name_a])
     if args.repeats < 1:
         raise HarnessError("--repeats must be >= 1", EXIT_USAGE)
 
@@ -715,7 +995,9 @@ def cmd_measure(args: argparse.Namespace) -> int:
     if args.scenario == "dual" and not model_b.is_file():
         raise HarnessError(f"model B not found: {model_b}", EXIT_USAGE)
 
-    prompts = load_prompts(Path(args.prompts))
+    prompts_path = Path(args.prompts).resolve()
+    prompts = load_prompts(prompts_path)
+    prompts_sha256 = bench_spec.file_sha256(prompts_path)
     xe_state = read_xe_ccs_state(args.node)
     if args.expect_ccs_mode is not None and xe_state["ccs_mode"] != args.expect_ccs_mode:
         raise HarnessError(
@@ -729,6 +1011,10 @@ def cmd_measure(args: argparse.Namespace) -> int:
     if dmesg_before is None:
         raise HarnessError("kernel log unreadable before launch (sudo -n dmesg failed)")
     boot_id = read_boot_id()
+
+    require_port_available("127.0.0.1", args.port_a)
+    if args.scenario == "dual":
+        require_port_available("127.0.0.1", args.port_b)
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -813,6 +1099,12 @@ def cmd_measure(args: argparse.Namespace) -> int:
             timeout_s=args.req_timeout,
             ignore_eos=not args.allow_eos,
         )
+        for spec, proc, _ in procs:
+            if proc.poll() is not None:
+                raise HarnessError(
+                    f"launched llama-server {spec['name']!r} exited unexpectedly during measurement "
+                    f"with code {proc.returncode}"
+                )
     finally:
         for _, proc, log_fh in reversed(procs):
             terminate_process(proc)
@@ -836,7 +1128,8 @@ def cmd_measure(args: argparse.Namespace) -> int:
         "kernel": platform.release(),
         "boot_id": boot_id,
         "xe": xe_state,
-        "prompts_path": str(Path(args.prompts).resolve()),
+        "prompts_path": str(prompts_path),
+        "prompts_sha256": prompts_sha256,
         "repeats": args.repeats,
         "ignore_eos": not args.allow_eos,
         "servers_config": [

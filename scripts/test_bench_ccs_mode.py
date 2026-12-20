@@ -9,7 +9,9 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -234,6 +236,67 @@ class DualServerTests(unittest.TestCase):
         self.assertGreater(data["summary"]["dual"]["aggregate_wall_tps_median"], 0.0)
 
 
+    def test_execute_rounds_rejects_duplicate_server_names(self) -> None:
+        servers = [
+            {"name": "dup", "base_url": "http://127.0.0.1:8771"},
+            {"name": "dup", "base_url": "http://127.0.0.1:8772"},
+        ]
+        prompts = [{"id": "p1", "n_predict": 16, "prompt": "hi"}]
+        with self.assertRaises(CCS.HarnessError) as raised:
+            CCS.execute_rounds("dual", servers, prompts, repeats=1, timeout_s=5.0, ignore_eos=True)
+        self.assertEqual(raised.exception.exit_code, CCS.EXIT_USAGE)
+        self.assertIn("duplicate server name", str(raised.exception))
+
+
+class EndpointOwnershipTests(unittest.TestCase):
+    def test_rejects_occupied_port_and_unrelated_healthy_server(self) -> None:
+        class HealthHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"ok"}')
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        with self.assertRaises(CCS.HarnessError) as occ:
+            CCS.require_port_available("127.0.0.1", srv.server_port)
+        self.assertEqual(occ.exception.exit_code, CCS.EXIT_USAGE)
+        self.assertIn("already occupied", str(occ.exception))
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: CCS.terminate_process(sleeper, grace_s=2.0))
+        with self.assertRaises(CCS.HarnessError):
+            CCS.wait_health(f"http://127.0.0.1:{srv.server_port}", timeout_s=0.8, proc=sleeper)
+
+    def test_accepts_healthy_endpoint_owned_by_launched_process(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        CCS.require_port_available("127.0.0.1", port)
+        code = (
+            "import http.server, sys\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+            f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n"
+        )
+        child = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        self.addCleanup(lambda: CCS.terminate_process(child, grace_s=2.0))
+        CCS.wait_health(f"http://127.0.0.1:{port}", timeout_s=5.0, proc=child)
+
+
 def make_run(
     *,
     scenario: str = "dual",
@@ -244,6 +307,18 @@ def make_run(
     agg: float = 55.0,
     dmesg_faults: list[str] | None = None,
     post_teardown_clean: bool = True,
+    model_a: str = "/models/a.gguf",
+    model_b: str = "/models/b.gguf",
+    sha_a: str = "sha256-server-a",
+    sha_b: str = "sha256-server-b",
+    ctx_a: int = 4096,
+    kv_a: str = "q8_0",
+    port_a: int = 8771,
+    port_b: int = 8772,
+    repeats: int = 3,
+    ignore_eos: bool = True,
+    prompts_sha256: str = "sha256-prompts",
+    n_predict: int = 256,
 ) -> dict:
     servers = {
         "llama-gpu": {
@@ -255,6 +330,20 @@ def make_run(
             "wall_ms_median": 2000.0,
         }
     }
+    servers_config = [
+        {
+            "name": "llama-gpu",
+            "server_bin": "/usr/bin/llama-server",
+            "server_sha256": sha_a,
+            "model": model_a,
+            "port": port_a,
+            "args": [
+                "/usr/bin/llama-server", "-m", model_a, "--host", "127.0.0.1",
+                "--port", str(port_a), "--ctx-size", str(ctx_a),
+                "--cache-type-k", kv_a, "--cache-type-v", kv_a,
+            ],
+        }
+    ]
     summary: dict = {"servers": servers}
     if scenario == "dual":
         servers["strata"] = {
@@ -265,6 +354,18 @@ def make_run(
             "prompt_ms_median": 80.0,
             "wall_ms_median": 2050.0,
         }
+        servers_config.append({
+            "name": "strata",
+            "server_bin": "/usr/bin/llama-server",
+            "server_sha256": sha_b,
+            "model": model_b,
+            "port": port_b,
+            "args": [
+                "/usr/bin/llama-server", "-m", model_b, "--host", "127.0.0.1",
+                "--port", str(port_b), "--ctx-size", str(ctx_a),
+                "--cache-type-k", kv_a, "--cache-type-v", kv_a,
+            ],
+        })
         summary["dual"] = {
             "n": 6,
             "aggregate_wall_tps_median": agg,
@@ -272,11 +373,17 @@ def make_run(
             "overlap_ratio_median": 0.92,
             "overlap_ratio_min": 0.88,
         }
+    rounds = [{"prompt_id": "p1", "n_predict": n_predict, "repeat": r} for r in range(repeats)]
     return {
         "schema": "a770-xe-ccs-mode-v1",
         "scenario": scenario,
         "boot_id": boot_id,
         "xe": {"driver": "xe", "pdev": PDEV, "ccs_mode": ccs_mode, "num_cslices": 4},
+        "prompts_sha256": prompts_sha256,
+        "repeats": repeats,
+        "ignore_eos": ignore_eos,
+        "servers_config": servers_config,
+        "rounds": rounds,
         "summary": summary,
         "dmesg_faults": [] if dmesg_faults is None else dmesg_faults,
         "post_teardown_clean": post_teardown_clean,
@@ -313,6 +420,28 @@ class CompareTests(unittest.TestCase):
             with self.subTest(b_mode=b_mode, c_mode=c_mode), self.assertRaises(CCS.HarnessError):
                 CCS.compare_results(make_run(ccs_mode=b_mode), make_run(ccs_mode=c_mode))
 
+    def test_rejects_mismatched_workload_or_server_config(self) -> None:
+        base = make_run(ccs_mode=1)
+        mismatches = [
+            ("model", make_run(ccs_mode=2, model_a="/models/other.gguf")),
+            ("binary_hash", make_run(ccs_mode=2, sha_a="sha256-different")),
+            ("ctx", make_run(ccs_mode=2, ctx_a=8192)),
+            ("kv", make_run(ccs_mode=2, kv_a="q4_0")),
+            ("repeats", make_run(ccs_mode=2, repeats=5)),
+            ("ignore_eos", make_run(ccs_mode=2, ignore_eos=False)),
+            ("prompts_sha256", make_run(ccs_mode=2, prompts_sha256="sha256-other-prompts")),
+            ("n_predict", make_run(ccs_mode=2, n_predict=128)),
+        ]
+        for label, cand in mismatches:
+            with self.subTest(mismatch=label), self.assertRaises(CCS.HarnessError) as raised:
+                CCS.compare_results(base, cand)
+            self.assertEqual(raised.exception.exit_code, CCS.EXIT_USAGE)
+
+        # Different ports alone should remain comparable.
+        same_cfg_diff_port = make_run(ccs_mode=2, port_a=9771, port_b=9772, agg=61.0)
+        comp = CCS.compare_results(base, same_cfg_diff_port)
+        self.assertTrue(comp["verdict"].startswith("GAIN:"))
+
     def test_rejects_dirty_fault_gate_or_teardown(self) -> None:
         with self.assertRaises(CCS.HarnessError):
             CCS.compare_results(make_run(ccs_mode=1, dmesg_faults=["xe Engine reset"]), make_run(ccs_mode=2))
@@ -347,6 +476,30 @@ class CompareTests(unittest.TestCase):
 
 
 class MeasurePreflightTests(FakeSysfsCase):
+    def test_duplicate_server_names_rejected_before_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "llama-server"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            fake_model = root / "m.gguf"
+            fake_model.write_text("gguf", encoding="utf-8")
+            out_dir = root / "out"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = CCS.main([
+                    "measure",
+                    "--scenario", "dual",
+                    "--out-dir", str(out_dir),
+                    "--server-bin-a", str(fake_bin),
+                    "--model-a", str(fake_model),
+                    "--name-a", "same",
+                    "--name-b", "same",
+                ])
+            self.assertEqual(rc, CCS.EXIT_USAGE)
+            self.assertIn("duplicate server name", stderr.getvalue())
+            self.assertFalse(out_dir.exists())
+
     def test_expect_ccs_mode_mismatch_fails_before_launch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
