@@ -15,6 +15,7 @@ from collections.abc import Iterator
 
 GUIDE_FILES = {"README.md", "CAMPAIGNS.md", "MATRIX-GUIDE.md", "AGENTS.md", "FILES.tsv",
                "FILES-unarchived.tsv"}
+EXCLUDED_DIRS = {".remember"}
 FIELDS = ("path", "kind", "bytes", "sha256", "identical_to", "link_target")
 READ_BYTES = 1024 * 1024
 LFS_POINTER_MAGIC = b"version https://git-lfs.github.com/spec/v1\n"
@@ -31,6 +32,7 @@ def inventory(root: Path) -> Iterator[dict[str, str | int]]:
 
     paths: list[Path] = []
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
+        dirs[:] = [name for name in dirs if name not in EXCLUDED_DIRS]
         paths.extend(Path(directory) / name for name in files)
         paths.extend(Path(directory) / name for name in dirs
                      if (Path(directory) / name).is_symlink())
