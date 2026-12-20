@@ -42,6 +42,7 @@ import argparse
 import datetime
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -1026,21 +1027,64 @@ def collect_cpu_and_memory() -> dict[str, Any]:
     }
 
 
+def _load_gpu_tenancy_module() -> Any | None:
+    """Load scripts/perf/gpu_tenancy.py so tenancy matches the repo's DRM client gate."""
+    tenancy_path = Path(__file__).resolve().parent / "perf" / "gpu_tenancy.py"
+    if not tenancy_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("llama_sbom_gpu_tenancy", tenancy_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("llama_sbom_gpu_tenancy", mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def check_render_node_tenancy(render_node: str) -> dict[str, Any]:
-    """Check whether other processes hold the DRI render node (non-fatal)."""
+    """Derive GPU sole tenancy from the kernel's DRM client list (fail-closed to unknown)."""
     node_path = Path(render_node)
     if not node_path.exists():
-        return {"node": render_node, "exists": False, "sole_tenant": None, "holder_count": 0}
-    if not shutil.which("fuser"):
-        return {"node": render_node, "exists": True, "sole_tenant": None, "holder_count": 0}
-    res = _run_cmd(["fuser", str(node_path)], timeout_s=5)
-    # fuser exits 1 when no process holds the file, 0 when >=1 process holds it
-    pids = [tok for tok in res["stdout"].split() if tok.strip().isdigit()]
+        return {
+            "node": render_node,
+            "exists": False,
+            "sole_tenant": None,
+            "holder_count": None,
+            "holders": [],
+            "probe_method": "debugfs_drm_clients",
+            "probe_error": f"{render_node} does not exist",
+        }
+    tenancy_mod = _load_gpu_tenancy_module()
+    if tenancy_mod is None:
+        return {
+            "node": render_node,
+            "exists": True,
+            "sole_tenant": None,
+            "holder_count": None,
+            "holders": [],
+            "probe_method": "debugfs_drm_clients",
+            "probe_error": "scripts/perf/gpu_tenancy.py unavailable",
+        }
+    try:
+        clients = tenancy_mod.probe_holders(render_node, sample_activity=False)
+        holders = tenancy_mod.describe_holders(clients)
+    except Exception as exc:
+        return {
+            "node": render_node,
+            "exists": True,
+            "sole_tenant": None,
+            "holder_count": None,
+            "holders": [],
+            "probe_method": "debugfs_drm_clients",
+            "probe_error": str(exc),
+        }
     return {
         "node": render_node,
         "exists": True,
-        "sole_tenant": len(pids) == 0,
-        "holder_count": len(pids),
+        "sole_tenant": len(clients) == 0,
+        "holder_count": len(clients),
+        "holders": holders,
+        "probe_method": "debugfs_drm_clients",
     }
 
 
@@ -1183,7 +1227,7 @@ def compute_stack_fingerprint(sbom: dict[str, Any]) -> str:
     key_cats = {"sycl_compiler", "oneapi_math", "oneapi_runtime", "level_zero", "compute_runtime", "igc_spirv", "gmmlib"}
     lib_hashes = sorted(
         f"{lib['name']}={lib.get('sha256') or ''}"
-        for lib in sbom.get("runtime_libraries", [])
+        for lib in (sbom.get("runtime_libraries") or [])
         if lib.get("category") in key_cats
     )
     intel_gpus = [
@@ -1191,24 +1235,24 @@ def compute_stack_fingerprint(sbom: dict[str, Any]) -> str:
             "bdf": g.get("bdf"),
             "device": g.get("device"),
             "driver": g.get("driver"),
-            "ccs_mode": g.get("sysfs", {}).get("tile0/gt0/ccs_mode", ""),
+            "ccs_mode": (g.get("sysfs") or {}).get("tile0/gt0/ccs_mode", ""),
         }
-        for g in sbom.get("driver_and_hardware", {}).get("gpus", [])
+        for g in ((sbom.get("driver_and_hardware") or {}).get("gpus") or [])
     ]
     payload = {
-        "source_commit": sbom.get("source", {}).get("commit"),
-        "source_dirty": sbom.get("source", {}).get("dirty"),
-        "build_mode": sbom.get("compile", {}).get("build_mode"),
-        "build_type": sbom.get("compile", {}).get("build_type"),
-        "sycl_device_arch": sbom.get("compile", {}).get("sycl_device_arch"),
-        "sycl_xmx_gather_effective": sbom.get("compile", {}).get("sycl_xmx_gather_effective"),
-        "compile_options": extract_effective_compile_options(sbom.get("compile", {})),
-        "cxx_compiler_version": sbom.get("toolchain", {}).get("tools", {}).get("cxx_compiler", {}).get("version"),
-        "kernel_release": sbom.get("driver_and_hardware", {}).get("kernel_release"),
+        "source_commit": (sbom.get("source") or {}).get("commit"),
+        "source_dirty": (sbom.get("source") or {}).get("dirty"),
+        "build_mode": (sbom.get("compile") or {}).get("build_mode"),
+        "build_type": (sbom.get("compile") or {}).get("build_type"),
+        "sycl_device_arch": (sbom.get("compile") or {}).get("sycl_device_arch"),
+        "sycl_xmx_gather_effective": (sbom.get("compile") or {}).get("sycl_xmx_gather_effective"),
+        "compile_options": extract_effective_compile_options(sbom.get("compile") or {}),
+        "cxx_compiler_version": (((sbom.get("toolchain") or {}).get("tools") or {}).get("cxx_compiler") or {}).get("version"),
+        "kernel_release": (sbom.get("driver_and_hardware") or {}).get("kernel_release"),
         "gpus": intel_gpus,
-        "guc_version": sbom.get("driver_and_hardware", {}).get("firmware", {}).get("guc", {}).get("version"),
+        "guc_version": (((sbom.get("driver_and_hardware") or {}).get("firmware") or {}).get("guc") or {}).get("version"),
         "gpu_stack_libs": lib_hashes,
-        "runtime_env": sbom.get("runtime_env", {}),
+        "runtime_env": sbom.get("runtime_env") or {},
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:16]
@@ -1317,14 +1361,14 @@ def _short_hash(h: str | None) -> str:
 
 def render_markdown(sbom: dict[str, Any]) -> str:
     """Render a compact, paste-ready ASCII Markdown SBOM for benchmark/test notes."""
-    src = sbom.get("source", {})
-    comp = sbom.get("compile", {})
-    tc = sbom.get("toolchain", {}).get("tools", {})
-    dh = sbom.get("driver_and_hardware", {})
-    host = dh.get("host", {})
-    fw = dh.get("firmware", {})
-    rp = sbom.get("runtime_probe", {})
-    gpus = dh.get("gpus", [])
+    src = sbom.get("source") or {}
+    comp = sbom.get("compile") or {}
+    tc = (sbom.get("toolchain") or {}).get("tools") or {}
+    dh = sbom.get("driver_and_hardware") or {}
+    host = dh.get("host") or {}
+    fw = dh.get("firmware") or {}
+    rp = sbom.get("runtime_probe") or {}
+    gpus = dh.get("gpus") or []
     intel_gpu = next((g for g in gpus if g.get("vendor") == "0x8086"), gpus[0] if gpus else {})
 
     lines: list[str] = []
@@ -1341,12 +1385,12 @@ def render_markdown(sbom: dict[str, Any]) -> str:
         f"xmx_gather=`{comp.get('sycl_xmx_gather_effective') or comp.get('sycl_xmx_gather_requested') or '-'}`)"
     )
     if intel_gpu:
-        sysfs = intel_gpu.get("sysfs", {})
+        sysfs = intel_gpu.get("sysfs") or {}
         ccs_mode = sysfs.get("tile0/gt0/ccs_mode", "-")
         cslices = sysfs.get("tile0/gt0/num_cslices", "-")
         ccs_preempt = sysfs.get("tile0/gt0/engines/ccs/preempt_timeout_us", "-")
         bcs_preempt = sysfs.get("tile0/gt0/engines/bcs/preempt_timeout_us", "-")
-        pcie = intel_gpu.get("pcie", {})
+        pcie = intel_gpu.get("pcie") or {}
         pcie_cur = f"{pcie.get('current_link_speed', '')} x{pcie.get('current_link_width', '')}".strip()
         pcie_max = f"{pcie.get('max_link_speed', '')} x{pcie.get('max_link_width', '')}".strip()
         pcie_str = f"{pcie_cur} (max {pcie_max})" if pcie_max and pcie_max != pcie_cur else pcie_cur
@@ -1355,7 +1399,7 @@ def render_markdown(sbom: dict[str, Any]) -> str:
             f"driver=`{intel_gpu.get('driver', '')}`, PCIe=`{pcie_str}`, "
             f"ccs_mode=`{ccs_mode}` (cslices=`{cslices}`), preempt_us=`ccs:{ccs_preempt} bcs:{bcs_preempt}`"
         )
-    meta_sha = comp.get("build_metadata_source_sha") or comp.get("cmake_snapshot", {}).get("source", {}).get("sha", "")
+    meta_sha = comp.get("build_metadata_source_sha") or ((comp.get("cmake_snapshot") or {}).get("source") or {}).get("sha", "")
     if meta_sha and src.get("commit") and meta_sha != "unknown" and meta_sha != src.get("commit"):
         lines.append(
             f"- **WARNING (Stale Build)**: build configured at `{meta_sha[:12]}` != current repo HEAD `{src.get('commit', '')[:12]}`"
@@ -1379,9 +1423,15 @@ def render_markdown(sbom: dict[str, Any]) -> str:
         f"L3=`{host.get('cpu0_l3_cache', '')}`, gov=`{host.get('scaling_governor', '')}`, "
         f"RAM=`{host.get('ram_total_mib', '')} MiB`)"
     )
-    rn = dh.get("render_node", {})
+    rn = dh.get("render_node") or {}
     if rn.get("exists"):
-        tenancy = "sole-tenant" if rn.get("sole_tenant") else f"shared ({rn.get('holder_count', '?')} holders)"
+        sole = rn.get("sole_tenant")
+        if sole is True:
+            tenancy = "sole-tenant"
+        elif sole is False:
+            tenancy = f"shared ({rn.get('holder_count', '?')} holders)"
+        else:
+            tenancy = "unknown (DRM client list unreadable)"
         lines.append(
             f"- **GPU Tenancy & Faults**: `{rn.get('node', '')}` = {tenancy}; "
             f"boot kernel GPU fault lines = `{dh.get('kernel_gpu_fault_count_this_boot', 0)}`"
@@ -1514,60 +1564,64 @@ def diff_sboms(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
             })
 
     # Source
-    add("INFO", "source", "commit", a.get("source", {}).get("commit"), b.get("source", {}).get("commit"))
-    add("WARN", "source", "dirty", a.get("source", {}).get("dirty"), b.get("source", {}).get("dirty"))
+    a_src = a.get("source") or {}
+    b_src = b.get("source") or {}
+    add("INFO", "source", "commit", a_src.get("commit"), b_src.get("commit"))
+    add("WARN", "source", "dirty", a_src.get("dirty"), b_src.get("dirty"))
 
     # Compile
+    a_comp = a.get("compile") or {}
+    b_comp = b.get("compile") or {}
     for field, sev in (
         ("build_mode", "CRITICAL"),
         ("sycl_device_arch", "CRITICAL"),
         ("build_type", "CRITICAL"),
         ("sycl_xmx_gather_effective", "WARN"),
     ):
-        add(sev, "compile", field, a.get("compile", {}).get(field), b.get("compile", {}).get(field))
+        add(sev, "compile", field, a_comp.get(field), b_comp.get(field))
 
-    a_opts = extract_effective_compile_options(a.get("compile", {}))
-    b_opts = extract_effective_compile_options(b.get("compile", {}))
+    a_opts = extract_effective_compile_options(a_comp)
+    b_opts = extract_effective_compile_options(b_comp)
     for opt_key in sorted(set(a_opts) | set(b_opts)):
         sev = "CRITICAL" if opt_key in CRITICAL_COMPILE_OPTION_KEYS else "WARN"
         add(sev, "compile_option", opt_key, a_opts.get(opt_key), b_opts.get(opt_key))
 
     # Compiler & SPIR-V toolchain versions
-    a_tools = a.get("toolchain", {}).get("tools", {})
-    b_tools = b.get("toolchain", {}).get("tools", {})
+    a_tools = (a.get("toolchain") or {}).get("tools") or {}
+    b_tools = (b.get("toolchain") or {}).get("tools") or {}
     for tname in sorted(set(a_tools) | set(b_tools)):
-        av = a_tools.get(tname, {}).get("version")
-        bv = b_tools.get(tname, {}).get("version")
+        av = (a_tools.get(tname) or {}).get("version")
+        bv = (b_tools.get(tname) or {}).get("version")
         sev = "CRITICAL" if tname in ("cxx_compiler", "oneapi_llvm_spirv", "ocloc") else "WARN"
         add(sev, "toolchain", tname, av, bv)
 
     # Driver, kernel, firmware, sysfs
-    adh = a.get("driver_and_hardware", {})
-    bdh = b.get("driver_and_hardware", {})
+    adh = a.get("driver_and_hardware") or {}
+    bdh = b.get("driver_and_hardware") or {}
     add("CRITICAL", "driver_and_hardware", "kernel_release", adh.get("kernel_release"), bdh.get("kernel_release"))
     add("CRITICAL", "driver_and_hardware", "guc_version",
-        adh.get("firmware", {}).get("guc", {}).get("version"),
-        bdh.get("firmware", {}).get("guc", {}).get("version"))
+        ((adh.get("firmware") or {}).get("guc") or {}).get("version"),
+        ((bdh.get("firmware") or {}).get("guc") or {}).get("version"))
     add("WARN", "driver_and_hardware", "guc_sha256",
-        adh.get("firmware", {}).get("guc", {}).get("sha256"),
-        bdh.get("firmware", {}).get("guc", {}).get("sha256"))
+        ((adh.get("firmware") or {}).get("guc") or {}).get("sha256"),
+        ((bdh.get("firmware") or {}).get("guc") or {}).get("sha256"))
 
-    a_gpus = {g.get("bdf"): g for g in adh.get("gpus", [])}
-    b_gpus = {g.get("bdf"): g for g in bdh.get("gpus", [])}
+    a_gpus = {g.get("bdf"): g for g in (adh.get("gpus") or [])}
+    b_gpus = {g.get("bdf"): g for g in (bdh.get("gpus") or [])}
     for bdf in sorted(set(a_gpus) | set(b_gpus)):
-        ag = a_gpus.get(bdf, {})
-        bg = b_gpus.get(bdf, {})
+        ag = a_gpus.get(bdf) or {}
+        bg = b_gpus.get(bdf) or {}
         add("CRITICAL", "gpu", f"{bdf}.driver", ag.get("driver"), bg.get("driver"))
         add("CRITICAL", "gpu", f"{bdf}.ccs_mode",
-            ag.get("sysfs", {}).get("tile0/gt0/ccs_mode"),
-            bg.get("sysfs", {}).get("tile0/gt0/ccs_mode"))
+            (ag.get("sysfs") or {}).get("tile0/gt0/ccs_mode"),
+            (bg.get("sysfs") or {}).get("tile0/gt0/ccs_mode"))
         add("WARN", "gpu", f"{bdf}.ccs_preempt_us",
-            ag.get("sysfs", {}).get("tile0/gt0/engines/ccs/preempt_timeout_us"),
-            bg.get("sysfs", {}).get("tile0/gt0/engines/ccs/preempt_timeout_us"))
+            (ag.get("sysfs") or {}).get("tile0/gt0/engines/ccs/preempt_timeout_us"),
+            (bg.get("sysfs") or {}).get("tile0/gt0/engines/ccs/preempt_timeout_us"))
 
     # External runtime libraries keyed by name (soname)
-    a_libs = {lib["name"]: lib for lib in a.get("runtime_libraries", []) if lib.get("category") != "project"}
-    b_libs = {lib["name"]: lib for lib in b.get("runtime_libraries", []) if lib.get("category") != "project"}
+    a_libs = {lib["name"]: lib for lib in (a.get("runtime_libraries") or []) if lib.get("category") != "project"}
+    b_libs = {lib["name"]: lib for lib in (b.get("runtime_libraries") or []) if lib.get("category") != "project"}
     critical_cats = {"sycl_compiler", "oneapi_math", "level_zero", "compute_runtime", "igc_spirv", "gmmlib"}
     for name in sorted(set(a_libs) | set(b_libs)):
         al = a_libs.get(name)
@@ -1588,15 +1642,15 @@ def diff_sboms(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
             )
 
     # Built artifacts
-    a_arts = a.get("artifacts", {})
-    b_arts = b.get("artifacts", {})
+    a_arts = a.get("artifacts") or {}
+    b_arts = b.get("artifacts") or {}
     for name in sorted(set(a_arts) & set(b_arts)):
-        if a_arts[name].get("sha256") != b_arts[name].get("sha256"):
-            add("INFO", "artifact", name, _short_hash(a_arts[name].get("sha256")), _short_hash(b_arts[name].get("sha256")))
+        if (a_arts[name] or {}).get("sha256") != (b_arts[name] or {}).get("sha256"):
+            add("INFO", "artifact", name, _short_hash((a_arts[name] or {}).get("sha256")), _short_hash((b_arts[name] or {}).get("sha256")))
 
     # Runtime env
-    a_env = a.get("runtime_env", {})
-    b_env = b.get("runtime_env", {})
+    a_env = a.get("runtime_env") or {}
+    b_env = b.get("runtime_env") or {}
     for k in sorted(set(a_env) | set(b_env)):
         add("WARN", "runtime_env", k, a_env.get(k), b_env.get(k))
 
@@ -1640,7 +1694,7 @@ def redact_home_paths(obj: Any, home_dir: str | None = None) -> Any:
     if not home or home == "/":
         return obj
     if isinstance(obj, str):
-        return obj.replace(home, "$HOME")
+        return re.sub(r"(?<![\w~-])" + re.escape(home) + r"(?=/|$)", "$HOME", obj)
     if isinstance(obj, list):
         return [redact_home_paths(v, home) for v in obj]
     if isinstance(obj, dict):

@@ -341,6 +341,62 @@ class CollectSbomTest(unittest.TestCase):
             ])
             self.assertEqual(rc_bad, 2)
 
+    def test_tenancy_uses_drm_clients_and_fails_closed_to_unknown(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_node = str(Path(td) / "renderD128")
+            Path(fake_node).write_bytes(b"")
+
+            class FakeMod:
+                def probe_holders(self, node: str, sample_activity: bool = False):
+                    raise RuntimeError("sudo -n failed")
+
+                def describe_holders(self, clients):
+                    return []
+
+            with mock.patch.object(SBOM, "_load_gpu_tenancy_module", return_value=FakeMod()):
+                rn = SBOM.check_render_node_tenancy(fake_node)
+            self.assertTrue(rn["exists"])
+            self.assertIsNone(rn["sole_tenant"])
+            self.assertIn("sudo -n failed", rn["probe_error"])
+
+            class IdleMod:
+                def probe_holders(self, node: str, sample_activity: bool = False):
+                    return []
+
+                def describe_holders(self, clients):
+                    return []
+
+            with mock.patch.object(SBOM, "_load_gpu_tenancy_module", return_value=IdleMod()):
+                rn_idle = SBOM.check_render_node_tenancy(fake_node)
+            self.assertTrue(rn_idle["sole_tenant"])
+            self.assertEqual(rn_idle["holder_count"], 0)
+
+    def test_redact_home_boundary_and_null_json_fields(self) -> None:
+        redacted = SBOM.redact_home_paths(
+            {"a": "/home/alice/repo", "b": "/home/alice_bob/repo", "c": "/home/alice"},
+            home_dir="/home/alice",
+        )
+        self.assertEqual(redacted["a"], "$HOME/repo")
+        self.assertEqual(redacted["b"], "/home/alice_bob/repo")
+        self.assertEqual(redacted["c"], "$HOME")
+
+        null_sbom = {
+            "source": None,
+            "compile": {"cmake_snapshot": None},
+            "toolchain": {"tools": None},
+            "driver_and_hardware": {"firmware": None, "gpus": [{"bdf": "0000:03:00.0", "sysfs": None}], "render_node": {"exists": True, "node": "/dev/dri/renderD128", "sole_tenant": None}},
+            "runtime_libraries": [],
+            "runtime_env": None,
+        }
+        fp = SBOM.compute_stack_fingerprint(null_sbom)
+        self.assertEqual(len(fp), 16)
+        diff = SBOM.diff_sboms(null_sbom, null_sbom)
+        self.assertEqual(diff["critical_count"], 0)
+        md = SBOM.render_markdown(null_sbom)
+        self.assertIn("unknown (DRM client list unreadable)", md)
+
 
 if __name__ == "__main__":
     unittest.main()

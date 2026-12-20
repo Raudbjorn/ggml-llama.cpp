@@ -5305,13 +5305,28 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
            dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
 }
 
+static bool ggml_sycl_tensor_reorder_corrupted(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    if (base->buffer == nullptr || !ggml_backend_buffer_is_sycl(base->buffer) || base->extra == nullptr) {
+        return false;
+    }
+    return static_cast<const ggml_tensor_extra_gpu *>(base->extra)->optimized_feature.reorder_corrupted;
+}
+
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra && extra->optimized_feature.reorder_corrupted) {
+        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+    }
     if (!should_reorder_tensor(*ctx, dst)) {
         return;
     }
 
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || extra->optimized_feature.reorder) {
         return;  // Skip permutations and already reordered tensors
     }
@@ -5334,13 +5349,26 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
             break;
     }
 
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
+    try {
+        if (reorder_qw(src0, ctx->stream())) {
+            extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
+        }
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place reorder failed for tensor '%s'; invalidating weights until reloaded\n",
+                       __func__, src0->name);
+        throw;
     }
 }
 
 // Lazily reorder supported MoE expert weights once their fused path is used.
 static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra && extra->optimized_feature.reorder_corrupted) {
+        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+    }
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
         return;
     }
@@ -5382,12 +5410,19 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
         return;
     }
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || extra->optimized_feature.reorder) {
         return;
     }
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;
+    try {
+        if (reorder_qw(src0, ctx->stream())) {
+            extra->optimized_feature.reorder = true;
+        }
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place reorder failed for MoE tensor '%s'; invalidating weights until reloaded\n",
+                       __func__, src0->name);
+        throw;
     }
 }
 
@@ -7250,6 +7285,12 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
         }
 
         try {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (ggml_sycl_tensor_reorder_corrupted(node->src[j])) {
+                    throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                                          "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+                }
+            }
             // Run the window and cache updates at the convolution.
             if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
                 ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
