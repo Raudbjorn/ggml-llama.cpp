@@ -70,7 +70,9 @@ struct common_fit_extra_model {
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
-    bool fixed_ctx = false;
+    bool fixed_ctx  = false;
+    bool mtp_export = false; // enable MTP hidden-state export during target/draft fit measurement
+    bool mtp_chain  = false; // chained MTP drafting requested (disables target device state buffer)
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)

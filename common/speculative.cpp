@@ -129,7 +129,7 @@ bool common_speculative_sampling_parse(const char * temperature, const char * to
            parse("LLAMA_SPEC_DRAFT_TOPP", top_p, true, config.top_p);
 }
 
-static bool common_speculative_mtp_chain_enabled(const common_params_speculative_draft & params) {
+bool common_speculative_mtp_chain_enabled(const common_params_speculative_draft & params) {
     const char * env = getenv("LLAMA_SPEC_CHAIN");
     // The chained graph emits greedy token/probability pairs, not the distribution needed for rejection.
     return !params.probabilistic && (params.chain || (env != nullptr && std::strcmp(env, "0") != 0));

@@ -332,6 +332,14 @@ size_t common_moe_cache_fit_derived_budget_mib(const common_moe_cache_fit_result
     return floored_mib;
 }
 
+struct common_fit_mtp_config {
+    bool export_nextn    = false;
+    bool export_masked   = false;
+    bool export_dev_rows = false;
+    bool shares_model    = false;
+    std::vector<ggml_backend_dev_t> dft_devs;
+};
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -343,7 +351,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
         std::vector<llama_moe_tensor_info> * moe_tensors = nullptr,
-        llama_context * ctx_parent = nullptr) {
+        llama_context * ctx_parent = nullptr,
+        const common_fit_mtp_config * mtp_cfg = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -363,6 +372,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     llama_context_ptr ctx(llama_init_from_model(model.get(), cparams_copy));
     if (ctx == nullptr) {
         throw std::runtime_error("failed to create llama_context from model");
+    }
+
+    if (cparams_copy.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        llama_set_embeddings_nextn(ctx.get(), true, /*masked=*/true);
+        llama_sched_reserve(ctx.get());
+    } else if (mtp_cfg != nullptr && mtp_cfg->export_nextn) {
+        llama_set_embeddings_nextn(ctx.get(), true, mtp_cfg->export_masked);
+        if (mtp_cfg->export_dev_rows && llama_model_n_devices(model.get()) > 0) {
+            bool can_share_dev = mtp_cfg->shares_model;
+            if (!can_share_dev) {
+                for (int i = 0; i < llama_model_n_devices(model.get()) && !can_share_dev; ++i) {
+                    ggml_backend_dev_t dev = llama_model_get_device(model.get(), i);
+                    can_share_dev = std::find(mtp_cfg->dft_devs.begin(), mtp_cfg->dft_devs.end(), dev) != mtp_cfg->dft_devs.end();
+                }
+            }
+            if (can_share_dev) {
+                llama_set_embeddings_nextn_dev(ctx.get(), true);
+            }
+        }
+        llama_sched_reserve(ctx.get());
     }
 
     const size_t nd = llama_model_n_devices(model.get());
@@ -641,18 +670,88 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
-    dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
-    uint32_t n_ctx_extra = 0;  // context that memory was measured at
-    bool     extra_needs_parent = false; // the extra model only builds next to a context of the main model
+    common_fit_mtp_config tgt_mtp;
+    if (extra != nullptr && extra->mtp_export) {
+        try {
+            common_fit_log_scope log_scope(log_level);
+            llama_model_params mp_probe = *(extra->shares_model ? mparams : extra->mparams);
+            mp_probe.no_alloc  = true;
+            mp_probe.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model_ptr m_dft(common_model_load(extra->paths_model, mp_probe));
+            if (m_dft) {
+                const bool    is_mem_shared = llama_model_shares_target_kv(m_dft.get());
+                const int32_t n_mtp         = llama_model_n_layer_nextn(m_dft.get());
+                if (n_mtp > 0 || is_mem_shared) {
+                    const bool chain_heads = n_mtp > 1 && !is_mem_shared;
+                    const bool chain_graph = !is_mem_shared && !chain_heads && extra->mtp_chain &&
+                                             llama_model_supports_mtp_chain(m_dft.get());
+                    tgt_mtp.export_nextn    = true;
+                    tgt_mtp.export_masked   = is_mem_shared;
+                    tgt_mtp.export_dev_rows = !is_mem_shared && !chain_heads && !chain_graph;
+                    tgt_mtp.shares_model    = extra->shares_model;
+                    for (int i = 0; i < llama_model_n_devices(m_dft.get()); ++i) {
+                        tgt_mtp.dft_devs.push_back(llama_model_get_device(m_dft.get(), i));
+                    }
+                }
+            }
+        } catch (const std::runtime_error &) {
+            // Optional draft model failed to load; measure target without MTP exports.
+        }
+    }
+    const common_fit_mtp_config * tgt_mtp_ptr = tgt_mtp.export_nextn ? &tgt_mtp : nullptr;
+
+    struct extra_placement_key {
+        uint32_t n_ctx           = 0;
+        int32_t  n_gpu_layers    = 0;
+        bool     use_extra_bufts = false;
+        std::vector<float> tensor_split;
+        std::vector<std::pair<std::string, ggml_backend_buffer_type_t>> overrides;
+
+        bool operator==(const extra_placement_key & o) const {
+            return n_ctx == o.n_ctx &&
+                   n_gpu_layers == o.n_gpu_layers &&
+                   use_extra_bufts == o.use_extra_bufts &&
+                   tensor_split == o.tensor_split &&
+                   overrides == o.overrides;
+        }
+        bool operator!=(const extra_placement_key & o) const {
+            return !(*this == o);
+        }
+    };
+
+    auto make_extra_key = [&](const llama_model_params * mparams_main, bool track_placement) {
+        extra_placement_key k;
+        k.n_ctx = extra->fixed_ctx ? extra->cparams->n_ctx : cparams->n_ctx;
+        if (track_placement && mparams_main != nullptr) {
+            k.n_gpu_layers    = mparams_main->n_gpu_layers;
+            k.use_extra_bufts = mparams_main->use_extra_bufts;
+            if (mparams_main->tensor_split != nullptr) {
+                k.tensor_split.assign(mparams_main->tensor_split, mparams_main->tensor_split + devs.size());
+            }
+            if (mparams_main->tensor_buft_overrides != nullptr) {
+                for (const auto * o = mparams_main->tensor_buft_overrides; o->pattern != nullptr; ++o) {
+                    k.overrides.emplace_back(o->pattern, o->buft);
+                }
+            }
+        }
+        return k;
+    };
+
+    dmds_t              dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+    extra_placement_key extra_key_cached; // context and placement that dmds_extra was measured at
+    bool                extra_needs_parent = false; // the extra model only builds next to a context of the main model
 
     // the extra model competes for the same memory as the main model, add it to every measurement
-    // its memory is measured again whenever the context it follows changes
-    auto add_extra_memory = [&](dmds_t & dmds) {
+    // its memory is measured again whenever the context (or shared/parent placement) it follows changes
+    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * mparams_main) {
         if (extra == nullptr) {
             return;
         }
 
-        if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx) {
+        const bool track_placement = extra->shares_model || extra_needs_parent;
+        extra_placement_key cur_key = make_extra_key(mparams_main, track_placement);
+
+        if (dmds_extra.empty() || extra_key_cached != cur_key) {
             std::vector<ggml_backend_dev_t> devs_extra;
             uint32_t ngl_extra = 0;
             uint32_t nsk_extra = 0;
@@ -663,6 +762,8 @@ static void common_params_fit_impl(
                 extra->cparams->n_ctx = cparams->n_ctx;
             }
 
+            const llama_model_params * mparams_extra = extra->shares_model ? mparams_main : extra->mparams;
+
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, extra->cparams->n_ctx);
 
@@ -671,24 +772,25 @@ static void common_params_fit_impl(
                 if (!extra_needs_parent) {
                     try {
                         measured = common_get_device_memory_data_impl(
-                            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                            extra->paths_model, mparams_extra, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
                     } catch (const std::runtime_error & e) {
                         // a draft that borrows tensors from the main model only builds next to its context
                         LOG_INF("%s: the extra model does not measure on its own (%s), measuring it next to the main model\n",
                                 __func__, e.what());
                         extra_needs_parent = true;
+                        cur_key = make_extra_key(mparams_main, true);
                     }
                 }
                 if (extra_needs_parent) {
                     measured = common_get_device_memory_data_impl_with_parent(
-                        extra->paths_model, extra->mparams, extra->cparams, paths_model, mparams, cparams,
+                        extra->paths_model, mparams_extra, extra->cparams, paths_model, mparams_main, cparams,
                         devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
                 }
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 dmds_extra = dmds_t(devs.size() + 1);
-                n_ctx_extra = cparams->n_ctx;
+                extra_key_cached = cur_key;
                 return;
             }
 
@@ -710,7 +812,7 @@ static void common_params_fit_impl(
                 }
             }
 
-            n_ctx_extra = cparams->n_ctx;
+            extra_key_cached = cur_key;
         }
 
         for (size_t id = 0; id < dmds.size(); id++) {
@@ -725,7 +827,8 @@ static void common_params_fit_impl(
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
     dmds_t dmds_full = common_get_device_memory_data_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
-            moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF ? &moe_tensors : nullptr);
+            moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF ? &moe_tensors : nullptr,
+            nullptr, tgt_mtp_ptr);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -737,10 +840,10 @@ static void common_params_fit_impl(
         if (n_streams > 1) {
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
-            dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
         }
     }
-    add_extra_memory(dmds_full);
+    add_extra_memory(dmds_full, mparams);
 
     const size_t nd = devs.size(); // number of devices
 
@@ -886,8 +989,8 @@ static void common_params_fit_impl(
 
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min_total;
-                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                    add_extra_memory(dmds_min_ctx);
+                    dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
+                    add_extra_memory(dmds_min_ctx, mparams);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
@@ -1088,8 +1191,8 @@ static void common_params_fit_impl(
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_copy);
 
         dmds_t dmd_nl = common_get_device_memory_data_impl(
-            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmd_nl);
+            paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
+        add_extra_memory(dmd_nl, &mparams_copy);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -1144,11 +1247,11 @@ static void common_params_fit_impl(
         uint32_t candidate_nex = 0;
         candidate_memory = common_get_device_memory_data_impl(
                 paths_model, &candidate, cparams, candidate_devs,
-                candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level);
+                candidate_ngl, candidate_nsk, candidate_nct, candidate_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
         if (candidate_devs != devs || candidate_memory.size() != nd + 1) {
             return false;
         }
-        add_extra_memory(candidate_memory);
+        add_extra_memory(candidate_memory, &candidate);
         for (size_t id = 0; id < nd; id++) {
             if (candidate_memory[id].mb.total() > INT64_MAX ||
                 candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id]) {
@@ -1172,8 +1275,8 @@ static void common_params_fit_impl(
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmds_cpu_moe);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
+        add_extra_memory(dmds_cpu_moe, mparams);
 
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
@@ -1498,8 +1601,8 @@ static void common_params_fit_impl(
             llama_model_params stock = *mparams;
             set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, stock);
             auto stock_memory = common_get_device_memory_data_impl(
-                    paths_model, &stock, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            add_extra_memory(stock_memory);
+                    paths_model, &stock, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
+            add_extra_memory(stock_memory, &stock);
             common_moe_cache_fit_result soft_fit = common_moe_cache_evaluate_fit(
                     moe_cache, moe_tensors, devs, stock_memory, margins);
             if (soft_fit.feasible) {
@@ -1574,11 +1677,11 @@ static void common_params_fit_impl(
                     uint32_t c_ngl = 0, c_nsk = 0, c_nct = 0, c_nex = 0;
                     dmds_t candidate_memory = common_get_device_memory_data_impl(
                             paths_model, &candidate, cparams, candidate_devs,
-                            c_ngl, c_nsk, c_nct, c_nex, log_level);
+                            c_ngl, c_nsk, c_nct, c_nex, log_level, nullptr, nullptr, tgt_mtp_ptr);
 
                     bool candidate_valid = (candidate_devs == devs && candidate_memory.size() == nd + 1);
                     if (candidate_valid) {
-                        add_extra_memory(candidate_memory);
+                        add_extra_memory(candidate_memory, &candidate);
                         for (size_t id = 0; id < nd; id++) {
                             if (candidate_memory[id].mb.total() > INT64_MAX ||
                                 candidate_memory[id].free - (int64_t)candidate_memory[id].mb.total() < margins[id]) {
