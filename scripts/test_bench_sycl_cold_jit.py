@@ -19,6 +19,7 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError(f"cannot load cold-JIT runner: {SCRIPT_PATH}")
 COLD_JIT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(COLD_JIT)
+import gpu_tenancy as COLD_JIT_TENANCY  # importable once the harness put scripts/perf on sys.path
 
 
 class ColdJitRunnerTests(unittest.TestCase):
@@ -69,23 +70,26 @@ class ColdJitRunnerTests(unittest.TestCase):
         critical = summary["ci95"] / standard_error
         self.assertAlmostEqual(critical, 2.021075, places=5)
 
-    def test_empty_fuser_exit_one_proves_idle(self) -> None:
-        proc = subprocess.CompletedProcess(["fuser"], 1, "", "")
-        with mock.patch.object(COLD_JIT.subprocess, "run", return_value=proc):
+    def test_empty_client_list_proves_idle(self) -> None:
+        with mock.patch.object(COLD_JIT, "probe_holders", return_value=[]):
             snapshot = COLD_JIT.holder_snapshot("/dev/dri/renderD128")
         self.assertEqual(snapshot["pids"], [])
 
-    def test_fuser_failure_is_not_mistaken_for_idle(self) -> None:
-        for returncode in (1, 2):
-            proc = subprocess.CompletedProcess(
-                ["fuser"], returncode, "", "permission denied"
-            )
-            with (
-                self.subTest(returncode=returncode),
-                mock.patch.object(COLD_JIT.subprocess, "run", return_value=proc),
-                self.assertRaises(COLD_JIT.ColdJitError),
-            ):
-                COLD_JIT.holder_snapshot("/dev/dri/renderD128")
+    def test_holders_are_reported_by_pid(self) -> None:
+        holders = [COLD_JIT_TENANCY.DrmClient("Xorg", 2840, 0, 0, 7, active=False),
+                   COLD_JIT_TENANCY.DrmClient("kwin_wayland", 4003, 128, 1000, 11, active=True)]
+        with mock.patch.object(COLD_JIT, "probe_holders", return_value=holders):
+            snapshot = COLD_JIT.holder_snapshot("/dev/dri/renderD128")
+        self.assertEqual(snapshot["pids"], [2840, 4003])
+        self.assertIn("Xorg on card0", snapshot["output"])
+
+    def test_unreadable_client_list_is_not_mistaken_for_idle(self) -> None:
+        error = COLD_JIT_TENANCY.TenancyProbeError("sudo: a password is required")
+        with (
+            mock.patch.object(COLD_JIT, "probe_holders", side_effect=error),
+            self.assertRaises(COLD_JIT.ColdJitError),
+        ):
+            COLD_JIT.holder_snapshot("/dev/dri/renderD128")
 
     def test_run_sample_times_out_after_stdout_eof(self) -> None:
         proc = mock.Mock()

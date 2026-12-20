@@ -12,10 +12,14 @@ from pathlib import Path
 import re
 import statistics
 import subprocess
+import sys
 import time
 from typing import Any
 import urllib.error
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
 
 
 GRAPH_PROFILE_RE = re.compile(
@@ -219,13 +223,12 @@ def completion_payload(depth: int, slot: int, n_predict: int) -> dict[str, Any]:
 
 
 def check_sole_tenancy(render_node: str) -> None:
-    result = subprocess.run(
-        ["fuser", render_node], capture_output=True, text=True, check=False
-    )
-    holders = (result.stdout + result.stderr).strip()
-    if result.returncode == 1 and not holders:
-        return
-    raise RuntimeError(f"sole tenancy violated for {render_node}: {holders or result.returncode}")
+    try:
+        holders = probe_holders(render_node)
+    except TenancyProbeError as exc:
+        raise RuntimeError(f"sole tenancy unproven for {render_node}: {exc}") from exc
+    if holders:
+        raise RuntimeError(f"sole tenancy violated for {render_node}: " + "; ".join(describe_holders(holders)))
 
 
 def dmesg_faults(since: str) -> list[str]:

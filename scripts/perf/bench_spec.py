@@ -70,12 +70,16 @@ import shlex
 import signal
 import statistics
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
 
 HERE = Path(__file__).resolve().parent
 RESULTS = HERE / "results"
@@ -850,20 +854,16 @@ def md_table(summary: list[dict[str, Any]], prompt_ids: list[str], field: str, f
 
 
 def gpu_holders() -> list[str]:
-    """What holds the render node; empty only when fuser reports an idle node.
+    """What holds the GPU behind RENDER_NODE; empty only when its DRM client list is empty.
 
-    fuser exits 1 without any output for an idle node. It also exits 1 for a node that does not
-    exist, with the reason on stderr. Every outcome but the first counts as held, as
-    check_sole_tenancy in scripts/bench-a770-fork-unique.py does.
+    The list comes from debugfs (scripts/perf/gpu_tenancy.py) and covers the card and render
+    nodes. An unreadable list counts as held, as check_sole_tenancy in
+    scripts/bench-a770-fork-unique.py does.
     """
     try:
-        proc = subprocess.run(["fuser", RENDER_NODE], check=False, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return [f"<fuser failed: {e}>"]
-    output = [line.strip() for part in (proc.stdout, proc.stderr) for line in part.splitlines() if line.strip()]
-    if proc.returncode == 1 and not output:
-        return []
-    return output or [f"<fuser exited {proc.returncode} without holder or error details>"]
+        return describe_holders(probe_holders(RENDER_NODE))
+    except TenancyProbeError as e:
+        return [f"<DRM client list unreadable: {e}>"]
 
 
 def dmesg_lines() -> list[str] | None:

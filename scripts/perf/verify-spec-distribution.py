@@ -18,7 +18,11 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_tenancy
 
 
 def load_helper(name: str, filename: str):
@@ -309,23 +313,18 @@ def stop_server(bench, proc, status: dict) -> None:
 
 
 def owned_tenancy(bench, proc, probes: list[dict]) -> list[int]:
-    probe = {"command": ["fuser", bench.RENDER_NODE], "returncode": None,
-             "stdout": "", "stderr": "", "attribution_ok": False}
+    """PIDs holding the GPU; every one must belong to the server's process tree."""
+    probe = {"source": "drm-clients", "node": bench.RENDER_NODE, "clients": [], "attribution_ok": False}
     probes.append(probe)
     try:
-        result = subprocess.run(probe["command"], check=False, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        probe.update(exception={"type": type(error).__name__, "message": str(error)},
-                     stdout=os.fsdecode(getattr(error, "stdout", None) or ""),
-                     stderr=os.fsdecode(getattr(error, "stderr", None) or ""))
+        # One read of the kernel's client list; activity sampling would add a second between requests.
+        clients = gpu_tenancy.probe_holders(bench.RENDER_NODE, sample_activity=False)
+    except gpu_tenancy.TenancyProbeError as error:
+        probe["exception"] = {"type": type(error).__name__, "message": str(error)}
         raise
-    probe.update(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
-    # fuser(1): stdout is PIDs; stderr is the device label and default c/e/r/m access markers.
-    require(result.returncode == 0 and
-            bool(re.fullmatch(r"[1-9][0-9]*(?:\s+[1-9][0-9]*)*", result.stdout.strip())) and
-            bool(re.fullmatch(r"\s*" + re.escape(bench.RENDER_NODE) + r":\s*[cerm\s]*", result.stderr)),
-            "GPU holder attribution unavailable")
-    holders = set(map(int, result.stdout.split()))
+    probe["clients"] = gpu_tenancy.describe_holders(clients)
+    holders = {client.tgid for client in clients}
+    require(bool(holders), "GPU holder attribution unavailable")
     probe["holders"] = sorted(holders)
     probe["owned_pids"] = sorted({proc.pid} | bench.curve_children(proc))
     require(holders <= set(probe["owned_pids"]), "foreign GPU holder during requests")

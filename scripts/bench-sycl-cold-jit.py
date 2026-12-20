@@ -9,7 +9,6 @@ import json
 import os
 import math
 import queue
-import re
 import statistics
 import subprocess
 import sys
@@ -17,6 +16,9 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
 
 T95 = {
     1: 12.706,
@@ -109,28 +111,15 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def holder_snapshot(render_node: str) -> dict[str, Any]:
-    proc = subprocess.run(
-        ["fuser", "-v", render_node],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    combined = proc.stdout + proc.stderr
-    if proc.returncode == 1 and not combined.strip():
-        return {
-            "returncode": proc.returncode,
-            "pids": [],
-            "output": combined,
-        }
-    if proc.returncode != 0:
-        detail = combined.strip() or f"fuser exited {proc.returncode} without details"
-        raise ColdJitError(f"fuser failed for {render_node}: {detail}")
+def holder_snapshot(render_node: str, **probe_options: Any) -> dict[str, Any]:
+    """DRM clients of the device behind render_node, from the kernel's client list."""
+    try:
+        holders = probe_holders(render_node, **probe_options)
+    except TenancyProbeError as exc:
+        raise ColdJitError(f"cannot prove {render_node} idle: {exc}") from exc
     return {
-        "returncode": proc.returncode,
-        "pids": sorted({int(value) for value in re.findall(r"\b\d+\b", combined)}),
-        "output": combined,
+        "pids": sorted({holder.tgid for holder in holders}),
+        "output": "\n".join(describe_holders(holders)),
     }
 
 
