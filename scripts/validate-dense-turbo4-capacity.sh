@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEVICE_SELECTOR="${DEVICE_SELECTOR:-level_zero:0}"
 RENDER_NODE="${P45A_RENDER_NODE:-/dev/dri/renderD128}"
+TENANCY_PROBE="${P45A_TENANCY_PROBE:-$SCRIPT_DIR/perf/gpu_tenancy.py}"
 RUN_TIMEOUT="${P45A_RUN_TIMEOUT:-7200}"
 
 GATE_PROVENANCE=false
@@ -134,11 +135,11 @@ run_logged() {
 
 require_empty_gpu() {
   local stage="$1"
-  local record="$OUT_DIR/${stage}.fuser"
-  append_command fuser -v "$RENDER_NODE"
-  fuser -v "$RENDER_NODE" >"$record" 2>&1
+  local record="$OUT_DIR/${stage}.tenancy"
+  append_command python3 "$TENANCY_PROBE" --node "$RENDER_NODE"
+  python3 "$TENANCY_PROBE" --node "$RENDER_NODE" >"$record" 2>&1
   local rc=$?
-  if [ "$rc" -eq 1 ] && [ ! -s "$record" ]; then
+  if [ "$rc" -eq 0 ] && [ ! -s "$record" ]; then
     return 0
   fi
   return 1
@@ -216,7 +217,9 @@ require_regular_nonempty MISTRAL_MODEL "$MISTRAL_MODEL"
 require_regular_nonempty LLAMA31_MODEL "$LLAMA31_MODEL"
 require_regular_nonempty WIKI "$WIKI"
 
-for command_name in git sha256sum ldd fuser jq timeout realpath stat grep hostname find cut sed sort env; do
+[ -f "$TENANCY_PROBE" ] || fail_config "tenancy probe is not a regular file: $TENANCY_PROBE"
+
+for command_name in git sha256sum ldd python3 jq timeout realpath stat grep hostname find cut sed sort env; do
   command -v "$command_name" >/dev/null 2>&1 || fail_config "required command is unavailable: $command_name"
 done
 

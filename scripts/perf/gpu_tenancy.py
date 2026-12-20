@@ -10,19 +10,23 @@ closed when that does not work. It never closes or signals a holder.
 
 from __future__ import annotations
 
+import argparse
 import os
 import stat
 import subprocess
+import sys
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable
 
 DEFAULT_NODE = "/dev/dri/renderD128"
 DEBUGFS_DRI = "/sys/kernel/debug/dri"
 PROBE_TIMEOUT_S = 30
 ACTIVITY_INTERVAL_S = 1.0
 RENDER_MINOR_BASE = 128
+EXIT_GPU_BUSY = 70
+EXIT_PROBE_ERROR = 2
 # Columns after the command name: tgid dev master a uid magic name id. The command is a task
 # name and may contain spaces; the client name must be printable without whitespace.
 CLIENT_COLUMNS_AFTER_COMMAND = 8
@@ -187,3 +191,27 @@ def probe_holders(node: str = DEFAULT_NODE, *, runner: Callable[..., subprocess.
 
 def describe_holders(clients: list[DrmClient]) -> list[str]:
     return [client.describe() for client in clients]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fail-closed DRM client-list sole-tenancy probe (exit 0 idle, 70 held, 2 probe error)."
+    )
+    parser.add_argument("--node", default=DEFAULT_NODE, help="DRM device node (default: /dev/dri/renderD128)")
+    parser.add_argument("--timeout", type=float, default=PROBE_TIMEOUT_S, help="Per-command timeout in seconds")
+    parser.add_argument("--no-sample-activity", action="store_true", help="Skip 1 s fdinfo activity sampling")
+    args = parser.parse_args(argv)
+    try:
+        holders = probe_holders(args.node, timeout=args.timeout, sample_activity=not args.no_sample_activity)
+    except TenancyProbeError as exc:
+        print(f"Sole tenancy unproven: {exc}", file=sys.stderr)
+        return EXIT_PROBE_ERROR
+    if holders:
+        for line in describe_holders(holders):
+            print(line)
+        return EXIT_GPU_BUSY
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

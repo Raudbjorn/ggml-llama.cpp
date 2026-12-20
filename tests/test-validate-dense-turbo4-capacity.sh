@@ -4,12 +4,14 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_DRIVER="$SCRIPT_DIR/../scripts/validate-dense-turbo4-capacity.sh"
+SOURCE_TENANCY="$SCRIPT_DIR/../scripts/perf/gpu_tenancy.py"
 TEST_ROOT="$(mktemp -d -t p45a-contract.XXXXXX)"
 TEST_REPO="$TEST_ROOT/repo"
-mkdir -p "$TEST_REPO/scripts"
+mkdir -p "$TEST_REPO/scripts/perf"
 cp "$SOURCE_DRIVER" "$TEST_REPO/scripts/validate-dense-turbo4-capacity.sh"
+cp "$SOURCE_TENANCY" "$TEST_REPO/scripts/perf/gpu_tenancy.py"
 GIT_DEFAULT_HASH=sha1 git -C "$TEST_REPO" init -q
-git -C "$TEST_REPO" add scripts/validate-dense-turbo4-capacity.sh
+git -C "$TEST_REPO" add scripts/validate-dense-turbo4-capacity.sh scripts/perf/gpu_tenancy.py
 git -C "$TEST_REPO" -c user.name=Fixture -c user.email=fixture.invalid -c commit.gpgsign=false \
   commit -q -m "fixture driver"
 DRIVER="$TEST_REPO/scripts/validate-dense-turbo4-capacity.sh"
@@ -56,19 +58,26 @@ make_fixture() {
 printf 'libggml-sycl.so => %s (0x00000000)\n' "$FAKE_LIB"
 EOF
 
-  cat >"$FAKE_BIN/fuser" <<'EOF'
-#!/bin/bash
-count_file="$CALL_DIR/fuser"
-count=0
-[ ! -f "$count_file" ] || count="$(cat "$count_file")"
-printf '%s\n' "$((count + 1))" >"$count_file"
-printf '%s\n' "$*" >"$CALL_DIR/fuser-args"
-if [ "${FAKE_CASE:-}" = occupied ]; then
-  printf '                     USER        PID ACCESS COMMAND\n' >&2
-  printf '/dev/dri/renderD128: test       4242 F...m holder\n' >&2
-  exit 0
-fi
-exit 1
+  FAKE_TENANCY_PROBE="$FIXTURE/fake-tenancy-probe.py"
+  cat >"$FAKE_TENANCY_PROBE" <<'EOF'
+#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+call_dir = Path(os.environ["CALL_DIR"])
+count_file = call_dir / "tenancy"
+count = int(count_file.read_text().strip()) if count_file.exists() else 0
+count_file.write_text(f"{count + 1}\n")
+(call_dir / "tenancy-args").write_text(" ".join(sys.argv[1:]) + "\n")
+case = os.environ.get("FAKE_CASE", "")
+if case == "occupied":
+    print("pid 4242 kwin_wayland on card0 (uid 1000, client 11): idle")
+    raise SystemExit(70)
+if case == "probe_error":
+    print("Sole tenancy unproven: cannot read the DRM client list", file=sys.stderr)
+    raise SystemExit(2)
+raise SystemExit(0)
 EOF
 
   cat >"$FAKE_BIN/sycl-ls" <<'EOF'
@@ -190,10 +199,10 @@ esac
 printf '{"avg_ts":%s}\n' "$tps"
 EOF
 
-  chmod +x "$FAKE_BIN/ldd" "$FAKE_BIN/fuser" "$FAKE_BIN/sycl-ls" \
+  chmod +x "$FAKE_BIN/ldd" "$FAKE_BIN/sycl-ls" "$FAKE_TENANCY_PROBE" \
     "$BUILD_BIN/test-sycl-turbo-correctness" "$BUILD_BIN/llama-perplexity" "$BUILD_BIN/llama-bench"
   CORRECTNESS_BIN="$BUILD_BIN/test-sycl-turbo-correctness"
-  export FIXTURE FAKE_BIN BUILD_BIN BUILD_METADATA CALL_DIR MODEL_DIR MISTRAL_MODEL LLAMA31_MODEL WIKI FAKE_LIB CORRECTNESS_BIN
+  export FIXTURE FAKE_BIN BUILD_BIN BUILD_METADATA CALL_DIR MODEL_DIR MISTRAL_MODEL LLAMA31_MODEL WIKI FAKE_LIB CORRECTNESS_BIN FAKE_TENANCY_PROBE
 }
 
 run_driver() {
@@ -205,6 +214,7 @@ run_driver() {
     CALL_DIR="$CALL_DIR" \
     FAKE_LIB="$FAKE_LIB" \
     P45A_RUN_TIMEOUT=10 \
+    P45A_TENANCY_PROBE="$FAKE_TENANCY_PROBE" \
     BUILD_BIN="$BUILD_BIN" \
     CORRECTNESS_BIN="$CORRECTNESS_BIN" \
     MISTRAL_MODEL="$MISTRAL_MODEL" \
@@ -231,7 +241,7 @@ env PATH="$FAKE_BIN:$PATH" BUILD_BIN= OUT_DIR="$out" SOURCE_SHA="$SOURCE_SHA" "$
 rc=$?
 set -e
 assert_status "$out" 2 ERROR "$rc"
-[ ! -e "$CALL_DIR/fuser" ] || fail "missing-input case touched GPU occupancy"
+[ ! -e "$CALL_DIR/tenancy" ] || fail "missing-input case touched GPU occupancy"
 [ ! -e "$CALL_DIR/harness" ] || fail "missing-input case invoked harness"
 pass "missing required input returns ERROR=2 before GPU work"
 
@@ -245,7 +255,7 @@ run_driver bad_build_metadata "$out"
 rc=$?
 set -e
 assert_status "$out" 2 ERROR "$rc"
-[ ! -e "$CALL_DIR/fuser" ] || fail "bad build metadata touched GPU occupancy"
+[ ! -e "$CALL_DIR/tenancy" ] || fail "bad build metadata touched GPU occupancy"
 pass "mismatched build metadata returns ERROR=2 before GPU work"
 
 make_fixture occupied
@@ -257,6 +267,16 @@ set -e
 assert_status "$out" 3 PARK "$rc"
 [ ! -e "$CALL_DIR/bench" ] || fail "occupied case invoked a timing leg"
 pass "occupied render node returns PARK=3 before timing"
+
+make_fixture probe-error
+out="$FIXTURE/out"
+set +e
+run_driver probe_error "$out"
+rc=$?
+set -e
+assert_status "$out" 3 PARK "$rc"
+[ ! -e "$CALL_DIR/bench" ] || fail "probe-error case invoked a timing leg"
+pass "unreadable DRM client list returns PARK=3 before timing"
 
 make_fixture harness-fail
 out="$FIXTURE/out"
@@ -387,13 +407,13 @@ for model in mistral llama31; do
 done
 grep -Fq 'ONEAPI_DEVICE_SELECTOR=test-selector' "$out/commands.txt" \
   || fail "commands.txt did not preserve shell-escaped environment"
-grep -Fq 'fuser -v /dev/dri/renderD999' "$out/commands.txt" \
+grep -Fq "python3 $FAKE_TENANCY_PROBE --node /dev/dri/renderD999" "$out/commands.txt" \
   || fail "commands.txt did not record the paired render node"
-[ "$(cat "$CALL_DIR/fuser-args")" = "-v /dev/dri/renderD999" ] \
+[ "$(cat "$CALL_DIR/tenancy-args")" = "--node /dev/dri/renderD999" ] \
   || fail "GPU occupancy probe did not use the paired render node"
 grep -Fq '\ ' "$out/commands.txt" \
   || fail "commands.txt does not demonstrate shell escaping"
 pass "complete fixture returns GO=0 with all durable artifacts"
 
-[ "$PASS_COUNT" -eq 10 ] || fail "expected 10 contract cases, observed $PASS_COUNT"
+[ "$PASS_COUNT" -eq 11 ] || fail "expected 11 contract cases, observed $PASS_COUNT"
 printf '== summary: %s contract cases passed ==\n' "$PASS_COUNT"
