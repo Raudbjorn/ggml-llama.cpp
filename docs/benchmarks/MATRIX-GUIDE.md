@@ -287,8 +287,10 @@ was performed for this guide.
 
 ## Copies and maintenance
 
-There are 3,394 files in [matrix-1006/](matrix-1006/) in this snapshot. The
-[oneapi-ab copy](oneapi-ab/matrix-1006/) has matching paths: 3,393 are
+There are 3,276 tracked files in [matrix-1006/](matrix-1006/) in this snapshot
+(118 additional ignored entries are recorded only in
+[FILES-unarchived.tsv](FILES-unarchived.tsv)). The
+[oneapi-ab copy](oneapi-ab/matrix-1006/) has matching tracked paths: 3,275 are
 byte-identical; only `wgclean-aborted-relaunch/wg16.r0.vmstat` differs.
 The root `matrix*` scripts and launcher logs checked against their
 `oneapi-ab/` counterparts are identical. Do not count the second tree as an
