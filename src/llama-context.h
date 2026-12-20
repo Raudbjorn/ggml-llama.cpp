@@ -59,7 +59,8 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
-    ggml_status last_sync_status = GGML_STATUS_SUCCESS;
+    ggml_status last_sync_status      = GGML_STATUS_SUCCESS;
+    bool        last_sync_device_lost = false;
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;

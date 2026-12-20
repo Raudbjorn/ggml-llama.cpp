@@ -90,7 +90,27 @@ The configure half of this recipe was smoke-tested at `415e4111a` in
 
 ## Content-based provenance checklist
 
-Record all of the following with every result:
+For an automated compile + build + runtime SBOM (source SHA, CMake
+`build-sbom-compile.json`, compiler/SPIR-V/AOT toolchains, linked + live
+`dlopen` libraries including oneAPI/MKL/oneDNN/UR/Level-Zero/NEO/IGC/gmmlib
+with package owners and SHA-256s, GPU driver/sysfs/GuC firmware, allowlisted
+runtime env, and optional model/corpus SHA-256s), run:
+
+```bash
+# Generate sbom.json + sbom.md in the build directory (or any results dir):
+ninja -C "$BUILD" sbom
+python3 scripts/collect-sbom.py --build-dir "$BUILD" \
+  --model "$MODEL_1" --input "$EVAL_CORPUS" --format both --out-dir results/run-01
+
+# Wrap any test/benchmark command and capture pre/post GPU fault deltas:
+python3 scripts/collect-sbom.py --build-dir "$BUILD" --out-dir results/run-01 -- \
+  "$BUILD/bin/llama-bench" -m "$MODEL_1" -ngl 99 -fa 1
+
+# Diff two runs (exit 2 on critical driver/kernel/firmware/library drift):
+python3 scripts/collect-sbom.py --diff base/sbom.json cand/sbom.json --fail-on-diff
+```
+
+Manual equivalent checklist (record all of the following with every result):
 
 ```bash
 git -C "$SRC" rev-parse HEAD

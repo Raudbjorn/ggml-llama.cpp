@@ -1,3 +1,4 @@
+#include "../src/llama-hparams.h"
 #include "../src/llama-kv-cache.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -5,6 +6,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <vector>
 
 static int failures = 0;
@@ -125,6 +127,83 @@ static void test_auto_asymmetric_turbo_k() {
         false, "asymmetric K/V type already beats both triggers");
 }
 
+static void test_hybrid_ssm_max_gqa_ratio() {
+    // Hybrid SSM/GDN model: layers 0..2 are recurrent (no KV, n_head_kv == 0),
+    // layer 3 is full attention (16 Q heads / 2 KV heads = 8:1),
+    // layer 7 is full attention (16 Q heads / 4 KV heads = 4:1).
+    llama_hparams hparams = {};
+    hparams.n_layer_all = 8;
+    std::iota(hparams.kv_source_impl.begin(), hparams.kv_source_impl.end(), 0);
+    hparams.n_head_arr.fill(16);
+    hparams.n_head_kv_arr.fill(0);
+    hparams.n_head_kv_arr[3] = 2;
+    hparams.n_head_kv_arr[7] = 4;
+    hparams.set_recr_pattern(4, false);
+    // Layer 5 shares KV from layer 3 (has_kv(5) == false) with bogus head count to ensure it is skipped.
+    hparams.kv_source_impl[5] = 3;
+    hparams.n_head_kv_arr[5]  = 1;
+
+    check(
+        (int) llama_kv_cache_max_gqa_ratio(hparams),
+        8, "hybrid SSM scans KV-bearing layers instead of collapsing on layer 0");
+
+    // Empty layer count must return 1 without out-of-bounds abort.
+    llama_hparams empty_hparams = {};
+    empty_hparams.n_layer_all = 0;
+    check(
+        (int) llama_kv_cache_max_gqa_ratio(empty_hparams),
+        1, "empty hparams returns safe gqa_ratio 1");
+}
+
+static void test_moe_v_floor_and_ordering() {
+    // B4 MoE 4-bit V floor promotes turbo2/3 -> turbo4 on MoE (n_expert > 0).
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_TURBO2_0, nullptr),
+        GGML_TYPE_TURBO4_0, "MoE turbo2 V upgrades to turbo4");
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_TURBO3_0, nullptr),
+        GGML_TYPE_TURBO4_0, "MoE turbo3 V upgrades to turbo4");
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_TURBO4_0, nullptr),
+        GGML_TYPE_TURBO4_0, "MoE turbo4 V stays turbo4");
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_Q8_0, nullptr),
+        GGML_TYPE_Q8_0, "MoE q8_0 V stays q8_0");
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_F16, nullptr),
+        GGML_TYPE_F16, "MoE f16 V stays f16");
+
+    // Dense models (n_expert == 0) are unchanged.
+    check(
+        llama_kv_cache_apply_moe_v_floor(0, GGML_TYPE_TURBO2_0, nullptr),
+        GGML_TYPE_TURBO2_0, "dense turbo2 V stays turbo2");
+    check(
+        llama_kv_cache_apply_moe_v_floor(0, GGML_TYPE_TURBO3_0, nullptr),
+        GGML_TYPE_TURBO3_0, "dense turbo3 V stays turbo3");
+
+    // Opt-out via TURBO_MOE_V_FLOOR=0 preserves requested V type.
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_TURBO2_0, "0"),
+        GGML_TYPE_TURBO2_0, "TURBO_MOE_V_FLOOR=0 opts out for turbo2");
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_TURBO3_0, "0"),
+        GGML_TYPE_TURBO3_0, "TURBO_MOE_V_FLOOR=0 opts out for turbo3");
+    check(
+        llama_kv_cache_apply_moe_v_floor(128, GGML_TYPE_TURBO2_0, "1"),
+        GGML_TYPE_TURBO4_0, "TURBO_MOE_V_FLOOR=1 keeps floor enabled");
+
+    // Ordering invariant: C7 runs on requested V first, then B4 promotes V,
+    // which suppresses Boundary-V mode 7 auto-enable on MoE.
+    const ggml_type req_k = GGML_TYPE_TURBO2_0;
+    const ggml_type req_v = GGML_TYPE_TURBO2_0;
+    const bool upgrade_k = llama_kv_cache_auto_asymmetric_turbo_k(false, 8, true, req_k, req_v);
+    const ggml_type eff_v = llama_kv_cache_apply_moe_v_floor(128, req_v, nullptr);
+    const int eff_mode = llama_kv_cache_adaptive_mode(nullptr, eff_v, 48);
+    check(upgrade_k ? 1 : 0, 1, "C7 upgrades K before B4 changes V");
+    check(eff_v, GGML_TYPE_TURBO4_0, "B4 upgrades MoE turbo2 V to turbo4");
+    check(eff_mode, 0, "B4 suppresses Boundary-V mode 7 auto-enable on MoE");
+}
+
 static void test_cpu_rejects_quants_first_q8() {
     ggml_init_params params = { 16 * 1024, nullptr, true };
     ggml_context * ctx = ggml_init(params);
@@ -229,6 +308,8 @@ int main() {
 
     test_q8_kv_repack_round_trip();
     test_auto_asymmetric_turbo_k();
+    test_hybrid_ssm_max_gqa_ratio();
+    test_moe_v_floor_and_ordering();
     test_cpu_rejects_quants_first_q8();
     test_turbo_head_dims();
     test_gqa_width_eff();

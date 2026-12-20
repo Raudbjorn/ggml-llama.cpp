@@ -37,6 +37,7 @@ typedef struct {
 } ggml_backend_sycl_failure;
 
 GGML_BACKEND_API ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml_backend_t backend);
+GGML_BACKEND_API ggml_backend_sycl_failure ggml_backend_sycl_device_consume_last_failure(ggml_backend_dev_t dev);
 
 // devide buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_buffer_type(int device);

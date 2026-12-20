@@ -11,6 +11,7 @@
 //
 
 #include "common.hpp"
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <sycl/backend.hpp>
@@ -22,6 +23,22 @@
 #include "ggml-impl.h"
 
 thread_local int g_sycl_current_device_id = -1;
+
+static std::atomic<bool> g_sycl_device_lost[GGML_SYCL_MAX_DEVICES] = {};
+
+bool ggml_sycl_device_is_lost(int device) {
+  if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+    return false;
+  }
+  return g_sycl_device_lost[device].load(std::memory_order_acquire);
+}
+
+void ggml_sycl_device_mark_lost(int device, bool lost) {
+  if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+    return;
+  }
+  g_sycl_device_lost[device].store(lost, std::memory_order_release);
+}
 
 int get_current_device_id() {
   if (g_sycl_current_device_id >= 0) {
@@ -36,31 +53,29 @@ void* ggml_sycl_host_malloc(size_t size) try {
     return nullptr;
   }
 
-  void* ptr = nullptr;
-  // allow to use dpct::get_in_order_queue() for host malloc
-  dpct::err0 err = CHECK_TRY_ERROR(
-      ptr = (void*)sycl::malloc_host(size, dpct::get_in_order_queue()));
-
-  if (err != 0) {
-    // clear the error
-    GGML_LOG_ERROR("WARNING: failed to allocate %.2f MB of pinned memory: %s\n", size / 1024.0 / 1024.0,    "syclGetErrorString is not supported");
+  void* ptr = (void*)sycl::malloc_host(size, dpct::get_in_order_queue());
+  if (!ptr) {
+    GGML_LOG_ERROR("WARNING: failed to allocate %.2f MB of pinned memory\n", size / 1024.0 / 1024.0);
     return nullptr;
   }
 
   return ptr;
 } catch (sycl::exception const& exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+  GGML_LOG_ERROR("%s: SYCL host_malloc failed: %s\n", __func__, exc.what());
+  return nullptr;
 }
 
 void ggml_sycl_host_free(void* ptr) try {
-  // allow to use dpct::get_in_order_queue() for host malloc
-  SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(ptr, dpct::get_in_order_queue())));
+  if (!ptr) {
+    return;
+  }
+  // Guardrail A: avoid blocking/aborting teardown on a lost device.
+  if (ggml_sycl_device_is_lost(get_current_device_id())) {
+    return;
+  }
+  sycl::free(ptr, dpct::get_in_order_queue());
 } catch (sycl::exception const& exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+  GGML_LOG_ERROR("%s: SYCL host_free failed: %s\n", __func__, exc.what());
 }
 
 bool gpu_has_xmx(sycl::device &dev) {
@@ -207,41 +222,74 @@ void * ggml_sycl_malloc_device(size_t size, sycl::queue &q, ggml_sycl_mem_type t
     return ptr;
 }
 
-void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
-    if (!ptr) return;
+static int ggml_sycl_dev_alloc_untrack(void * ptr) {
+    int alloc_device = -1;
     {
         std::lock_guard<std::mutex> lock(g_ggml_sycl_dev_alloc_mutex);
         auto it = g_ggml_sycl_dev_allocs.find(ptr);
         if (it != g_ggml_sycl_dev_allocs.end()) {
-            const int device = it->second.first;
-            g_ggml_sycl_dev_alloc_bytes[device] -= it->second.second;
-            if (g_ggml_sycl_dev_alloc_bytes[device] == 0) {
-                g_ggml_sycl_dev_free_baseline[device] = 0;
+            alloc_device = it->second.first;
+            g_ggml_sycl_dev_alloc_bytes[alloc_device] -= it->second.second;
+            if (g_ggml_sycl_dev_alloc_bytes[alloc_device] == 0) {
+                g_ggml_sycl_dev_free_baseline[alloc_device] = 0;
             }
             g_ggml_sycl_dev_allocs.erase(it);
         }
     }
     ggml_sycl_memtrace_del(ptr);
-#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
-    if (ggml_sycl_use_level_zero_device_alloc(q)) {
-        auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
-        zeMemFree(ze_ctx, ptr);
+    return alloc_device;
+}
+
+void ggml_sycl_free_device(void *ptr, sycl::queue &q) {
+    if (!ptr) return;
+    const int alloc_device = ggml_sycl_dev_alloc_untrack(ptr);
+    // Guardrail A: avoid blocking/crashing inside zeMemFree/sycl::free on a lost device.
+    if (alloc_device >= 0 && ggml_sycl_device_is_lost(alloc_device)) {
         return;
     }
+    try {
+#ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+        if (ggml_sycl_use_level_zero_device_alloc(q)) {
+            auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
+            zeMemFree(ze_ctx, ptr);
+            return;
+        }
 #endif
-    SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(ptr, q)));
+        sycl::free(ptr, q);
+    } catch (sycl::exception const& exc) {
+        GGML_LOG_ERROR("%s: SYCL free_device failed: %s\n", __func__, exc.what());
+    }
 }
 
 void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> streams) {
     for (int i = 0; i < ggml_sycl_info().device_count; ++i) {
+        const bool dev_lost = ggml_sycl_device_is_lost(i);
         for (int64_t is = 0; is < GGML_SYCL_MAX_STREAMS; ++is) {
             if (extra->events[i][is] != nullptr) {
-                SYCL_CHECK(CHECK_TRY_ERROR(dpct::destroy_event(extra->events[i][is])));
+                if (!dev_lost) {
+                    try {
+                        dpct::destroy_event(extra->events[i][is]);
+                    } catch (sycl::exception const& exc) {
+                        GGML_LOG_ERROR("%s: SYCL destroy_event failed: %s\n", __func__, exc.what());
+                    }
+                }
+                extra->events[i][is] = nullptr;
             }
         }
-        if (extra->data_device[i] != nullptr && streams.size()>0) {
-            ggml_sycl_set_device(i);
-            SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(extra->data_device[i], *(streams[i]))));
+        if (extra->data_device[i] != nullptr && streams.size() > (size_t) i && streams[i] != nullptr) {
+            if (!dev_lost) {
+                try {
+                    ggml_sycl_set_device(i);
+                    streams[i]->wait();
+                    ggml_sycl_free_device(extra->data_device[i], *(streams[i]));
+                } catch (sycl::exception const& exc) {
+                    GGML_LOG_ERROR("%s: SYCL free extra data_device failed: %s\n", __func__, exc.what());
+                }
+            } else {
+                // Keep allocation accounting clean without touching the lost device.
+                ggml_sycl_dev_alloc_untrack(extra->data_device[i]);
+            }
+            extra->data_device[i] = nullptr;
         }
     }
     delete extra;

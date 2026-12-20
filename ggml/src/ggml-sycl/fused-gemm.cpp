@@ -1187,8 +1187,7 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
     if (!tiles_dev.get() || !packed_b.get() || (std::is_same_v<typename S::tsb, fg_half> && !scales.alloc(rows))) {
         return false;
     }
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_grouped_gemm_tile))));
+    stream->memcpy(tiles_dev.get(), tiles.data(), n_tiles * sizeof(ggml_sycl_grouped_gemm_tile));
 
     grouped_gemm_pack_b<S>(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, scales.get(), rows, stream);
     ggml_sycl_grouped_gemm_rows dst_rows = {};

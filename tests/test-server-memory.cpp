@@ -102,6 +102,57 @@ int main() {
         }, free_bytes, total_bytes));
         assert(free_bytes == 0 && total_bytes == 0);
     }
+
+    // Sysman device resolution: UUID match (multi-GPU reordered), PCI BDF fallback,
+    // zeroed UUID ignored, UUID priority over PCI, and no-match sentinel.
+    {
+        ggml_sycl_device_identity target = {};
+        target.has_uuid = true;
+        target.uuid = { 0x86, 0x80, 0xa0, 0x56, 0x08, 0, 0, 0, 0x03, 0, 0, 0, 0, 0, 0, 1 };
+        target.has_pci = true;
+        target.pci_domain = 0; target.pci_bus = 3; target.pci_device = 0; target.pci_function = 0;
+
+        ggml_sycl_device_identity other = {};
+        other.has_uuid = true;
+        other.uuid = { 0x86, 0x80, 0xa0, 0x56, 0x08, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 2 };
+        other.has_pci = true;
+        other.pci_domain = 0; other.pci_bus = 4; other.pci_device = 0; other.pci_function = 0;
+
+        ggml_sycl_device_identity pci_only = {};
+        pci_only.has_uuid = false;
+        pci_only.has_pci = true;
+        pci_only.pci_domain = 0; pci_only.pci_bus = 3; pci_only.pci_device = 0; pci_only.pci_function = 0;
+
+        ggml_sycl_device_identity zero_uuid_other_pci = {};
+        zero_uuid_other_pci.has_uuid = true;
+        zero_uuid_other_pci.uuid = {};
+        zero_uuid_other_pci.has_pci = true;
+        zero_uuid_other_pci.pci_domain = 0; zero_uuid_other_pci.pci_bus = 9; zero_uuid_other_pci.pci_device = 0; zero_uuid_other_pci.pci_function = 0;
+
+        // Exact UUID match wins even when PCI-only candidate comes earlier.
+        const ggml_sycl_device_identity list_uuid_prio[] = { other, pci_only, target };
+        assert(ggml_sycl_match_sysman_device(target, 3, [&](size_t i, ggml_sycl_device_identity & out) {
+            out = list_uuid_prio[i];
+            return true;
+        }) == 2);
+
+        // Zeroed target UUID never false-matches a zeroed candidate UUID; falls back to PCI BDF.
+        ggml_sycl_device_identity target_zero_uuid = target;
+        target_zero_uuid.uuid = {};
+        const ggml_sycl_device_identity list_pci_fallback[] = { zero_uuid_other_pci, other, pci_only };
+        assert(ggml_sycl_match_sysman_device(target_zero_uuid, 3, [&](size_t i, ggml_sycl_device_identity & out) {
+            out = list_pci_fallback[i];
+            return true;
+        }) == 2);
+
+        // No match returns count.
+        const ggml_sycl_device_identity list_no_match[] = { zero_uuid_other_pci, other };
+        assert(ggml_sycl_match_sysman_device(target, 2, [&](size_t i, ggml_sycl_device_identity & out) {
+            out = list_no_match[i];
+            return true;
+        }) == 2);
+    }
+
     unsigned interval = 0;
     assert(server_memory_interval(nullptr, interval) && interval == 50);
     for (const char * value : {"10", "50", "1000"}) {

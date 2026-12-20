@@ -308,8 +308,7 @@ static ggml_sycl_device_info ggml_sycl_init() {
             continue;
         }
 
-        SYCL_CHECK(CHECK_TRY_ERROR(dpct::get_device_info(
-            prop, device)));
+        dpct::get_device_info(prop, device);
 
         GGML_ASSERT(info.device_count < GGML_SYCL_MAX_DEVICES);
 
@@ -411,8 +410,7 @@ ggml_sycl_device_info & ggml_sycl_info() {
 static void print_device_detail(int id, sycl::device &device, std::string device_type) {
 
     dpct::device_info prop;
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        dpct::get_device_info(prop, device)));
+    dpct::get_device_info(prop, device);
 
     std::string version;
     version += std::to_string(prop.get_major_version());
@@ -580,9 +578,19 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_dynamic_required_precision =
             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_REQUIRED_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_F32);
 
-        // g_ggml_sycl_use_level_zero_api is initialized early in ggml_sycl_init()
-        // (before this function may run), since large buffers can be allocated
-        // ahead of ggml_check_sycl(). Do not overwrite it here.
+        // Ensure ggml_sycl_info() runs before checking g_ggml_sycl_use_level_zero_api:
+        // ggml_sycl_init() sets g_ggml_sycl_use_level_zero_api based on
+        // info.ext_oneapi_level_zero and GGML_SYCL_USE_LEVEL_ZERO_API. Checking it
+        // earlier left it stuck at 0, forcing GGML_SYCL_GET_MEM_API to SYCL API
+        // and mis-logging GGML_SYCL_USE_LEVEL_ZERO_API: 0 on startup.
+        if (CHECK_TRY_ERROR(g_all_sycl_device_count =
+                            ggml_sycl_info().device_count) != 0) {
+            initialized = true;
+            g_sycl_loaded = false;
+            return;
+        }
+        GGML_ASSERT(g_all_sycl_device_count <= GGML_SYCL_MAX_DEVICES);
+
         g_ggml_sycl_dev2dev_memcpy = ggml_sycl_get_env("GGML_SYCL_DEV2DEV_MEMCPY", DEV2DEV_MEMCPY_SYCL);
         g_ggml_sycl_get_mem_api = ggml_sycl_get_env("GGML_SYCL_GET_MEM_API", MEMORY_API_TYPE_LEVEL_ZERO);
         if (g_ggml_sycl_use_level_zero_api == 0) {
@@ -810,14 +818,6 @@ static void ggml_check_sycl() try {
         }
 #endif
 #endif
-        if (CHECK_TRY_ERROR(g_all_sycl_device_count =
-                            ggml_sycl_info().device_count) != 0) {
-            initialized = true;
-            g_sycl_loaded = false;
-            return;
-        }
-        GGML_ASSERT(g_all_sycl_device_count <= GGML_SYCL_MAX_DEVICES);
-
         if (g_all_sycl_device_count == 0) {
             GGML_LOG_WARN("%s: no usable SYCL GPU devices found; CPU fallback remains available\n", __func__);
         }
@@ -830,15 +830,9 @@ static void ggml_check_sycl() try {
     }
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL initialization failed: %s\n", __func__, exc.what());
+    g_sycl_loaded = false;
 }
-
-/*
-device_index: device index from 0 to n (continue numbers).
-    It is used for device select/set in SYCL backend internal data structure.
-*/
 inline void check_allow_gpu_index(const int device_index) {
   if (device_index >= ggml_sycl_info().device_count) {
     char error_buf[256];
@@ -865,9 +859,7 @@ void ggml_backend_sycl_get_gpu_list(int *id_list, int max_len) try {
     return;
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL get_gpu_list failed: %s\n", __func__, exc.what());
 }
 
 inline void free_aligned_mem_host(void * memblock) {
@@ -879,6 +871,8 @@ inline void free_aligned_mem_host(void * memblock) {
 }
 
 // sycl buffer
+
+static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc);
 
 struct ggml_backend_sycl_buffer_context {
     // pinned staging for uploads; the host fills one slot while the previous one transfers
@@ -915,12 +909,30 @@ struct ggml_backend_sycl_buffer_context {
     void drop_host_staging() {
         for (size_t i = 0; i < staging.submitted.size(); ++i) {
             if (staging.submitted[i]) {
-                staging.events[i].wait_and_throw();
+                if (!ggml_sycl_device_is_lost(device)) {
+                    try {
+                        staging.events[i].wait_and_throw();
+                    } catch (sycl::exception const & exc) {
+                        GGML_LOG_ERROR("%s: SYCL staging wait failed: %s\n", __func__, exc.what());
+                        if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                            ggml_sycl_device_mark_lost(device, true);
+                        }
+                    }
+                }
                 staging.submitted[i] = false;
             }
         }
         if (staging.data != nullptr) {
-            sycl::free(staging.data, *stream);
+            if (!ggml_sycl_device_is_lost(device)) {
+                try {
+                    sycl::free(staging.data, *stream);
+                } catch (sycl::exception const & exc) {
+                    GGML_LOG_ERROR("%s: SYCL staging free failed: %s\n", __func__, exc.what());
+                    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                        ggml_sycl_device_mark_lost(device, true);
+                    }
+                }
+            }
             staging.data = nullptr;
         }
     }
@@ -928,15 +940,32 @@ struct ggml_backend_sycl_buffer_context {
     ~ggml_backend_sycl_buffer_context() {
         drop_host_staging();
         if (download_staging != nullptr) {
-            sycl::free(download_staging, *stream);
+            if (!ggml_sycl_device_is_lost(device)) {
+                try {
+                    sycl::free(download_staging, *stream);
+                } catch (sycl::exception const & exc) {
+                    GGML_LOG_ERROR("%s: SYCL download_staging free failed: %s\n", __func__, exc.what());
+                    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                        ggml_sycl_device_mark_lost(device, true);
+                    }
+                }
+            }
             download_staging = nullptr;
         }
         if (owns_data && dev_ptr != nullptr) {
-            ggml_sycl_set_device(device);
-            if (is_usm_system)
+            if (is_usm_system) {
                 free_aligned_mem_host(dev_ptr);
-            else
-                SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(dev_ptr, *stream)));
+            } else if (!ggml_sycl_device_is_lost(device)) {
+                try {
+                    ggml_sycl_set_device(device);
+                    ggml_sycl_free_device(dev_ptr, *stream);
+                } catch (sycl::exception const & exc) {
+                    GGML_LOG_ERROR("%s: SYCL buffer free failed: %s\n", __func__, exc.what());
+                    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                        ggml_sycl_device_mark_lost(device, true);
+                    }
+                }
+            }
         }
 
         //release extra used by tensors
@@ -951,8 +980,25 @@ static const char * ggml_backend_sycl_buffer_type_get_name(ggml_backend_buffer_t
 struct ggml_backend_sycl_device_context;
 static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_device(ggml_backend_dev_t dev);
 static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_backend(ggml_backend_t backend);
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_device_index(int device);
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_buffer(ggml_backend_buffer_t buffer);
 static void ggml_backend_sycl_record_failed_status(ggml_backend_sycl_device_context * dev_ctx);
+static void ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context * dev_ctx, ggml_backend_sycl_failure_cause cause, int raw_code);
 static void ggml_backend_sycl_record_failed_exception(ggml_backend_sycl_device_context * dev_ctx, const sycl::exception & exc);
+static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc);
+
+static thread_local int g_sycl_attributed_failed_device = -1;
+
+static void ggml_backend_sycl_record_buffer_exception(ggml_backend_buffer_t buffer, int device, const sycl::exception & exc) {
+    auto * dev_ctx = ggml_backend_sycl_device_context_from_buffer(buffer);
+    if (dev_ctx == nullptr) {
+        dev_ctx = ggml_backend_sycl_device_context_from_device_index(device);
+    }
+    ggml_backend_sycl_record_failed_exception(dev_ctx, exc);
+    if (dev_ctx == nullptr && ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+        ggml_sycl_device_mark_lost(device, true);
+    }
+}
 #ifdef GGML_SYCL_TESTING
 static void ggml_backend_sycl_test_maybe_record_sync_failure(ggml_backend_sycl_device_context * dev_ctx);
 #endif
@@ -965,14 +1011,14 @@ static bool ggml_backend_buffer_is_sycl(ggml_backend_buffer_t buffer) {
 static void
 ggml_backend_sycl_buffer_free_buffer(ggml_backend_buffer_t buffer) try {
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
-    ggml_sycl_set_device(ctx->device);
+    if (!ggml_sycl_device_is_lost(ctx->device)) {
+        ggml_sycl_set_device(ctx->device);
+    }
 
     delete ctx;
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_free_buffer failed: %s\n", __func__, exc.what());
 }
 
 static void * ggml_backend_sycl_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -1039,24 +1085,38 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
         size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
 
         if (padded_size > original_size && tensor->view_src == nullptr) {
-            SYCL_CHECK(CHECK_TRY_ERROR(ctx->stream->memset(
+            if (ggml_sycl_device_is_lost(ctx->device)) {
+                return GGML_STATUS_FAILED;
+            }
+            ctx->stream->memset(
                 (char *)tensor->data + original_size, 0,
-                padded_size - original_size).wait()));
+                padded_size - original_size).wait();
         }
     }
     return GGML_STATUS_SUCCESS;
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_init_tensor failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
+    return GGML_STATUS_FAILED;
 }
 
 // allocates the pinned upload staging on first use; returns false if staging is disabled or the allocation failed
 static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx) {
     const int n_slots = g_ggml_sycl_upload_staging_slots;
     if (n_slots > 0 && ctx->staging.data == nullptr) {
-        ctx->staging.data = sycl::malloc_host(n_slots * ctx->staging_slot_size, *ctx->stream);
+        try {
+            ctx->staging.data = sycl::malloc_host(n_slots * ctx->staging_slot_size, *ctx->stream);
+        } catch (sycl::exception const & exc) {
+            if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                throw;
+            }
+            GGML_LOG_WARN("%s: SYCL pinned upload staging allocation failed (%s); falling back to host bounce buffer\n",
+                          __func__, exc.what());
+            ctx->staging.data = nullptr;
+            return false;
+        }
         if (ctx->staging.data != nullptr) {
             ctx->staging.events.resize(n_slots);
             ctx->staging.submitted.assign(n_slots, false);
@@ -1073,6 +1133,12 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        GGML_LOG_ERROR("%s: skipping set_tensor on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
     ggml_sycl_set_device(ctx->device);
 
     // copy through pinned memory so the device never reads mmap()ed pages directly
@@ -1101,22 +1167,21 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     }
 
     auto stream = &(dpct::dev_mgr::instance().get_device(ctx->device).default_queue());
-    SYCL_CHECK(CHECK_TRY_ERROR(dpct::dev_mgr::instance().get_device(ctx->device).queues_wait_and_throw()));
+    dpct::dev_mgr::instance().get_device(ctx->device).queues_wait_and_throw();
 #ifndef _WIN32
     // Note: Use host buffer to save the data from mmap(), then copy to device. It's workaround for mmap() issue on PVC GPU.
     // This function will be called during load model from disk. Use memory buffer replace dynamic won't save more time and brings potential memory leak risk here.
-    char * host_buf = (char *) malloc(size);
-    memcpy(host_buf, data, size);
-    SYCL_CHECK(CHECK_TRY_ERROR((*stream).memcpy((char *) tensor->data + offset, host_buf, size).wait()));
-    free(host_buf);
+    std::vector<char> host_buf(size);
+    memcpy(host_buf.data(), data, size);
+    (*stream).memcpy((char *) tensor->data + offset, host_buf.data(), size).wait();
 #else
-    SYCL_CHECK(CHECK_TRY_ERROR((*stream).memcpy((char *) tensor->data + offset, data, size).wait()));
+    (*stream).memcpy((char *) tensor->data + offset, data, size).wait();
 #endif
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_set_tensor failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 // Copy n_copies rows in one call. -sm tensor uploads split weights this way; the generic fallback does one set_tensor per row.
@@ -1125,6 +1190,12 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
                                                    size_t n_copies, size_t stride_tensor,
                                                    size_t stride_data) try {
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        GGML_LOG_ERROR("%s: skipping set_tensor_2d on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
 
@@ -1157,9 +1228,9 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     }
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_set_tensor_2d failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 // Reads go through a pinned block, as a copy into pageable memory is slow, and the caller often hands over fresh
@@ -1218,20 +1289,24 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        GGML_LOG_ERROR("%s: skipping get_tensor on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
 
     ggml_sycl_set_device(ctx->device);
     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
 
     if (!ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size)) {
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            stream.memcpy(data, (const char *)tensor->data + offset, size)
-                .wait()));
+        stream.memcpy(data, (const char *)tensor->data + offset, size).wait();
     }
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_get_tensor failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
@@ -1291,7 +1366,7 @@ static void dev2dev_memcpy(int device_dst, sycl::queue &q_dst, int device_src, s
                                                           sycl::ext::oneapi::peer_access::access_supported)) {
             GGML_SYCL_DEBUG("[SYCL] dev2dev memcpy by SYCL\n");
             q_dst.get_device().ext_oneapi_enable_peer_access(q_src.get_device());
-            SYCL_CHECK(CHECK_TRY_ERROR(q_dst.memcpy(ptr_dst, ptr_src, size).wait()));
+            q_dst.memcpy(ptr_dst, ptr_src, size).wait();
             return;
         }
     }
@@ -1317,28 +1392,30 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     if (is_cpy_supported) {
         ggml_backend_sycl_buffer_context * src_ctx = (ggml_backend_sycl_buffer_context *)src->buffer->context;
         ggml_backend_sycl_buffer_context * dst_ctx = (ggml_backend_sycl_buffer_context *)dst->buffer->context;
+        if (ggml_sycl_device_is_lost(src_ctx->device) || ggml_sycl_device_is_lost(dst_ctx->device)) {
+            GGML_LOG_ERROR("%s: skipping cpy_tensor on lost SYCL device\n", __func__);
+            if (ggml_sycl_device_is_lost(src_ctx->device)) {
+                ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(src->buffer),
+                                                      GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+            }
+            if (ggml_sycl_device_is_lost(dst_ctx->device)) {
+                ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(dst->buffer),
+                                                      GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+            }
+            return false;
+        }
 
-        ggml_sycl_set_device(src_ctx->device);
-        /*
-        DPCT1009:198: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw()));
+        try {
+            ggml_sycl_set_device(src_ctx->device);
+            dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw();
+        } catch (const sycl::exception & exc) {
+            GGML_LOG_ERROR("%s: SYCL buffer_cpy_tensor failed draining src device %d: %s\n",
+                           __func__, src_ctx->device, exc.what());
+            ggml_backend_sycl_record_buffer_exception(src->buffer, src_ctx->device, exc);
+            return false;
+        }
         ggml_sycl_set_device(dst_ctx->device);
-        /*
-        DPCT1009:199: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
-        /*
-        DPCT1009:200: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
+        dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw();
 
         queue_ptr stream_dst = dst_ctx->stream;
         queue_ptr stream_src = src_ctx->stream;
@@ -1347,61 +1424,61 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
 
-//todo, it's known issue：error in device2device cross GPUs. reused when the issue is fixed. DON"T remove
-#if 0
-        SYCL_CHECK(CHECK_TRY_ERROR((*stream).memcpy(
-            (char *)dst->data, (const char *)src->data, size).wait()));
-
-        /*
-        DPCT1009:201: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw()));
-#endif
         return true;
     }
     return false;
     GGML_UNUSED(buffer);
 } catch (const sycl::exception & exc) {
-    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
-    std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_cpy_tensor failed: %s\n", __func__, exc.what());
+    if (dst != nullptr && dst->buffer != nullptr && ggml_backend_buffer_is_sycl(dst->buffer)) {
+        auto * dst_ctx = (ggml_backend_sycl_buffer_context *) dst->buffer->context;
+        ggml_backend_sycl_record_buffer_exception(dst->buffer, dst_ctx->device, exc);
+    }
+    return false;
 }
 
 static void ggml_backend_sycl_buffer_clear(ggml_backend_buffer_t buffer,
                                            uint8_t value) try {
     GGML_SYCL_DEBUG("[SYCL] call %s: size=%zu\n", __func__, buffer->size);
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        GGML_LOG_ERROR("%s: skipping buffer_clear on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
 
     ggml_sycl_set_device(ctx->device);
     queue_ptr stream = ctx->stream;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(dpct::get_current_device().queues_wait_and_throw()));
+    dpct::get_current_device().queues_wait_and_throw();
 
     constexpr size_t MAX_CHUNK = 2ULL << 30;  // 2 GiB
     for (size_t off = 0; off < buffer->size; off += MAX_CHUNK) {
         size_t chunk = std::min(buffer->size - off, MAX_CHUNK);
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            (*stream)
-                .memset(static_cast<char*>(ctx->dev_ptr) + off, value, chunk)
-                .wait()
-        ));
+        (*stream)
+            .memset(static_cast<char*>(ctx->dev_ptr) + off, value, chunk)
+            .wait();
     }
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_clear failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value,
-                                                   size_t offset, size_t size) {
+                                                   size_t offset, size_t size) try {
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor).c_str());
     GGML_SYCL_DEBUG(" size=%zu offset=%zu value=%u\n", size, offset, value);
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
-    SYCL_CHECK(ggml_sycl_set_device(ctx->device));
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        GGML_LOG_ERROR("%s: skipping memset_tensor on lost SYCL device %d\n", __func__, ctx->device);
+        ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(buffer),
+                                              GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
+    ggml_sycl_set_device(ctx->device);
     auto stream = &(dpct::dev_mgr::instance().get_device(ctx->device).default_queue());
     if (size == 0) {
         return;  // Nothing to do
@@ -1410,8 +1487,11 @@ static void ggml_backend_sycl_buffer_memset_tensor(ggml_backend_buffer_t buffer,
         GGML_ABORT("Error: Tensor data pointer is null.\n");
     }
     void * target_ptr = static_cast<char *>(tensor->data) + offset;
-    SYCL_CHECK(CHECK_TRY_ERROR((*stream).memset(target_ptr, value, size)));
-    SYCL_CHECK(CHECK_TRY_ERROR((*stream).wait()));
+    (*stream).memset(target_ptr, value, size).wait();
+} catch (sycl::exception const & exc) {
+    GGML_LOG_ERROR("%s: SYCL buffer_memset_tensor failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
 }
 
 static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
@@ -1510,7 +1590,7 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
             return nullptr;
         }
     } else {
-        SYCL_CHECK(CHECK_TRY_ERROR(dev_ptr = (void *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER)));
+        dev_ptr = (void *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER);
         if (!dev_ptr) {
           GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device\n", __func__, size);
           return nullptr;
@@ -1522,9 +1602,10 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
     return buffer;
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL buffer_type_alloc_buffer failed: %s\n", __func__, exc.what());
+    auto * buft_ctx = (ggml_backend_sycl_buffer_type_context *) buft->context;
+    ggml_backend_sycl_record_buffer_exception(nullptr, buft_ctx->device, exc);
+    return nullptr;
 }
 
 static size_t ggml_backend_sycl_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -1723,9 +1804,7 @@ struct ggml_backend_sycl_split_buffer_context {
         }
     }
     catch (sycl::exception const &exc) {
-      std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-                << ", line:" << __LINE__ << std::endl;
-      std::exit(1);
+        GGML_LOG_ERROR("%s: SYCL split_buffer destructor failed: %s\n", __func__, exc.what());
     }
 
     std::vector<ggml_tensor_extra_gpu *> tensor_extras;
@@ -1783,47 +1862,37 @@ ggml_backend_sycl_split_buffer_init_tensor(ggml_backend_buffer_t buffer,
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
 
-        ggml_sycl_set_device(i);
-        const queue_ptr stream = ctx->streams[i];
-        char * buf;
-        SYCL_CHECK(CHECK_TRY_ERROR(buf = (char *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER)));
-        if (!buf) {
-            char err_buf[1024];
-            snprintf(err_buf, 1023, "%s: can't allocate %zu Bytes of memory on device\n", __func__, size);
-            throw std::runtime_error(err_buf);
-        }
-        // set padding to 0 to avoid possible NaN values
-        if (size > original_size) {
-            /*
-            DPCT1009:209: SYCL uses exceptions to report errors and does not use
-            the error codes. The original code was commented out and a warning
-            string was inserted. You need to rewrite this code.
-            */
-            SYCL_CHECK(CHECK_TRY_ERROR(
+        try {
+            ggml_sycl_set_device(i);
+            const queue_ptr stream = ctx->streams[i];
+            char * buf = (char *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER);
+            if (!buf) {
+                GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device\n", __func__, size);
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            extra->data_device[i] = buf;
+            // set padding to 0 to avoid possible NaN values
+            if (size > original_size) {
                 (*stream)
                     .memset(buf + original_size, 0, size - original_size)
-                    .wait()));
-        }
+                    .wait();
+            }
 
-        extra->data_device[i] = buf;
-
-        for (int64_t is = 0; is < GGML_SYCL_MAX_STREAMS; ++is) {
-            /*
-            DPCT1009:210: SYCL uses exceptions to report errors and does not use
-            the error codes. The original code was commented out and a warning
-            string was inserted. You need to rewrite this code.
-            */
-            SYCL_CHECK(
-                CHECK_TRY_ERROR(extra->events[i][is] = new sycl::event()));
+            for (int64_t is = 0; is < GGML_SYCL_MAX_STREAMS; ++is) {
+                extra->events[i][is] = new sycl::event();
+            }
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL split_buffer_init_tensor failed on device %d: %s\n", __func__, i, exc.what());
+            ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+            return GGML_STATUS_FAILED;
         }
     }
     tensor->extra = extra;
     return GGML_STATUS_SUCCESS;
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL split_buffer_init_tensor failed: %s\n", __func__, exc.what());
+    return GGML_STATUS_FAILED;
 }
 
 static void
@@ -1863,23 +1932,27 @@ ggml_backend_sycl_split_buffer_set_tensor(ggml_backend_buffer_t buffer,
         }
 
         const char * buf_host = (const char *)data + offset_split;
-        /*
-        DPCT1009:211: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        ggml_sycl_set_device(i);
-        const queue_ptr stream = ctx->streams[i];
-        SYCL_CHECK(CHECK_TRY_ERROR(
+        if (ggml_sycl_device_is_lost(i)) {
+            GGML_LOG_ERROR("%s: skipping split_buffer_set_tensor on lost SYCL device %d\n", __func__, i);
+            ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_device_index(i),
+                                                  GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+            return;
+        }
+        try {
+            ggml_sycl_set_device(i);
+            const queue_ptr stream = ctx->streams[i];
             (*stream)
                 .memcpy(extra->data_device[i], buf_host, original_size)
-                .wait()));
+                .wait();
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL split_buffer_set_tensor failed on device %d: %s\n", __func__, i, exc.what());
+            ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+            return;
+        }
     }
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL split_buffer_set_tensor failed: %s\n", __func__, exc.what());
 }
 
 static void
@@ -1919,23 +1992,27 @@ ggml_backend_sycl_split_buffer_get_tensor(ggml_backend_buffer_t buffer,
         }
 
         char * buf_host = (char *)data + offset_split;
-        /*
-        DPCT1009:212: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        ggml_sycl_set_device(i);
-        const queue_ptr stream = ctx->streams[i];
-        SYCL_CHECK(CHECK_TRY_ERROR(
+        if (ggml_sycl_device_is_lost(i)) {
+            GGML_LOG_ERROR("%s: skipping split_buffer_get_tensor on lost SYCL device %d\n", __func__, i);
+            ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_device_index(i),
+                                                  GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+            return;
+        }
+        try {
+            ggml_sycl_set_device(i);
+            const queue_ptr stream = ctx->streams[i];
             (*stream)
                 .memcpy(buf_host, extra->data_device[i], original_size)
-                .wait()));
+                .wait();
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL split_buffer_get_tensor failed on device %d: %s\n", __func__, i, exc.what());
+            ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+            return;
+        }
     }
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL split_buffer_get_tensor failed: %s\n", __func__, exc.what());
 }
 
 static void ggml_backend_sycl_split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
@@ -2127,8 +2204,15 @@ static void ggml_backend_sycl_host_buffer_free_buffer(ggml_backend_buffer_t buff
     }
     if (g_ggml_sycl_enable_host_pinned_mem) {
         const int device = ggml_backend_sycl_host_buffer_type_device(buffer->buft);
-        auto & q = dpct::dev_mgr::instance().get_device(device).default_queue();
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(buffer->context, q)));
+        if (ggml_sycl_device_is_lost(device)) {
+            return;
+        }
+        try {
+            auto & q = dpct::dev_mgr::instance().get_device(device).default_queue();
+            sycl::free(buffer->context, q);
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL host_buffer_free_buffer failed: %s\n", __func__, exc.what());
+        }
     } else {
         free_aligned_mem_host((void *) buffer->context);
     }
@@ -2238,7 +2322,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
         for (int i = 0; i < MAX_SYCL_BUFFERS; ++i) {
             ggml_sycl_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
-                SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(b.ptr, *qptr)));
+                ggml_sycl_free_device(b.ptr, *qptr);
                 pool_size -= b.size;
             }
         }
@@ -2303,10 +2387,8 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             b.size = 0;
             return ptr;
         }
-        void * ptr;
-        size_t look_ahead_size = (size_t) (1.05 * size);
-
-        SYCL_CHECK(CHECK_TRY_ERROR(ptr = (void *)ggml_sycl_malloc_device(look_ahead_size, *qptr, GGML_SYCL_MEM_POOL_LEG)));
+        const size_t look_ahead_size = (size_t) (1.05 * size);
+        void * ptr = (void *)ggml_sycl_malloc_device(look_ahead_size, *qptr, GGML_SYCL_MEM_POOL_LEG);
         if (!ptr) {
             GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device/GPU\n", __func__, look_ahead_size);
             return nullptr;
@@ -2334,7 +2416,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             }
         }
         GGML_LOG_WARN("WARNING: sycl buffer pool full, increase MAX_sycl_BUFFERS\n");
-        SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(ptr, *qptr)));
+        ggml_sycl_free_device(ptr, *qptr);
         pool_size -= size;
     }
 };
@@ -2371,17 +2453,22 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
         if (pool_addr == 0) {
             return;
         }
+        if (ggml_sycl_device_is_lost(device)) {
+            return;
+        }
 
         // Per spec, unmap must (a) match the exact (ptr, size) of an earlier
         // physical_mem::map() call and (b) precede destruction of the
         // physical_mem objects (their dtors won't unmap).
-        for (auto & m : mappings) {
-            SYCL_CHECK(CHECK_TRY_ERROR(sycl::ext::oneapi::experimental::unmap(
-                m.map_ptr, m.phys.size(), ctx)));
+        try {
+            for (auto & m : mappings) {
+                sycl::ext::oneapi::experimental::unmap(m.map_ptr, m.phys.size(), ctx);
+            }
+            mappings.clear();
+            sycl::ext::oneapi::experimental::free_virtual_mem(pool_addr, SYCL_POOL_VMM_MAX_SIZE, ctx);
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL pool_vmm destructor failed: %s\n", __func__, exc.what());
         }
-        mappings.clear();
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl::ext::oneapi::experimental::free_virtual_mem(
-            pool_addr, SYCL_POOL_VMM_MAX_SIZE, ctx)));
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -2405,20 +2492,17 @@ struct ggml_sycl_pool_vmm : public ggml_sycl_pool {
 
             // allocate more physical memory
             std::optional<sycl::ext::oneapi::experimental::physical_mem> phys;
-            SYCL_CHECK(CHECK_TRY_ERROR(phys.emplace(dev, ctx, reserve_size)));
+            phys.emplace(dev, ctx, reserve_size);
 
             // reserve virtual address space (if not already reserved)
             if (pool_addr == 0) {
-                SYCL_CHECK(CHECK_TRY_ERROR(
-                    pool_addr = sycl::ext::oneapi::experimental::reserve_virtual_mem(
-                        SYCL_POOL_VMM_MAX_SIZE, ctx)));
+                pool_addr = sycl::ext::oneapi::experimental::reserve_virtual_mem(
+                    SYCL_POOL_VMM_MAX_SIZE, ctx);
             }
 
             // map at the end of the pool
-            void * map_ptr = nullptr;
-            SYCL_CHECK(CHECK_TRY_ERROR(
-                map_ptr = phys->map(pool_addr + pool_size, reserve_size,
-                                    sycl::ext::oneapi::experimental::address_access_mode::read_write)));
+            void * map_ptr = phys->map(pool_addr + pool_size, reserve_size,
+                                       sycl::ext::oneapi::experimental::address_access_mode::read_write);
 
             // stash these so we could unmap this exact range in dtor
             mappings.push_back({
@@ -2484,7 +2568,16 @@ struct ggml_sycl_pool_host : public ggml_sycl_pool {
         for (int i = 0; i < MAX_POOL_SIZE; ++i) {
             ggml_sycl_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
-                SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(b.ptr, *qptr)));
+                if (!ggml_sycl_device_is_lost(device)) {
+                    try {
+                        sycl::free(b.ptr, *qptr);
+                    } catch (sycl::exception const & exc) {
+                        GGML_LOG_ERROR("%s: SYCL pool_host destructor free failed: %s\n", __func__, exc.what());
+                        if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                            ggml_sycl_device_mark_lost(device, true);
+                        }
+                    }
+                }
                 b.ptr = nullptr;
                 pool_size -= b.size;
                 b.size = 0;
@@ -2495,8 +2588,7 @@ struct ggml_sycl_pool_host : public ggml_sycl_pool {
     void * alloc(size_t size, size_t * actual_size) override {
         if (counter == MAX_POOL_SIZE) {
             // the pool wrapped around, no slot is reserved for this allocation
-            void * ptr = nullptr;
-            SYCL_CHECK(CHECK_TRY_ERROR(ptr = (void *) sycl::malloc_host(size, *qptr)));
+            void * ptr = (void *) sycl::malloc_host(size, *qptr);
             if (!ptr) {
                 GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on host\n", __func__, size);
                 return nullptr;
@@ -2519,14 +2611,13 @@ struct ggml_sycl_pool_host : public ggml_sycl_pool {
                 return ptr;
             }
             // the cached buffer is too small, replace it
-            SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(b.ptr, *qptr)));
+            sycl::free(b.ptr, *qptr);
             pool_size -= b.size;
             b.ptr = nullptr;
             b.size = 0;
         }
 
-        void * ptr;
-        SYCL_CHECK(CHECK_TRY_ERROR(ptr = (void *) sycl::malloc_host(size, *qptr)));
+        void * ptr = (void *) sycl::malloc_host(size, *qptr);
         if (!ptr) {
             GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on host\n", __func__, size);
             return nullptr;
@@ -2547,7 +2638,9 @@ struct ggml_sycl_pool_host : public ggml_sycl_pool {
                 return;
             }
         }
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(ptr, *qptr)));
+        if (!ggml_sycl_device_is_lost(device)) {
+            sycl::free(ptr, *qptr);
+        }
         pool_size -= size;
     }
 };
@@ -3390,7 +3483,7 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *dst,
                                           const struct ggml_tensor *src,
                                           int64_t i3, int64_t i2,
                                           int64_t i1_low, int64_t i1_high,
-                                          queue_ptr stream) try {
+                                          queue_ptr stream) {
 
     dpct::memcpy_direction kind;
     char * src_ptr;
@@ -3412,9 +3505,7 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *dst,
         GGML_ASSERT(i1_low == 0 && i1_high == src->ne[1]);
         kind = dpct::device_to_device;
         ggml_tensor_extra_gpu * extra = (ggml_tensor_extra_gpu *) src->extra;
-        int id;
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            id = get_current_device_id()));
+        const int id = get_current_device_id();
         // GGML_SYCL_DEBUG("current device index %d\n", id);
         src_ptr = (char *) extra->data_device[id];
     } else {
@@ -3432,38 +3523,21 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *dst,
 
     const char * x = src_ptr + i1_low*nb1 + i2*nb2 + i3*nb3;
     if (nb0 == ts && nb1 == ts*ne0/bs) {
-        // GGML_SYCL_DEBUG("stream->memcpy: dst_ptr=%p, x=%p, size=%lu\n", dst_ptr, x, i1_diff * nb1);
-        // return CHECK_TRY_ERROR(stream->memcpy(dst_ptr, x, i1_diff * nb1));
-        return CHECK_TRY_ERROR(dpct::async_dpct_memcpy(dst_ptr, x, i1_diff * nb1,
-                                    kind, *stream));
-
+        dpct::async_dpct_memcpy(dst_ptr, x, i1_diff * nb1, kind, *stream);
+        return 0;
     } else if (nb0 == ts) {
-        return CHECK_TRY_ERROR(
-            dpct::async_dpct_memcpy(dst_ptr, ts * ne0 / bs, x, nb1,
-                                    ts * ne0 / bs, i1_diff, kind, *stream));
+        dpct::async_dpct_memcpy(dst_ptr, ts * ne0 / bs, x, nb1,
+                                ts * ne0 / bs, i1_diff, kind, *stream);
+        return 0;
     } else {
         for (int64_t i1 = 0; i1 < i1_diff; i1++) {
             const void * rx = (const void *) ((const char *) x + i1*nb1);
             void * rd = (void *) (dst_ptr + i1*ts*ne0/bs);
             // pretend the row is a matrix with cols=1
-            dpct::err0 r = CHECK_TRY_ERROR(dpct::async_dpct_memcpy(
-                rd, ts / bs, rx, nb0, ts / bs, ne0, kind, *stream));
-            /*
-            DPCT1001:85: The statement could not be removed.
-            */
-            /*
-            DPCT1000:86: Error handling if-stmt was detected but could not be
-            rewritten.
-            */
-            if (r != 0) return r;
+            dpct::async_dpct_memcpy(rd, ts / bs, rx, nb0, ts / bs, ne0, kind, *stream);
         }
         return 0;
     }
-}
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
 }
 
 #if GGML_SYCL_DNNL
@@ -3477,7 +3551,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
     const char *src0_dd_i, const float *src1_ddf_i, const char *src1_ddq_i,
     float *dst_dd_i, const int64_t row_low, const int64_t row_high,
     const int64_t src1_ncols, const int64_t src1_padded_row_size,
-    const queue_ptr &stream) try {
+    const queue_ptr &stream) {
 
     GGML_ASSERT(src0_dd_i  != nullptr);
     GGML_ASSERT(src1_ddf_i != nullptr);
@@ -3489,9 +3563,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
 
     const int64_t row_diff = row_high - row_low;
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
 
     const int64_t ne0 = dst->ne[0]; // used by MKL only
     // the main device has a larger memory buffer to hold the results from all GPUs
@@ -3587,13 +3659,13 @@ inline void ggml_sycl_op_mul_mat_sycl(
         {
             const float alpha = 1.0f;
             const float beta  = 0.0f;
-            SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
+            dpct::gemm(
                 *stream, oneapi::mkl::transpose::trans,
                 oneapi::mkl::transpose::nontrans, row_diff, src1_ncols, ne10,
                 &alpha, src0_ptr, dpct::library_data_t::real_half, ne00,
                 src1_ptr, dpct::library_data_t::real_half, ne10, &beta,
                 dst_dd_i, dpct::library_data_t::real_float, ldc,
-                dpct::library_data_t::real_float)));
+                dpct::library_data_t::real_float);
         }
     } else {
         ggml_sycl_pool_alloc<float> src0_ddq_as_f32(ctx.pool());
@@ -3631,21 +3703,16 @@ inline void ggml_sycl_op_mul_mat_sycl(
             {
                 const float alpha = 1.0f;
                 const float beta  = 0.0f;
-                SYCL_CHECK(CHECK_TRY_ERROR(oneapi::mkl::blas::column_major::gemm(
+                oneapi::mkl::blas::column_major::gemm(
                     *stream, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, row_diff,
                     src1_ncols, ne10, dpct::get_value(&alpha, *stream), src0_ddf_i, ne00, src1_ddf1_i, ne10,
-                    dpct::get_value(&beta, *stream), dst_dd_i, ldc)));
+                    dpct::get_value(&beta, *stream), dst_dd_i, ldc);
             }
         }
     }
     GGML_UNUSED(dst);
     GGML_UNUSED(src1_ddq_i);
     GGML_UNUSED(src1_padded_row_size);
-}
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
 }
 
 inline void ggml_sycl_op_sum(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
@@ -3889,7 +3956,7 @@ if (ggml_is_contiguous(src0)) {
 template <template <int> typename quantize_f>
 static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                  const ggml_tensor *src1, ggml_tensor *dst,
-                                 ggml_sycl_op_mul_mat_t op) try {
+                                 ggml_sycl_op_mul_mat_t op) {
 
     GGML_TENSOR_LOCALS(int64_t, ne0, src0, ne);
 
@@ -4016,13 +4083,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
             if (src1_on_device && src1_is_contiguous) {
                 scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                      /*num_src=*/2, " : converting src1 to Q8_1");
-                try {
-                    quantize_row_q8_1_sycl<quantize_f>(dev[i].src1_ddf, dev[i].src1_ddq, ne10, nrows1, src1_padded_col_size, stream);
-                } catch (sycl::exception const &exc) {
-                    std::cerr << "Quantize_row_q8_1_sycl error" << exc.what() << "Exception caught at file:" << __FILE__
-                              << ", line:" << __LINE__ << std::endl;
-                    std::exit(1);
-                }
+                quantize_row_q8_1_sycl<quantize_f>(dev[i].src1_ddf, dev[i].src1_ddq, ne10, nrows1, src1_padded_col_size, stream);
             }
         }
 
@@ -4038,9 +4099,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
     // here an event is recorded that signals that the main device has finished calculating the input data
     if (split && used_devices > 1) {
         ggml_sycl_set_device(ctx.device);
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            *src0_extra->events[ctx.device][0] =
-                ctx.stream()->ext_oneapi_submit_barrier()));
+        *src0_extra->events[ctx.device][0] = ctx.stream()->ext_oneapi_submit_barrier();
     }
 
     const int64_t src1_col_stride = split && used_devices > 1 ? MUL_MAT_SRC1_COL_STRIDE : ne11;
@@ -4056,13 +4115,13 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
             const bool  dst_on_device = i == ctx.device;
             const int64_t row_diff = dev[i].row_high - dev[i].row_low;
 
+            try {
             ggml_sycl_set_device(i);
             queue_ptr stream = ctx.stream(i, is);
 
             // wait for main GPU data if necessary
             if (split && (i != ctx.device || is != 0)) {
-                SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier(
-                    {*src0_extra->events[ctx.device][0]})));
+                stream->ext_oneapi_submit_barrier({*src0_extra->events[ctx.device][0]});
             }
 
             for (int64_t i0 = 0; i0 < ne13*ne12; ++i0) {
@@ -4089,25 +4148,22 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                     if (i != ctx.device) {
                         if constexpr (quantize_enabled) {
                             char * src1_ddq_i_source = dev[ctx.device].src1_ddq + src1_ddq_i_offset;
-                            SYCL_CHECK(
-                                CHECK_TRY_ERROR(stream
-                                                    ->memcpy(src1_ddq_i, src1_ddq_i_source,
-                                                             src1_ncols * src1_padded_col_size * q8_1_ts / q8_1_bs)
-                                                    .wait()));
+                            stream->memcpy(src1_ddq_i, src1_ddq_i_source,
+                                           src1_ncols * src1_padded_col_size * q8_1_ts / q8_1_bs)
+                                .wait();
                         } else {
                             // src1 is not split, on the main device it lives at dev[ctx.device].src1_ddf
                             const char * src1_ddf_i_source = (const char *) dev[ctx.device].src1_ddf +
                                 (i0 * ne11 + src1_col_0) * ne10 * ggml_type_size(src1->type);
 
-                            SYCL_CHECK(
-                                CHECK_TRY_ERROR(dev2dev_memcpy(i, *stream, ctx.device, *main_stream, src1_ddf_i, src1_ddf_i_source,
-                                                               src1_ncols * ne10 * ggml_type_size(src1->type))));
+                            dev2dev_memcpy(i, *stream, ctx.device, *main_stream, src1_ddf_i, src1_ddf_i_source,
+                                           src1_ncols * ne10 * ggml_type_size(src1->type));
                         }
                     }
                 } else {
                     if (src1_on_device) {
-                        SYCL_CHECK(ggml_sycl_cpy_tensor_2d(src1_ddf_i, src1, i03, i02, src1_col_0,
-                                                           src1_col_0 + src1_ncols, stream));
+                        ggml_sycl_cpy_tensor_2d(src1_ddf_i, src1, i03, i02, src1_col_0,
+                                                src1_col_0 + src1_ncols, stream);
                     } else {
                         GGML_ABORT("src1 is non-contiguous and not on device");
                     }
@@ -4115,60 +4171,53 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                     if constexpr (quantize_enabled) {
                         scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                              /*num_src=*/2, " : converting src1 to Q8_1");
-                        try {
-                            quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
-                                                               src1_padded_col_size, stream);
-                        } catch (const sycl::exception & exc) {
-                            std::cerr << "Quantize_row_q8_1_sycl error" << exc.what()
-                                      << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
-                            std::exit(1);
-                        }
+                        quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
+                                                           src1_padded_col_size, stream);
                     }
                 }
 
                 if (src1_col_0 == 0 && !src0_is_contiguous && i02 % i02_divisor == 0) {
-                    SYCL_CHECK(ggml_sycl_cpy_tensor_2d(src0_dd_i, src0, i03, i02/i02_divisor, dev[i].row_low, dev[i].row_high, stream));
+                    ggml_sycl_cpy_tensor_2d(src0_dd_i, src0, i03, i02/i02_divisor, dev[i].row_low, dev[i].row_high, stream);
                 }
                 if (src1->type == GGML_TYPE_F16) {
                     src1_padded_col_size = (i0 * ne11 + src1_col_0) * ne10;
                 }
                 // do the computation
-                SYCL_CHECK(CHECK_TRY_ERROR(op(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i,
-                    dev[i].row_low, dev[i].row_high, src1_ncols, src1_padded_col_size, stream)));
+                op(ctx, src0, src1, dst, src0_dd_i, src1_ddf_i, src1_ddq_i, dst_dd_i,
+                   dev[i].row_low, dev[i].row_high, src1_ncols, src1_padded_col_size, stream);
 
                 // copy dst to host or other device if necessary
                 if (!dst_on_device) {
                     void * dst_off_device = dst->data;
                     if (split) {
-                        // src0 = weight matrix is saved as a transposed matrix for better memory layout.
-                        // dst is NOT transposed.
-                        // The outputs of matrix matrix multiplications can therefore NOT simply be concatenated for >1 GPU.
-                        // Instead they need to be copied to the correct slice in ne0 = dst row index.
-                        // If dst is a vector with ne0 == 1 then you don't have to do this but it still produces correct results.
                         float * dhf_dst_i = (float *) ((char *) dst_off_device + i02*nb2 + i03*nb3);
                         GGML_ASSERT(dst->nb[1] == ne0*sizeof(float));
                         dhf_dst_i += src1_col_0*ne0 + dev[i].row_low;
 
-                        SYCL_CHECK(CHECK_TRY_ERROR(dpct::async_dpct_memcpy(
+                        dpct::async_dpct_memcpy(
                             dhf_dst_i, ne0 * sizeof(float), dst_dd_i,
                             row_diff * sizeof(float), row_diff * sizeof(float),
-                            src1_ncols, dpct::device_to_device, *stream)));
+                            src1_ncols, dpct::device_to_device, *stream);
                     } else {
                         float * dhf_dst_i = (float *) ((char *) dst_off_device + i02*nb2 + i03*nb3);
                         GGML_ASSERT(dst->nb[1] == ne0*sizeof(float));
                         dhf_dst_i += src1_col_0*ne0;
-                        SYCL_CHECK(CHECK_TRY_ERROR(
-                            stream->memcpy(dhf_dst_i, dst_dd_i,
-                                           src1_ncols * ne0 * sizeof(float)).wait()));
+                        stream->memcpy(dhf_dst_i, dst_dd_i,
+                                       src1_ncols * ne0 * sizeof(float)).wait();
                     }
                 }
 
                 // add event for the main device to wait on until other device is done
                 if (split && (i != ctx.device || is != 0)) {
-                    SYCL_CHECK(CHECK_TRY_ERROR(
-                        *src0_extra->events[i][is] =
-                            stream->ext_oneapi_submit_barrier()));
+                    *src0_extra->events[i][is] = stream->ext_oneapi_submit_barrier();
                 }
+            }
+            } catch (sycl::exception const & exc) {
+                if (i != ctx.device) {
+                    ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+                    g_sycl_attributed_failed_device = i;
+                }
+                throw;
             }
         }
     }
@@ -4184,17 +4233,10 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                 continue;
             }
             for (int64_t is = 0; is < is_max; ++is) {
-                SYCL_CHECK(CHECK_TRY_ERROR(
-                    ctx.stream()->ext_oneapi_submit_barrier(
-                        {*src0_extra->events[i][is]})));
+                ctx.stream()->ext_oneapi_submit_barrier({*src0_extra->events[i][is]});
             }
         }
     }
-}
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
 }
 
 static void ggml_sycl_repeat_back(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -4239,7 +4281,7 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
 static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                        const ggml_tensor *src1,
-                                       ggml_tensor *dst) try {
+                                       ggml_tensor *dst) {
     GGML_ASSERT(ggml_is_permuted(src0) && ggml_is_permuted(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
     GGML_ASSERT(src0->nb[0] <= src0->nb[1] && src0->nb[2] <= src0->nb[3]); // 0213 permutation
@@ -4262,15 +4304,10 @@ static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const gg
 
     ggml_mul_mat_p021_f16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01, ne02, ne12, main_stream);
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                      const ggml_tensor *src1,
-                                     ggml_tensor *dst) try {
+                                     ggml_tensor *dst) {
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_is_permuted(src0));
@@ -4303,11 +4340,6 @@ static void ggml_sycl_mul_mat_vec_nc(ggml_backend_sycl_context & ctx, const ggml
 
     ggml_mul_mat_vec_nc_f16_f32_sycl(src0_ddq, src1_ddf, dst_ddf, ne00, ne01, row_stride_x, ne02, ne12, channel_stride_x,channel_stride_y, main_stream);
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::half * src1_as_f16, void * dst,
                                    const void ** ptrs_src, void ** ptrs_dst, int64_t ne12, int64_t ne13, int64_t ne23,
@@ -4333,7 +4365,7 @@ static void k_compute_batched_ptrs(const sycl::half * src0_as_f16, const sycl::h
 }
 
 static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
-                                           const ggml_tensor * src1, ggml_tensor * dst) try {
+                                           const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(!ggml_is_transposed(src0));
     GGML_ASSERT(!ggml_is_transposed(src1));
     GGML_ASSERT(!ggml_backend_buffer_is_sycl_split(src0->buffer));
@@ -4506,11 +4538,11 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
             const int64_t smb = ne12 == 1 ? s13       : s12;
 
             // there is no broadcast and src0, src1 are contiguous across dims 2, 3
-            SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(*queue, oneapi::mkl::transpose::trans,
-                                                        oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
-                                                        src0_f16, dpct::library_data_t::real_half, nb01 / nb00, sma,
-                                                        src1_f16, dpct::library_data_t::real_half, s11, smb, beta, dst_ddf,
-                                                        mkl_data_type, ne0, ne1 * ne0, ne12 * ne13, mkl_compute_type)));
+            dpct::gemm_batch(*queue, oneapi::mkl::transpose::trans,
+                             oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
+                             src0_f16, dpct::library_data_t::real_half, nb01 / nb00, sma,
+                             src1_f16, dpct::library_data_t::real_half, s11, smb, beta, dst_ddf,
+                             mkl_data_type, ne0, ne1 * ne0, ne12 * ne13, mkl_compute_type);
         } else {
             const int ne23 = ne12 * ne13;
 
@@ -4530,16 +4562,13 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
                 });
             });
 
-            SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
+            dpct::gemm_batch(
                 *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, ne01, ne11, ne10, alpha,
                 (const void **) (ptrs_src.get() + 0 * ne23), dpct::library_data_t::real_half, nb01 / nb00,
                 (const void **) (ptrs_src.get() + 1 * ne23), dpct::library_data_t::real_half, s11, beta,
-                (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type, matrix_info.get())));
+                (void **) (ptrs_dst.get() + 0 * ne23), mkl_data_type, ne0, ne23, mkl_compute_type, matrix_info.get());
         }
     }
-} catch (const sycl::exception & exc) {
-    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
-    std::exit(1);
 }
 
 enum class mul_mat_algo {
@@ -4773,8 +4802,8 @@ static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t s
     for (int64_t b0 = 0; b0 < nblocks; b0 += chunk_blocks) {
         const int64_t n_chunk = std::min(chunk_blocks, nblocks - b0);
 
-        SYCL_CHECK(CHECK_TRY_ERROR(event = stream->memcpy(tmp_buf, data_device + b0 * sizeof(block_t),
-                                                          n_chunk * sizeof(block_t))));
+        event = stream->memcpy(tmp_buf, data_device + b0 * sizeof(block_t),
+                               n_chunk * sizeof(block_t));
         if (!g_ggml_sycl_use_async_mem_op) {
             event.wait();
         }
@@ -4792,7 +4821,7 @@ static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t s
         }
     }
 
-    SYCL_CHECK(CHECK_TRY_ERROR(event = stream->memcpy(data_device + head_bytes * nblocks, tail_buf, tail_bytes)));
+    event = stream->memcpy(data_device + head_bytes * nblocks, tail_buf, tail_bytes);
     if (!g_ggml_sycl_use_async_mem_op) {
         event.wait();
     }
@@ -4850,8 +4879,7 @@ static bool reorder_qw_q8_0_moe(uint8_t * data_device, size_t expert_bytes, int6
         const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
         uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
 
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        sycl::event copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes);
         if (!g_ggml_sycl_use_async_mem_op) {
             copy_event.wait();
         }
@@ -4901,8 +4929,7 @@ static bool reorder_qw_q4_k_moe(uint8_t * data_device, size_t expert_bytes, int6
         const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
         uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
 
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        sycl::event copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes);
         if (!g_ggml_sycl_use_async_mem_op) {
             copy_event.wait();
         }
@@ -4953,8 +4980,7 @@ static bool reorder_qw_q5_k_moe(uint8_t * data_device, size_t expert_bytes, int6
         const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
         uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
 
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        sycl::event copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes);
         if (!g_ggml_sycl_use_async_mem_op) {
             copy_event.wait();
         }
@@ -5009,8 +5035,7 @@ static bool reorder_qw_q6_k_moe(uint8_t * data_device, size_t expert_bytes, int6
         const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
         uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
 
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        sycl::event copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes);
         if (!g_ggml_sycl_use_async_mem_op) {
             copy_event.wait();
         }
@@ -5070,8 +5095,7 @@ static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int
         const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
         uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
 
-        sycl::event copy_event;
-        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        sycl::event copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes);
         if (!g_ggml_sycl_use_async_mem_op) {
             copy_event.wait();
         }
@@ -5329,13 +5353,28 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
            dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
 }
 
+static bool ggml_sycl_tensor_reorder_corrupted(const ggml_tensor * t) {
+    if (t == nullptr) {
+        return false;
+    }
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    if (base->buffer == nullptr || !ggml_backend_buffer_is_sycl(base->buffer) || base->extra == nullptr) {
+        return false;
+    }
+    return static_cast<const ggml_tensor_extra_gpu *>(base->extra)->optimized_feature.reorder_corrupted;
+}
+
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra && extra->optimized_feature.reorder_corrupted) {
+        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+    }
     if (!should_reorder_tensor(*ctx, dst)) {
         return;
     }
 
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || extra->optimized_feature.reorder) {
         return;  // Skip permutations and already reordered tensors
     }
@@ -5358,13 +5397,26 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
             break;
     }
 
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
+    try {
+        if (reorder_qw(src0, ctx->stream())) {
+            extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
+        }
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place reorder failed for tensor '%s'; invalidating weights until reloaded\n",
+                       __func__, src0->name);
+        throw;
     }
 }
 
 // Lazily reorder supported MoE expert weights once their fused path is used.
 static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra && extra->optimized_feature.reorder_corrupted) {
+        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+    }
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
         return;
     }
@@ -5406,12 +5458,19 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (src0->type == GGML_TYPE_IQ2_XXS && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
         return;
     }
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || extra->optimized_feature.reorder) {
         return;
     }
-    if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;
+    try {
+        if (reorder_qw(src0, ctx->stream())) {
+            extra->optimized_feature.reorder = true;
+        }
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place reorder failed for MoE tensor '%s'; invalidating weights until reloaded\n",
+                       __func__, src0->name);
+        throw;
     }
 }
 
@@ -6118,7 +6177,7 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
 }
 
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
-                                 ggml_tensor *dst) try {
+                                 ggml_tensor *dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
     const ggml_tensor *src0 = dst->src[0];
     const ggml_tensor *src1 = dst->src[1];
@@ -6181,14 +6240,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     std::vector<char> ids_host(ggml_nbytes(ids));
     const char * ids_dev = (const char *) ids->data;
 
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
+    stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids));
 
     // also ensures ctx.mmid_row_mapping_host, ctx.mmid_skipped_row_host and ctx.mmid_tile_schedule_host
     // are drained before we refill them: the routed-row and skipped-row copies and the grouped GEMM's
     // tile schedule copy are all async, so removing this wait would let the next node overwrite a
     // buffer the device is still reading
-    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+    stream->wait();
 
     ggml_tensor src0_row = *src0;
     ggml_tensor src1_row = *src1;
@@ -6227,8 +6285,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 const int64_t i2 = i12;
 
             if (i02 == -1) { // skipped slot
-                SYCL_CHECK(CHECK_TRY_ERROR(
-                        stream->memset(dst_original + i1*nb1 + i2*nb2, 0, ne0*sizeof(float))));
+                stream->memset(dst_original + i1*nb1 + i2*nb2, 0, ne0*sizeof(float));
                 continue;
             }
 
@@ -6265,8 +6322,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
         ggml_sycl_pool_alloc<mmid_row_mapping> dev_row_mapping(ctx.pool(), n_routed_rows);
         if (n_valid_rows > 0) { // every slot skipped leaves nothing to copy
-            SYCL_CHECK(CHECK_TRY_ERROR(
-                    stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping))));
+            stream->memcpy(dev_row_mapping.get(), routed_row_src.data(), n_valid_rows*sizeof(mmid_row_mapping));
         }
 
         const unsigned int max_work_group_size = ggml_sycl_info().max_work_group_sizes[ctx.device];
@@ -6274,8 +6330,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
         if (!skipped_row_dst.empty()) {
             ggml_sycl_pool_alloc<mmid_row_mapping> dev_skipped(ctx.pool(), skipped_row_dst.size());
-            SYCL_CHECK(CHECK_TRY_ERROR(
-                    stream->memcpy(dev_skipped.get(), skipped_row_dst.data(), skipped_row_dst.size()*sizeof(mmid_row_mapping))));
+            stream->memcpy(dev_skipped.get(), skipped_row_dst.data(), skipped_row_dst.size()*sizeof(mmid_row_mapping));
 
             sycl::range<3> block_dims(1, 1, std::min((unsigned int)ne0, max_work_group_size));
             sycl::range<3> grid_dims(1, 1, skipped_row_dst.size());
@@ -6383,11 +6438,6 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_sycl_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
@@ -6455,25 +6505,43 @@ static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
 }
 
 
-static void ggml_sycl_set_main_device(const int main_device) try {
+static void ggml_sycl_set_main_device(const int main_device) {
     if (get_current_device_id() == main_device) {
         return;
     }
     check_allow_gpu_index(main_device);
-    SYCL_CHECK(ggml_sycl_set_device(main_device));
+    ggml_sycl_set_device(main_device);
 
     if (g_ggml_sycl_debug) {
         dpct::device_info prop;
-        SYCL_CHECK(CHECK_TRY_ERROR(dpct::get_device_info(
-            prop, dpct::dev_mgr::instance().get_device(main_device))));
+        dpct::get_device_info(prop, dpct::dev_mgr::instance().get_device(main_device));
         GGML_LOG_INFO("Using device %d (%s) as main device\n",
                 main_device, prop.get_name());
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+
+static int64_t ggml_sycl_fault_inject_target() {
+    const char * env = getenv("GGML_SYCL_FAULT_INJECT");
+    if (env == nullptr || env[0] == '\0') {
+        env = getenv("FISSION_SYCL_FAULT_INJECT");
+    }
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    char * end = nullptr;
+    const long long val = std::strtoll(env, &end, 10);
+    if (end == env || *end != '\0' || val <= 0) {
+        return 0;
+    }
+    return static_cast<int64_t>(val);
+}
+
+static bool ggml_sycl_fault_inject_is_device_lost() {
+    const char * cause = getenv("GGML_SYCL_FAULT_INJECT_CAUSE");
+    if (cause == nullptr || cause[0] == '\0') {
+        cause = getenv("FISSION_SYCL_FAULT_INJECT_CAUSE");
+    }
+    return cause != nullptr && strcmp(cause, "device_lost") == 0;
 }
 
 static void ggml_sycl_op_mul_mat_scale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -6944,14 +7012,14 @@ GGML_API void ggml_backend_sycl_get_device_description(int device, char *descrip
                                       size_t description_size) try {
     GGML_SYCL_DEBUG("[SYCL] call ggml_backend_sycl_get_device_description\n");
     dpct::device_info prop;
-    SYCL_CHECK(CHECK_TRY_ERROR(dpct::get_device_info(
-        prop, dpct::dev_mgr::instance().get_device(device))));
+    dpct::get_device_info(prop, dpct::dev_mgr::instance().get_device(device));
     snprintf(description, description_size, "%s", prop.get_name());
 }
 catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL get_device_description failed: %s\n", __func__, exc.what());
+    if (description != nullptr && description_size > 0) {
+        snprintf(description, description_size, "SYCL device %d (unavailable)", device);
+    }
 }
 
 bool sycl_get_mem_info(int device, size_t * free, size_t * total) {
@@ -6974,13 +7042,22 @@ bool sycl_get_mem_info(int device, size_t * free, size_t * total) {
 
 void ggml_backend_sycl_get_device_memory(int device, size_t * free, size_t * total) try {
     GGML_SYCL_DEBUG("[SYCL] call ggml_backend_sycl_get_device_memory\n");
+    if (ggml_sycl_device_is_lost(device)) {
+        if (free) *free = 0;
+        if (total) *total = 0;
+        return;
+    }
     if (!sycl_get_mem_info(device, free, total)) {
-        GGML_ABORT("[%s] failed to get device memory size", __func__);
+        GGML_LOG_ERROR("[%s] failed to get device memory size\n", __func__);
+        if (free) *free = 0;
+        if (total) *total = 0;
+        return;
     }
     ggml_sycl_memtrace_report_device("device memory query", device, *free, *total);
 } catch (const sycl::exception & exc) {
-    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
-    std::exit(1);
+    GGML_LOG_ERROR("%s: SYCL get_device_memory failed: %s\n", __func__, exc.what());
+    if (free) *free = 0;
+    if (total) *total = 0;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -6997,7 +7074,8 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
 static void ggml_backend_sycl_free(ggml_backend_t backend) {
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
 
-    if (sycl_ctx->private_queue) {
+    // Guardrail A: never block waiting on a queue whose device is known lost.
+    if (sycl_ctx->private_queue && !ggml_sycl_device_is_lost(sycl_ctx->device)) {
         try {
             sycl_ctx->private_queue->wait_and_throw();
         } catch (sycl::exception const & exc) {
@@ -7019,11 +7097,15 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
+
     try {
         GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
         const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            (stream)->memcpy((char *)tensor->data + offset, data, size)));
+        (stream)->memcpy((char *)tensor->data + offset, data, size);
     } catch (sycl::exception const & exc) {
         ggml_backend_sycl_record_failed_exception(dev_ctx, exc);
         GGML_LOG_ERROR("%s: SYCL set_tensor_async failed: %s\n", __func__, exc.what());
@@ -7041,11 +7123,15 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
     ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
+
     try {
         GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
         const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-            data, (const char *)tensor->data + offset, size)));
+        (stream)->memcpy(data, (const char *)tensor->data + offset, size);
     } catch (sycl::exception const & exc) {
         ggml_backend_sycl_record_failed_exception(dev_ctx, exc);
         GGML_LOG_ERROR("%s: SYCL get_tensor_async failed: %s\n", __func__, exc.what());
@@ -7057,9 +7143,15 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
 
+    // Guardrail A: never block on queue.wait() once the device is known lost.
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
+
     try {
         const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
+        (stream)->wait();
 #ifdef GGML_SYCL_TESTING
         ggml_backend_sycl_test_maybe_record_sync_failure(dev_ctx);
 #endif
@@ -7202,6 +7294,14 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 }
 
 static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_backend_sycl_device_context * dev_ctx, ggml_cgraph * cgraph) {
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return GGML_STATUS_FAILED;
+    }
+
+    const int64_t inject_target = ggml_sycl_fault_inject_target();
+    int64_t inject_op_count = 0;
+
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -7212,129 +7312,170 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
             continue;
         }
 
-        // Run the window and cache updates at the convolution.
-        if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
-            ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
-            continue;
-        }
-        if (conv_window.concat != nullptr) {
-            if (std::find(conv_window.cont, conv_window.cont + conv_window.n_slots, node) != conv_window.cont + conv_window.n_slots ||
-                std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots) {
-                continue;
-            }
-            if (node == conv_window.conv) {
-                ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
-                i           = conv_window.last_idx;
-                conv_window = {};
-                continue;
+        if (inject_target > 0) {
+            ++inject_op_count;
+            if (inject_op_count == inject_target) {
+                if (ggml_sycl_fault_inject_is_device_lost()) {
+                    GGML_LOG_ERROR("%s: GGML_SYCL_FAULT_INJECT triggered synthetic device_lost at op %lld (%s)\n",
+                                   __func__, (long long) inject_op_count, ggml_op_name(node->op));
+                    ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, -20);
+                    return GGML_STATUS_FAILED;
+                }
+                try {
+                    throw sycl::exception(sycl::make_error_code(sycl::errc::runtime), "GGML_SYCL_FAULT_INJECT");
+                } catch (sycl::exception const & e) {
+                    GGML_LOG_ERROR("%s: GGML_SYCL_FAULT_INJECT triggered synthetic runtime fault at op %lld (%s): %s\n",
+                                   __func__, (long long) inject_op_count, ggml_op_name(node->op), e.what());
+                    ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+                    return GGML_STATUS_FAILED;
+                }
             }
         }
 
-        const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
-        if (nodes_to_skip != 0) {
-            i += nodes_to_skip;
-            continue;
-        }
+        try {
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (ggml_sycl_tensor_reorder_corrupted(node->src[j])) {
+                    throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                                          "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+                }
+            }
+            // Run the window and cache updates at the convolution.
+            if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
+                ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
+                continue;
+            }
+            if (conv_window.concat != nullptr) {
+                if (std::find(conv_window.cont, conv_window.cont + conv_window.n_slots, node) != conv_window.cont + conv_window.n_slots ||
+                    std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots) {
+                    continue;
+                }
+                if (node == conv_window.conv) {
+                    ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
+                    i           = conv_window.last_idx;
+                    conv_window = {};
+                    continue;
+                }
+            }
+
+            const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+            if (nodes_to_skip != 0) {
+                i += nodes_to_skip;
+                continue;
+            }
 #ifndef NDEBUG
-        assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
-        for (int j = 0; j < GGML_MAX_SRC; j++) {
-            if (node->src[j] != nullptr) {
-                assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+            assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                if (node->src[j] != nullptr) {
+                    assert(node->src[j]->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+                }
             }
-        }
 #endif
-        // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
-        if (node->op == GGML_OP_GATED_DELTA_NET) {
-            ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
-            const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
-            if (gdn_nodes_to_skip > 0) {
-                ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
-                i += gdn_nodes_to_skip;
+            // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
+            if (node->op == GGML_OP_GATED_DELTA_NET) {
+                ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
+                const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+                if (gdn_nodes_to_skip > 0) {
+                    ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
+                    i += gdn_nodes_to_skip;
+                    continue;
+                }
+            }
+            if (node->op == GGML_OP_ADD &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+                ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+                i += 2;
                 continue;
             }
-        }
-        if (node->op == GGML_OP_ADD &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
-            ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
-            i += 2;
-            continue;
-        }
-        if (node->op == GGML_OP_RMS_NORM &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
-            ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-            i += 2;
-            continue;
-        }
-        if (node->op == GGML_OP_RMS_NORM &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-            ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
-            i++;
-            continue;
-        }
-        // qwen35 GDN l2 norms are emitted as rms_norm + scalar scale (models.h
-        // build_gdn_l2_norm), which the rms_norm+mul fusion above cannot match
-        if (node->op == GGML_OP_RMS_NORM &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
-            ggml_sycl_op_rms_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
-            i++;
-            continue;
-        }
-        if (node->op == GGML_OP_ADD &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {})) {
-            ggml_sycl_op_add_add_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
-            i++;
-            continue;
-        }
-        if (node->op == GGML_OP_UNARY &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(node) })) {
-            ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
-            i++;
-            continue;
-        }
-        // ADD(bias) + UNARY + MUL(scale) with both broadcast over dim 0, the form the branch
-        // above cannot take; ggml_get_unary_op() asserts, so check the op first.
-        if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes &&
-            cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL },
-                               { ggml_get_unary_op(cgraph->nodes[i + 1]) })) {
-            ggml_sycl_op_add_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-            i += 2;
-            continue;
-        }
-
-        // Batch consecutive independent same-shape F32 L2_NORM siblings (the GDN q/k
-        // norms) into one launch; sources are strided views of the fused qkv buffer, so
-        // the scan skips the interleaved view nodes instead of breaking on them.
-        if (node->op == GGML_OP_L2_NORM) {
-            const int l2_batch_skip = ggml_sycl_l2_norm_batch_fused(*sycl_ctx, cgraph, i);
-            if (l2_batch_skip > 0) {
-                i += l2_batch_skip;
+            if (node->op == GGML_OP_RMS_NORM &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+                ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                i += 2;
                 continue;
             }
-        }
+            if (node->op == GGML_OP_RMS_NORM &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+                ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
+                i++;
+                continue;
+            }
+            // qwen35 GDN l2 norms are emitted as rms_norm + scalar scale (models.h
+            // build_gdn_l2_norm), which the rms_norm+mul fusion above cannot match
+            if (node->op == GGML_OP_RMS_NORM &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
+                ggml_sycl_op_rms_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
+                i++;
+                continue;
+            }
+            if (node->op == GGML_OP_ADD &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {})) {
+                ggml_sycl_op_add_add_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
+                i++;
+                continue;
+            }
+            if (node->op == GGML_OP_UNARY &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(node) })) {
+                ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
+                i++;
+                continue;
+            }
+            // ADD(bias) + UNARY + MUL(scale) with both broadcast over dim 0, the form the branch
+            // above cannot take; ggml_get_unary_op() asserts, so check the op first.
+            if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL },
+                                   { ggml_get_unary_op(cgraph->nodes[i + 1]) })) {
+                ggml_sycl_op_add_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
+            }
 
-        if (node->op == GGML_OP_SSM_CONV &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
-            ggml_sycl_ssm_conv_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-            i += 2;
-            continue;
-        }
+            // Batch consecutive independent same-shape F32 L2_NORM siblings (the GDN q/k
+            // norms) into one launch; sources are strided views of the fused qkv buffer, so
+            // the scan skips the interleaved view nodes instead of breaking on them.
+            if (node->op == GGML_OP_L2_NORM) {
+                const int l2_batch_skip = ggml_sycl_l2_norm_batch_fused(*sycl_ctx, cgraph, i);
+                if (l2_batch_skip > 0) {
+                    i += l2_batch_skip;
+                    continue;
+                }
+            }
 
-        if (node->op == GGML_OP_SSM_CONV &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
-            ggml_sycl_ssm_conv_fused(*sycl_ctx, node, nullptr, cgraph->nodes[i + 1]);
-            i++;
-            continue;
-        }
+            if (node->op == GGML_OP_SSM_CONV &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+                ggml_sycl_ssm_conv_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
+            }
 
-        if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
-            i += 2;
-            continue;
-        }
+            if (node->op == GGML_OP_SSM_CONV &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+                ggml_sycl_ssm_conv_fused(*sycl_ctx, node, nullptr, cgraph->nodes[i + 1]);
+                i++;
+                continue;
+            }
 
-        bool ok = ggml_sycl_compute_forward(*sycl_ctx, dev_ctx, node);
-        if (!ok) {
-            GGML_LOG_ERROR("%s: error: op failed or unsupported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+            if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
+                i += 2;
+                continue;
+            }
+
+            bool ok = ggml_sycl_compute_forward(*sycl_ctx, dev_ctx, node);
+            if (!ok) {
+                GGML_LOG_ERROR("%s: error: op failed or unsupported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                return GGML_STATUS_FAILED;
+            }
+        } catch (sycl::exception const & e) {
+            GGML_LOG_ERROR("%s: SYCL op failed on %s (%s): %s\n",
+                           __func__, node->name, ggml_op_name(node->op), e.what());
+            const int attributed_dev = std::exchange(g_sycl_attributed_failed_device, -1);
+            if (attributed_dev >= 0 && dev_ctx != nullptr && attributed_dev != dev_ctx->device) {
+                // Secondary device already latched; record status on primary dev_ctx without mis-marking primary device lost.
+                dev_ctx->pending_status.store(GGML_STATUS_FAILED);
+                dev_ctx->pending_cause.store(ggml_backend_sycl_classify_exception(e));
+                dev_ctx->pending_raw_code.store(e.code().value());
+            } else {
+                ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+            }
             return GGML_STATUS_FAILED;
         }
     }
@@ -7996,15 +8137,27 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     ggml_sycl_graph_profile * graph_profile =
         graph_profile_enabled ? &ggml_sycl_graph_profile_data() : nullptr;
 
+    // Guardrail A: fail fast once the device is known lost.
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return GGML_STATUS_FAILED;
+    }
+
     // set the device on every call: a graph replay below does not go through
     // ggml_backend_sycl_graph_compute_impl(), which used to do this itself
-    ggml_sycl_set_main_device(sycl_ctx->device);
+    try {
+        ggml_sycl_set_main_device(sycl_ctx->device);
+    } catch (sycl::exception const & e) {
+        GGML_LOG_ERROR("%s: SYCL set_main_device failed: %s\n", __func__, e.what());
+        ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+        return GGML_STATUS_FAILED;
+    }
 
 #ifdef GGML_SYCL_GRAPH
     bool              use_sycl_graph = false;
     ggml_sycl_graph * graph          = nullptr;
 
-    if (g_ggml_sycl_enable_graph) {
+    if (g_ggml_sycl_enable_graph && ggml_sycl_fault_inject_target() == 0) {
         if (!ggml_sycl_info().devices[sycl_ctx->device].graph_support) {
             if (sycl_ctx->graph_compatible != false) {
                 GGML_SYCL_DEBUG("[SYCL-GRAPH] can not use graphs on device:%d\n", sycl_ctx->device);
@@ -8015,8 +8168,14 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             // The nodes of a cgraph do not change while its uid does not, so the compatibility
             // scan runs again only when the uid changes. A uid of 0 means it is not set.
             if (cgraph->uid == 0 || cgraph->uid != graph->compatible_uid) {
+                try {
+                    graph->compatible = check_graph_compatibility(sycl_ctx, cgraph);
+                } catch (sycl::exception const & e) {
+                    GGML_LOG_ERROR("%s: SYCL graph compatibility check failed: %s\n", __func__, e.what());
+                    ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+                    return GGML_STATUS_FAILED;
+                }
                 graph->compatible_uid = cgraph->uid;
-                graph->compatible     = check_graph_compatibility(sycl_ctx, cgraph);
 // SYCL async memory allocation extensions are available but lead to a hang when reordering
 // is needed in versions prior to this fix https://github.com/intel/llvm/pull/21170
 #if !defined(__INTEL_LLVM_COMPILER) || __INTEL_LLVM_COMPILER <= 20250303
@@ -8070,97 +8229,94 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         if (sycl_graph_update_required) {
             const bool graph_update_support = ggml_sycl_info().devices[sycl_ctx->device].graph_update_support;
 
-            syclexp::command_graph model_sycl_graph(*(sycl_ctx->stream()), {syclexp::property::graph::assume_buffer_outlives_graph{}});
+            try {
+                syclexp::command_graph model_sycl_graph(*(sycl_ctx->stream()), {syclexp::property::graph::assume_buffer_outlives_graph{}});
 
-            const auto record_start = std::chrono::steady_clock::now();
-            model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
-            ggml_status graph_status;
-            {
-                // RAII: guarantees graph_recording resets to false even if
-                // compute_impl or end_recording throws, so a mid-capture exception
-                // cannot leave the flag stuck true and permanently suppress the FA
-                // profile on this context.
-                // RAII: also ends the recording itself on unwind, not just the flag. Without
-                // this, an exception thrown out of compute_impl (a node reached a blocking
-                // call the compatibility scan didn't anticipate) would leave the underlying
-                // SYCL queue stuck in the recording state for the rest of the process.
-                struct graph_recording_guard {
-                    bool &                 recording_flag;
-                    std::function<void()>  end_recording;
-                    bool                   ended = false;
-                    graph_recording_guard(bool & f, std::function<void()> end_recording_)
-                        : recording_flag(f), end_recording(std::move(end_recording_)) {
-                        recording_flag = true;
-                    }
-                    void end() {
-                        end_recording();
-                        ended = true;
-                    }
-                    ~graph_recording_guard() {
-                        if (!ended) {
-                            try {
-                                end_recording();
-                            } catch (...) {
-                                // best-effort during unwind; nothing more can be done here
-                            }
+                const auto record_start = std::chrono::steady_clock::now();
+                model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                ggml_status graph_status;
+                {
+                    struct graph_recording_guard {
+                        bool &                 recording_flag;
+                        std::function<void()>  end_recording;
+                        bool                   ended = false;
+                        graph_recording_guard(bool & f, std::function<void()> end_recording_)
+                            : recording_flag(f), end_recording(std::move(end_recording_)) {
+                            recording_flag = true;
                         }
-                        recording_flag = false;
-                    }
-                } recording_guard(sycl_ctx->graph_recording,
-                                  [&model_sycl_graph]() { model_sycl_graph.end_recording(); });
-                graph_status = ggml_backend_sycl_graph_compute_impl(sycl_ctx, dev_ctx, cgraph);
-                recording_guard.end();
-            }
-            if (graph_profile != nullptr) {
-                graph_profile->graph_calls.fetch_add(1, std::memory_order_relaxed);
-                graph_profile->nodes.fetch_add(cgraph->n_nodes, std::memory_order_relaxed);
-                graph_profile->record_us.fetch_add(
-                    ggml_sycl_elapsed_us(record_start), std::memory_order_relaxed);
-            }
-            if (graph_status != GGML_STATUS_SUCCESS) {
-                // Whatever exec_graph currently holds (nullptr, or a graph recorded for the old
-                // properties/pointers that triggered this re-record) is not safe to replay next
-                // call: force a full re-record from a clean warmup.
-                graph->warmup_complete = false;
-                graph->exec_graph.reset();
-                ggml_backend_sycl_record_failed_status(dev_ctx);
-                return graph_status;
-            }
-
-            const auto finalize_update_start = std::chrono::steady_clock::now();
-            if (!graph->exec_graph || !graph_update_support) {
-                auto exec_graph = graph_update_support ? model_sycl_graph.finalize(syclexp::property::graph::updatable{}) :
-                                                         model_sycl_graph.finalize();
-                graph->exec_graph = std::make_unique<
-                    syclexp::command_graph<syclexp::graph_state::executable>>(exec_graph);
-                if (graph_profile != nullptr) {
-                    graph_profile->finalize_calls.fetch_add(1, std::memory_order_relaxed);
-                    graph_profile->finalize_us.fetch_add(
-                        ggml_sycl_elapsed_us(finalize_update_start), std::memory_order_relaxed);
+                        void end() {
+                            end_recording();
+                            ended = true;
+                        }
+                        ~graph_recording_guard() {
+                            if (!ended) {
+                                try {
+                                    end_recording();
+                                } catch (...) {
+                                    // best-effort during unwind; nothing more can be done here
+                                }
+                            }
+                            recording_flag = false;
+                        }
+                    } recording_guard(sycl_ctx->graph_recording,
+                                      [&model_sycl_graph]() { model_sycl_graph.end_recording(); });
+                    graph_status = ggml_backend_sycl_graph_compute_impl(sycl_ctx, dev_ctx, cgraph);
+                    recording_guard.end();
                 }
-            } else {
-                try {
-                    graph->exec_graph->update(model_sycl_graph);
-                    GGML_SYCL_DEBUG("[SYCL-GRAPH] update success\n");
-                    if (graph_profile != nullptr) {
-                        graph_profile->update_calls.fetch_add(1, std::memory_order_relaxed);
-                        graph_profile->update_us.fetch_add(
-                            ggml_sycl_elapsed_us(finalize_update_start), std::memory_order_relaxed);
-                    }
-                } catch (sycl::exception const & e) {
-                    // the executable graph cannot be updated due to violated constraints,
-                    // so finalize the recorded graph again
-                    GGML_SYCL_DEBUG("[SYCL-GRAPH] Exception when updating graph, %s\n", e.what());
-                    auto exec_graph = model_sycl_graph.finalize({syclexp::property::graph::updatable{}});
+                if (graph_profile != nullptr) {
+                    graph_profile->graph_calls.fetch_add(1, std::memory_order_relaxed);
+                    graph_profile->nodes.fetch_add(cgraph->n_nodes, std::memory_order_relaxed);
+                    graph_profile->record_us.fetch_add(
+                        ggml_sycl_elapsed_us(record_start), std::memory_order_relaxed);
+                }
+                if (graph_status != GGML_STATUS_SUCCESS) {
+                    graph->warmup_complete = false;
+                    graph->exec_graph.reset();
+                    ggml_backend_sycl_record_failed_status(dev_ctx);
+                    return graph_status;
+                }
+
+                const auto finalize_update_start = std::chrono::steady_clock::now();
+                if (!graph->exec_graph || !graph_update_support) {
+                    auto exec_graph = graph_update_support ? model_sycl_graph.finalize(syclexp::property::graph::updatable{}) :
+                                                             model_sycl_graph.finalize();
                     graph->exec_graph = std::make_unique<
                         syclexp::command_graph<syclexp::graph_state::executable>>(exec_graph);
                     if (graph_profile != nullptr) {
-                        graph_profile->update_calls.fetch_add(1, std::memory_order_relaxed);
-                        graph_profile->update_fallbacks.fetch_add(1, std::memory_order_relaxed);
-                        graph_profile->update_us.fetch_add(
+                        graph_profile->finalize_calls.fetch_add(1, std::memory_order_relaxed);
+                        graph_profile->finalize_us.fetch_add(
                             ggml_sycl_elapsed_us(finalize_update_start), std::memory_order_relaxed);
                     }
+                } else {
+                    try {
+                        graph->exec_graph->update(model_sycl_graph);
+                        GGML_SYCL_DEBUG("[SYCL-GRAPH] update success\n");
+                        if (graph_profile != nullptr) {
+                            graph_profile->update_calls.fetch_add(1, std::memory_order_relaxed);
+                            graph_profile->update_us.fetch_add(
+                                ggml_sycl_elapsed_us(finalize_update_start), std::memory_order_relaxed);
+                        }
+                    } catch (sycl::exception const & e) {
+                        // the executable graph cannot be updated due to violated constraints,
+                        // so finalize the recorded graph again
+                        GGML_SYCL_DEBUG("[SYCL-GRAPH] Exception when updating graph, %s\n", e.what());
+                        auto exec_graph = model_sycl_graph.finalize({syclexp::property::graph::updatable{}});
+                        graph->exec_graph = std::make_unique<
+                            syclexp::command_graph<syclexp::graph_state::executable>>(exec_graph);
+                        if (graph_profile != nullptr) {
+                            graph_profile->update_calls.fetch_add(1, std::memory_order_relaxed);
+                            graph_profile->update_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                            graph_profile->update_us.fetch_add(
+                                ggml_sycl_elapsed_us(finalize_update_start), std::memory_order_relaxed);
+                        }
+                    }
                 }
+            } catch (sycl::exception const & e) {
+                GGML_LOG_ERROR("%s: SYCL graph record/finalize failed: %s\n", __func__, e.what());
+                graph->warmup_complete = false;
+                graph->exec_graph.reset();
+                ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+                return GGML_STATUS_FAILED;
             }
         } else if (graph_profile != nullptr) {
             graph_profile->replay_calls.fetch_add(1, std::memory_order_relaxed);
@@ -8203,11 +8359,16 @@ static void ggml_backend_sycl_event_record(ggml_backend_t backend, ggml_backend_
     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
 
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
+
     try {
         sycl::event * sycl_event = static_cast<sycl::event *>(event->context);
         const queue_ptr & stream = sycl_ctx->stream(sycl_ctx->device, 0);
         // Record the current state of the queue
-        SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier()));
+        *sycl_event = stream->ext_oneapi_submit_barrier();
     } catch (sycl::exception const & exc) {
         ggml_backend_sycl_record_failed_exception(dev_ctx, exc);
         GGML_LOG_ERROR("%s: SYCL event record failed: %s\n", __func__, exc.what());
@@ -8216,7 +8377,13 @@ static void ggml_backend_sycl_event_record(ggml_backend_t backend, ggml_backend_
 
 static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
     ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
+
+    if (ggml_sycl_device_is_lost(sycl_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
 
     try {
         sycl::event * sycl_event = static_cast<sycl::event *>(event->context);
@@ -8225,11 +8392,10 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
             // same device: make the queue wait on the device instead of blocking the host, so
             // a private-stream backend's copy can overlap this queue's work (the equivalent of
             // cudaStreamWaitEvent)
-            ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend->context;
             const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-            SYCL_CHECK(CHECK_TRY_ERROR(stream->ext_oneapi_submit_barrier({ *sycl_event })));
+            stream->ext_oneapi_submit_barrier({ *sycl_event });
         } else if (ggml_backend_is_sycl(backend)) {
-            SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
+            sycl_event->wait();
         } else {
             GGML_ABORT("fatal error");
         }
@@ -8302,6 +8468,28 @@ static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_
     return ggml_backend_sycl_device_context_from_device(backend->device);
 }
 
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_device_index(int device) {
+    if (device < 0 || device >= ggml_sycl_info().device_count) {
+        return nullptr;
+    }
+    return ggml_backend_sycl_device_context_from_device(ggml_backend_reg_dev_get(ggml_backend_sycl_reg(), device));
+}
+
+static ggml_backend_sycl_device_context * ggml_backend_sycl_device_context_from_buffer(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    if (buffer->buft != nullptr && buffer->buft->device != nullptr &&
+        ggml_backend_dev_backend_reg(buffer->buft->device) == ggml_backend_sycl_reg()) {
+        return ggml_backend_sycl_device_context_from_device(buffer->buft->device);
+    }
+    if (ggml_backend_buffer_is_sycl(buffer) && buffer->context != nullptr) {
+        auto * ctx = static_cast<ggml_backend_sycl_buffer_context *>(buffer->context);
+        return ggml_backend_sycl_device_context_from_device_index(ctx->device);
+    }
+    return nullptr;
+}
+
 static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc) {
     const int raw_code = exc.code().value();
     const std::string_view category_name(exc.code().category().name());
@@ -8347,16 +8535,22 @@ bool ggml_backend_sycl_test_inject_sync_failure_once(ggml_backend_t backend) {
 }
 #endif
 
-static void ggml_backend_sycl_record_failed_exception(ggml_backend_sycl_device_context * dev_ctx, const sycl::exception & exc) {
+static void ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context * dev_ctx, ggml_backend_sycl_failure_cause cause, int raw_code) {
     if (dev_ctx != nullptr) {
         dev_ctx->pending_status.store(GGML_STATUS_FAILED);
-        dev_ctx->pending_cause.store(ggml_backend_sycl_classify_exception(exc));
-        dev_ctx->pending_raw_code.store(exc.code().value());
+        dev_ctx->pending_cause.store(cause);
+        dev_ctx->pending_raw_code.store(raw_code);
+        if (cause == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+            ggml_sycl_device_mark_lost(dev_ctx->device, true);
+        }
     }
 }
 
-extern "C" ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml_backend_t backend) {
-    ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_backend(backend);
+static void ggml_backend_sycl_record_failed_exception(ggml_backend_sycl_device_context * dev_ctx, const sycl::exception & exc) {
+    ggml_backend_sycl_record_failed_cause(dev_ctx, ggml_backend_sycl_classify_exception(exc), exc.code().value());
+}
+
+static ggml_backend_sycl_failure ggml_backend_sycl_consume_device_context_failure(ggml_backend_sycl_device_context * dev_ctx) {
     if (dev_ctx == nullptr) {
         return {
             GGML_STATUS_SUCCESS,
@@ -8371,6 +8565,21 @@ extern "C" ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml
         dev_ctx->pending_raw_code.exchange(0),
     };
     return out;
+}
+
+extern "C" ggml_backend_sycl_failure ggml_backend_sycl_consume_last_failure(ggml_backend_t backend) {
+    return ggml_backend_sycl_consume_device_context_failure(ggml_backend_sycl_device_context_from_backend(backend));
+}
+
+extern "C" ggml_backend_sycl_failure ggml_backend_sycl_device_consume_last_failure(ggml_backend_dev_t dev) {
+    if (dev == nullptr || ggml_backend_dev_backend_reg(dev) != ggml_backend_sycl_reg()) {
+        return {
+            GGML_STATUS_SUCCESS,
+            GGML_SYCL_FAILURE_CAUSE_NONE,
+            0,
+        };
+    }
+    return ggml_backend_sycl_consume_device_context_failure(ggml_backend_sycl_device_context_from_device(dev));
 }
 
 extern "C" ggml_status ggml_backend_sycl_consume_last_status(ggml_backend_t backend) {
@@ -8390,8 +8599,16 @@ static const char * ggml_backend_sycl_device_get_description(ggml_backend_dev_t 
 static void ggml_backend_sycl_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_device_context * ctx = (ggml_backend_sycl_device_context *) dev->context;
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        if (free) *free = 0;
+        if (total) *total = 0;
+        return;
+    }
     if (!sycl_get_mem_info(ctx->device, free, total)) {
-        GGML_ABORT("[%s] failed to get device memory size", __func__);
+        GGML_LOG_ERROR("[%s] failed to get device memory size\n", __func__);
+        if (free) *free = 0;
+        if (total) *total = 0;
+        return;
     }
     GGML_SYCL_DEBUG("[SYCL] call %s total %zu free %zu\n", __func__, *total, *free);
     ggml_sycl_memtrace_report_device("device memory query (dev)", ctx->device, *free, *total);
@@ -8401,6 +8618,9 @@ static ggml_backend_memory_status ggml_backend_sycl_device_memory_status(
         ggml_backend_dev_t dev, size_t * free, size_t * total) {
     auto * ctx = static_cast<ggml_backend_sycl_device_context *>(dev->context);
     *free = *total = 0;
+    if (ggml_sycl_device_is_lost(ctx->device)) {
+        return GGML_BACKEND_MEMORY_FAILURE;
+    }
     try {
         auto api = MEMORY_API_TYPE_SYCL;
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
@@ -8458,6 +8678,7 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
 static ggml_backend_t ggml_backend_sycl_device_init(ggml_backend_dev_t dev, const char * params) {
     GGML_UNUSED(params);
     ggml_backend_sycl_device_context * ctx = (ggml_backend_sycl_device_context *)dev->context;
+    ggml_sycl_device_mark_lost(ctx->device, false);
     return ggml_backend_sycl_init(ctx->device);
 }
 
@@ -9076,20 +9297,21 @@ static void ggml_backend_sycl_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
   delete event;
 } catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
+  GGML_LOG_ERROR("%s: SYCL device_event_free failed: %s\n", __func__, exc.what());
 }
 
 
 static void ggml_backend_sycl_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
-    GGML_UNUSED(dev);
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
     ggml_backend_sycl_device_context * dev_ctx = ggml_backend_sycl_device_context_from_device(dev);
+    if (dev_ctx != nullptr && ggml_sycl_device_is_lost(dev_ctx->device)) {
+        ggml_backend_sycl_record_failed_cause(dev_ctx, GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+        return;
+    }
 
     try {
         sycl::event * sycl_event = static_cast<sycl::event *>(event->context);
-        SYCL_CHECK(CHECK_TRY_ERROR(sycl_event->wait()));
+        sycl_event->wait();
     } catch (sycl::exception const & exc) {
         ggml_backend_sycl_record_failed_exception(dev_ctx, exc);
         GGML_LOG_ERROR("%s: SYCL device event synchronize failed: %s\n", __func__, exc.what());
@@ -9523,6 +9745,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     if (strcmp(name, "ggml_backend_dev_memory_status") == 0) {
         return reinterpret_cast<void *>(ggml_backend_sycl_device_memory_status);
     }
+    if (strcmp(name, "ggml_backend_sycl_device_consume_last_failure") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_sycl_device_consume_last_failure);
+    }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_split_buffer_type;
     }
@@ -9584,8 +9809,7 @@ ggml_backend_reg_t ggml_backend_sycl_reg() {
                 ggml_sycl_set_device(i);
 
                 dpct::device_info prop;
-                SYCL_CHECK(CHECK_TRY_ERROR(dpct::get_device_info(
-                    prop, dpct::dev_mgr::instance().get_device(i))));
+                dpct::get_device_info(prop, dpct::dev_mgr::instance().get_device(i));
 
                 dev_ctx->description = prop.get_name();
                 dev_ctx->op_offload_min_batch_size = min_batch_size;
@@ -9628,6 +9852,10 @@ ggml_backend_t ggml_backend_sycl_init(int device) {
     ggml_check_sycl();
 
     check_allow_gpu_index(device);
+
+    // Allow a freshly initialized backend to probe hardware recovery; if the
+    // device remains wedged, the next op/sync will re-trip DEVICE_LOST.
+    ggml_sycl_device_mark_lost(device, false);
 
     ggml_backend_sycl_context * ctx = new ggml_backend_sycl_context(device);
     if (ctx == nullptr) {

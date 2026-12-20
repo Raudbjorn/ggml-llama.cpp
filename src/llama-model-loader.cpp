@@ -3,6 +3,7 @@
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "ggml-sycl.h"
 #include "llama-hparams.h"
 #include "llama.h"
 
@@ -1745,6 +1746,68 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
+static bool llama_check_sycl_upload_failures(
+        const std::vector<ggml_backend_buffer_t> & bufs,
+        ggml_backend_t upload_backend) {
+    using consume_dev_fn = ggml_backend_sycl_failure (*)(ggml_backend_dev_t);
+
+    std::unordered_set<ggml_backend_dev_t> checked_devs;
+    bool failed = false;
+
+    auto check_dev = [&](ggml_backend_dev_t dev) {
+        if (dev == nullptr || !checked_devs.insert(dev).second) {
+            return;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        if (reg == nullptr) {
+            return;
+        }
+        auto fn = reinterpret_cast<consume_dev_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_device_consume_last_failure"));
+        if (fn == nullptr) {
+            return;
+        }
+        const ggml_backend_sycl_failure failure = fn(dev);
+        if (failure.status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: SYCL tensor upload failed on device '%s' (cause=%d, raw=%d)\n",
+                            __func__, ggml_backend_dev_name(dev), (int) failure.cause, failure.raw_code);
+            failed = true;
+        }
+    };
+
+    if (upload_backend != nullptr) {
+        check_dev(ggml_backend_get_device(upload_backend));
+    }
+
+    for (ggml_backend_buffer_t buf : bufs) {
+        if (buf == nullptr || ggml_backend_buffer_is_host(buf)) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+        if (buft == nullptr) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev == nullptr) {
+            continue;
+        }
+        const char * buft_name = ggml_backend_buft_name(buft);
+        if (buft_name != nullptr && std::strncmp(buft_name, "SYCL_Split", 10) == 0) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (reg != nullptr) {
+                const size_t n_devs = ggml_backend_reg_dev_count(reg);
+                for (size_t i = 0; i < n_devs; ++i) {
+                    check_dev(ggml_backend_reg_dev_get(reg, i));
+                }
+            }
+        } else {
+            check_dev(dev);
+        }
+    }
+
+    return !failed;
+}
+
 bool llama_model_loader::load_all_data(
         struct ggml_context * ctx,
         std::vector<ggml_backend_buffer_t> & bufs,
@@ -1755,7 +1818,7 @@ bool llama_model_loader::load_all_data(
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             set_tensor_data(t, set_tensor_data_ud);
         }
-        return true;
+        return llama_check_sycl_upload_failures(bufs, nullptr);
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
@@ -2039,6 +2102,9 @@ bool llama_model_loader::load_all_data(
     for (auto * buf : host_buffers) {
         ggml_backend_buffer_free(buf);
     }
+
+    const bool sycl_upload_ok = llama_check_sycl_upload_failures(bufs, upload_backend);
+
     ggml_backend_free(upload_backend);
 
     // check validation results
@@ -2052,6 +2118,9 @@ bool llama_model_loader::load_all_data(
     }
     if (validation_failed) {
         throw std::runtime_error("found tensors with invalid data");
+    }
+    if (!sycl_upload_ok) {
+        return false;
     }
 
     // check if this is the last call and do final cleanup
