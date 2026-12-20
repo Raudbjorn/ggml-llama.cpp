@@ -160,6 +160,20 @@ bool llama_kv_cache_auto_asymmetric_turbo_k(
     return !disabled && (gqa_ratio >= 6 || is_qwen_family) && type_k == type_v;
 }
 
+llama_kv_cache_head_dims llama_kv_cache_turbo_head_dims(
+        ggml_type type_k, ggml_type type_v, uint32_t head_k, uint32_t head_v, bool is_mla, bool dev_is_gpu) {
+    const auto pad128 = [](uint32_t d) { return ((d + 127) / 128) * 128; };
+
+    const bool k_is_turbo = ggml_type_is_turbo(type_k);
+    const bool v_is_turbo = !is_mla && ggml_type_is_turbo(type_v);
+    const bool pad_both   = dev_is_gpu && !is_mla && (k_is_turbo || v_is_turbo) && head_k == head_v;
+
+    return {
+        (k_is_turbo || pad_both) ? pad128(head_k) : head_k,
+        (v_is_turbo || pad_both) ? pad128(head_v) : head_v,
+    };
+}
+
 //
 // llama_kv_cache
 //
@@ -398,6 +412,9 @@ llama_kv_cache::llama_kv_cache(
             turbo_layer_adaptive_env);
     }
 
+    bool warned_turbo_fa_dims  = false;
+    bool warned_turbo_pad_cost = false;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -490,47 +507,55 @@ llama_kv_cache::llama_kv_cache(
             }
         }
 
-        // For turbo types, pad K/V head_dim to next multiple of 128 for full WHT groups.
-        // When either K or V is turbo on a non-MLA layer with matching head dims, pad BOTH
-        // K and V so GPU flash attention sees matching 128-aligned dims (avoids silent CPU
-        // fallback on asymmetric q8_0/turbo3 at D=64/96).
+        // TurboQuant pads heads to full 128-wide WHT groups; see llama_kv_cache_turbo_head_dims for
+        // when the plain side pads too (GPU flash attention needs matching dims).
         const uint32_t n_embd_head_v = hparams.n_embd_head_v(il);
         const bool k_is_turbo = ggml_type_is_turbo(layer_type_k);
         const bool v_is_turbo = has_v && ggml_type_is_turbo(layer_type_v);
-        const bool pad_both_kv = !is_mla && has_v && (k_is_turbo || v_is_turbo) &&
-                                 n_embd_head_k == n_embd_head_v && (n_embd_head_k % 128 != 0);
+        // The layer's compute device, not the KV buffer's: with --no-kv-offload the cache sits in
+        // host memory while flash attention can still be scheduled on the GPU.
+        ggml_backend_dev_t dev_attn = model.dev_layer(il);
+        const bool dev_is_gpu = dev_attn && ggml_backend_dev_type(dev_attn) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        const llama_kv_cache_head_dims head_cache = llama_kv_cache_turbo_head_dims(
+                layer_type_k, layer_type_v, n_embd_head_k, n_embd_head_v, is_mla, dev_is_gpu);
+        const bool plain_side_padded = k_is_turbo != v_is_turbo &&
+                                       head_cache.k != n_embd_head_k && head_cache.v != n_embd_head_v;
 
-        uint32_t n_embd_k_gqa_eff = n_embd_k_gqa;
-        if ((k_is_turbo || pad_both_kv) && n_embd_head_k % 128 != 0) {
-            const uint32_t padded_head_k = ((n_embd_head_k + 127) / 128) * 128;
-            const uint32_t n_head_kv = n_embd_k_gqa / n_embd_head_k;
-            n_embd_k_gqa_eff = n_head_kv * padded_head_k;
-            if (il == 0) {
-                LLAMA_LOG_INFO("%s: turbo zero-padding K head_dim %u -> %u (cache %u -> %u)\n",
-                               __func__, n_embd_head_k, padded_head_k, n_embd_k_gqa, n_embd_k_gqa_eff);
-            }
+        const uint32_t n_embd_k_gqa_eff = n_embd_k_gqa / n_embd_head_k * head_cache.k;
+        const uint32_t n_embd_v_gqa_eff = has_v ? n_embd_v_gqa / n_embd_head_v * head_cache.v : n_embd_v_gqa;
+        if (il == 0 && n_embd_k_gqa_eff != n_embd_k_gqa) {
+            LLAMA_LOG_INFO("%s: turbo zero-padding K head_dim %u -> %u (cache %u -> %u)\n",
+                           __func__, n_embd_head_k, head_cache.k, n_embd_k_gqa, n_embd_k_gqa_eff);
+        }
+        if (il == 0 && n_embd_v_gqa_eff != n_embd_v_gqa) {
+            LLAMA_LOG_INFO("%s: turbo zero-padding V head_dim %u -> %u (cache %u -> %u)\n",
+                           __func__, n_embd_head_v, head_cache.v, n_embd_v_gqa, n_embd_v_gqa_eff);
         }
 
-        uint32_t n_embd_v_gqa_eff = n_embd_v_gqa;
-        if ((v_is_turbo || pad_both_kv) && !is_mla && n_embd_head_v % 128 != 0) {
-            const uint32_t padded_head_v = ((n_embd_head_v + 127) / 128) * 128;
-            const uint32_t n_head_kv = n_embd_v_gqa / n_embd_head_v;
-            n_embd_v_gqa_eff = n_head_kv * padded_head_v;
-            if (il == 0) {
-                LLAMA_LOG_INFO("%s: turbo zero-padding V head_dim %u -> %u (cache %u -> %u)\n",
-                               __func__, n_embd_head_v, padded_head_v, n_embd_v_gqa, n_embd_v_gqa_eff);
-            }
+        if (!warned_turbo_fa_dims && dev_is_gpu && !is_mla && (k_is_turbo || v_is_turbo) &&
+            (head_cache.k != head_cache.v || head_cache.k % 128 != 0 || head_cache.k > 512)) {
+            warned_turbo_fa_dims = true;
+            LLAMA_LOG_WARN("%s: TurboQuant KV on %s (first at layer %u) has head_k=%u, head_v=%u (padded %u/%u); "
+                           "GPU flash attention requires matching 128-aligned dims <= 512 and may fall back to CPU\n",
+                           __func__, ggml_backend_dev_name(dev_attn), il, n_embd_head_k, n_embd_head_v,
+                           head_cache.k, head_cache.v);
         }
 
-        if (il == 0 && dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-            (k_is_turbo || v_is_turbo)) {
-            const uint32_t n_head_kv  = hparams.n_head_kv(il);
-            const uint32_t head_k_eff = n_head_kv > 0 ? n_embd_k_gqa_eff / n_head_kv : n_embd_head_k;
-            const uint32_t head_v_eff = (has_v && n_head_kv > 0) ? n_embd_v_gqa_eff / n_head_kv : head_k_eff;
-            if (!is_mla && (head_k_eff != head_v_eff || head_k_eff % 128 != 0 || head_k_eff > 512)) {
-                LLAMA_LOG_WARN("%s: TurboQuant KV on %s has head_k=%u, head_v=%u (padded %u/%u); "
-                               "GPU flash attention requires matching 128-aligned dims <= 512 and may fall back to CPU\n",
-                               __func__, dev_name, n_embd_head_k, n_embd_head_v, head_k_eff, head_v_eff);
+        // Padding the non-turbo side can cost more than storing both sides in that type unpadded
+        // (q8_0 K + turbo3 V at D=64: 136 + 50 bytes per head per token against 68 + 68).
+        if (!warned_turbo_pad_cost && plain_side_padded) {
+            const ggml_type plain = k_is_turbo ? layer_type_v : layer_type_k;
+            const size_t padded_bytes = ggml_row_size(layer_type_k, n_embd_k_gqa_eff) +
+                                        ggml_row_size(layer_type_v, n_embd_v_gqa_eff);
+            const size_t plain_bytes  = ggml_row_size(plain, n_embd_k_gqa) + ggml_row_size(plain, n_embd_v_gqa);
+            if (padded_bytes >= plain_bytes) {
+                warned_turbo_pad_cost = true;
+                LLAMA_LOG_WARN("%s: K=%s V=%s at head_dim %u is padded to 128 on both sides for GPU flash attention "
+                               "(first at layer %u): %zu bytes per token per layer against %zu for %s on both sides, "
+                               "so TurboQuant saves no KV memory here; consider -ctk %s -ctv %s\n",
+                               __func__, ggml_type_name(layer_type_k), ggml_type_name(layer_type_v), n_embd_head_k,
+                               il, padded_bytes, plain_bytes, ggml_type_name(plain),
+                               ggml_type_name(plain), ggml_type_name(plain));
             }
         }
 
@@ -581,6 +606,8 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.back().head_k_cache = head_cache.k;
+        layers.back().head_v_cache = head_cache.v;
 
         // Allocate once, including when only V remains Turbo after the K upgrade.
         if (turbo_rotation == nullptr && (ggml_type_is_turbo(type_k) || ggml_type_is_turbo(type_v))) {
@@ -1834,20 +1861,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
-    // For turbo-padded caches, n_embd_k_gqa may be larger than hparams value
-    const bool k_is_turbo = ggml_type_is_turbo(k->type);
-    const bool v_is_turbo = layers[ikv].v && ggml_type_is_turbo(layers[ikv].v->type);
-    const uint32_t head_k = hparams.n_embd_head_k(il);
-    const bool k_padded = (k_is_turbo || (v_is_turbo && !hparams.is_mla() && head_k == hparams.n_embd_head_v(il))) &&
-                          (head_k % 128 != 0);
-    if (k_padded) {
-        assert(n_embd_k_gqa >= hparams.n_embd_k_gqa(il));
-    } else {
-        assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
-    }
-
-    // Use padded head_dim for turbo types (or matching K paired with turbo V)
-    const uint32_t head_k_eff = k_padded ? ((head_k + 127) / 128) * 128 : head_k;
+    // The constructor decides TurboQuant padding; a padded cache is wider than the model's K.
+    const uint32_t head_k_eff = layers[ikv].head_k_cache;
+    assert(head_k_eff >= hparams.n_embd_head_k(il));
+    assert(n_embd_k_gqa >= hparams.n_embd_k_gqa(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1870,13 +1887,9 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     // [TAG_V_CACHE_VARIABLE] - for turbo-padded V, cache may be larger
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
-    // Use padded head_dim for turbo types (or matching V paired with turbo K)
-    const bool k_is_turbo = layers[ikv].k && ggml_type_is_turbo(layers[ikv].k->type);
-    const bool v_is_turbo = ggml_type_is_turbo(v->type);
-    const uint32_t head_v = hparams.n_embd_head_v(il);
-    const bool v_padded = (v_is_turbo || (k_is_turbo && !hparams.is_mla() && head_v == hparams.n_embd_head_k(il))) &&
-                          !hparams.is_mla() && (head_v % 128 != 0);
-    const uint32_t head_v_eff = v_padded ? ((head_v + 127) / 128) * 128 : head_v;
+    // Padded head width as decided by the constructor (turbo V, or V paired with turbo K on GPU)
+    const uint32_t head_v_eff = layers[ikv].head_v_cache;
+    assert(head_v_eff >= hparams.n_embd_head_v(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
@@ -1920,16 +1933,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_head      = k_cur->ne[1];
     const int64_t n_tokens    = k_cur->ne[2];
 
-    // Turbo zero-padding: pad each head to next multiple of 128 before merging dims.
+    // Turbo zero-padding: pad each head to the cache's head width before merging dims.
     // k_cur shape here is (n_embd_head, n_head, n_tokens).
     // ggml_pad pads ne[0] with zeros - exactly what we need per-head.
     const bool k_is_turbo = ggml_type_is_turbo(k->type);
-    const bool v_is_turbo = layers[ikv].v && ggml_type_is_turbo(layers[ikv].v->type);
-    const bool k_needs_pad = (k_is_turbo || (v_is_turbo && !hparams.is_mla() && n_embd_head == hparams.n_embd_head_v(il))) &&
-                             (n_embd_head % 128 != 0);
-    if (k_needs_pad) {
-        const int64_t pad_amount = ((n_embd_head + 127) / 128) * 128 - n_embd_head;
-        k_cur = ggml_pad(ctx, k_cur, pad_amount, 0, 0, 0);
+    if ((int64_t) layers[ikv].head_k_cache > n_embd_head) {
+        k_cur = ggml_pad(ctx, k_cur, (int64_t) layers[ikv].head_k_cache - n_embd_head, 0, 0, 0);
         n_embd_head = k_cur->ne[0];  // now 128-aligned
     }
 
@@ -1976,14 +1985,10 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     const int64_t n_head      = v_cur->ne[1];
     const int64_t n_tokens    = v_cur->ne[2];
 
-    // Turbo zero-padding: pad V head_dim to next multiple of 128
-    const bool k_is_turbo = layers[ikv].k && ggml_type_is_turbo(layers[ikv].k->type);
+    // Turbo zero-padding: pad V heads to the cache's head width
     const bool v_is_turbo = ggml_type_is_turbo(v->type);
-    const bool v_needs_pad = (v_is_turbo || (k_is_turbo && !hparams.is_mla() && n_embd_head == hparams.n_embd_head_k(il))) &&
-                             !hparams.is_mla() && (n_embd_head % 128 != 0);
-    if (v_needs_pad) {
-        const int64_t pad_amount = ((n_embd_head + 127) / 128) * 128 - n_embd_head;
-        v_cur = ggml_pad(ctx, v_cur, pad_amount, 0, 0, 0);
+    if ((int64_t) layers[ikv].head_v_cache > n_embd_head) {
+        v_cur = ggml_pad(ctx, v_cur, (int64_t) layers[ikv].head_v_cache - n_embd_head, 0, 0, 0);
         n_embd_head = v_cur->ne[0];  // now 128-aligned
     }
 

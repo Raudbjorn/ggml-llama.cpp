@@ -77,6 +77,17 @@ bool llama_kv_cache_adaptive_mode_changes_v(int mode);
 bool llama_kv_cache_auto_asymmetric_turbo_k(
     bool disabled, uint32_t gqa_ratio, bool is_qwen_family, ggml_type type_k, ggml_type type_v);
 
+// Per-head K/V widths a cache layer stores. A turbo side pads to the next multiple of 128
+// (full WHT groups). On a GPU device a non-MLA layer with equal head dims and either side
+// turbo pads both sides, so flash attention sees matching 128-aligned dims; on the CPU the
+// plain side keeps its width, since CPU flash attention accepts DK != DV. MLA has no V.
+struct llama_kv_cache_head_dims {
+    uint32_t k;
+    uint32_t v;
+};
+llama_kv_cache_head_dims llama_kv_cache_turbo_head_dims(
+        ggml_type type_k, ggml_type type_v, uint32_t head_k, uint32_t head_v, bool is_mla, bool dev_is_gpu);
+
 // Converts complete 4-block q8_0 groups between canonical block_q8_0 bytes
 // and the fork-local quants-first KV layout used only in SYCL device memory.
 void llama_kv_cache_q8_repack_groups(uint8_t * data, size_t size, bool to_quants_first);
@@ -388,6 +399,11 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // per-head width in the cache (llama_kv_cache_turbo_head_dims); get_k/get_v/cpy_k/cpy_v
+        // read it instead of re-deriving the padding rule
+        uint32_t head_k_cache = 0;
+        uint32_t head_v_cache = 0;
     };
 
     bool v_trans = true;  // the value tensor is transposed
