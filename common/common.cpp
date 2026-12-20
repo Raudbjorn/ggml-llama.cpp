@@ -1350,6 +1350,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
         /*.fixed_ctx    =*/ params.speculative.draft.n_ctx > 0,
+        /*.mtp_export   =*/ spec_mtp,
+        /*.mtp_chain    =*/ spec_mtp && common_speculative_mtp_chain_enabled(params.speculative.draft),
     };
 
     const auto fit_status = common_fit_params(params.model.get_paths(), &mparams, &cparams,

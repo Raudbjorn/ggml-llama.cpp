@@ -38,6 +38,9 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
 
 common_params common_base_params_to_speculative(const common_params & params);
 
+// True when chained MTP drafting is requested and compatible with the sampling mode.
+bool common_speculative_mtp_chain_enabled(const common_params_speculative_draft & params);
+
 // Where the speculative checkpoints of one sequence of a context are kept.
 struct common_speculative_checkpoint_place {
     llama_state_seq_flags flags     = 0; // state flags of the latest checkpoint, 0 before the first one

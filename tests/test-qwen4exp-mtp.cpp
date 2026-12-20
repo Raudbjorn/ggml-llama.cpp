@@ -1,4 +1,5 @@
 #include "common.h"
+#include "fit.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -1019,51 +1020,502 @@ static void test_catchup_reservation(llama_model * model) {
     fprintf(stderr, "PASS catch-up reservation\n");
 }
 
+// Tiny synthetic Qwen3.5 dense + MTP fixture for cross-architecture catch-up and high-water accounting tests.
+static void write_qwen35_mtp_fixture(const std::string & path) {
+    gguf_context_ptr meta(gguf_init_empty());
+    kv_writer ms(LLM_ARCH_QWEN35, meta.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, "qwen35");
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH, uint32_t(128));
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH, uint32_t(n_embd));
+    ms.add_kv(LLM_KV_BLOCK_COUNT, uint32_t(3));
+    ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, uint32_t(128));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-6f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 8, 8, 8}));
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL, uint32_t(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE, uint32_t(n_embd));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE, uint32_t(n_embd));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(1));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT, uint32_t(1));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL, "test");
+    std::vector<std::string> vocab;
+    for (int i = 0; i < n_vocab; ++i) {
+        vocab.push_back("tok_" + std::to_string(i));
+    }
+    ms.add_kv(LLM_KV_TOKENIZER_LIST, vocab);
+    ms.add_kv(LLM_KV_TOKENIZER_SCORES, std::vector<float>(n_vocab, 0.0f));
+
+    ggml_context_ptr tensors(ggml_init({8 * 1024 * 1024, nullptr, false}));
+    auto add = [&](const std::string & name, std::initializer_list<int64_t> dims) {
+        ggml_tensor * t = ggml_new_tensor(tensors.get(), GGML_TYPE_F32, dims.size(), dims.begin());
+        ggml_set_name(t, name.c_str());
+        float * data = static_cast<float *>(t->data);
+        const bool is_norm = name.find("norm") != std::string::npos;
+        const bool is_a = name.find("ssm_a") != std::string::npos && name.find("ssm_alpha") == std::string::npos;
+        const float val = is_a ? -0.1f : (is_norm ? 1.0f : 0.01f);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { data[i] = val; }
+        gguf_add_tensor(meta.get(), t);
+    };
+    add("token_embd.weight", {n_embd, n_vocab});
+    add("output_norm.weight", {n_embd});
+    add("output.weight", {n_embd, n_vocab});
+    for (int il = 0; il < 3; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add(p + "attn_norm.weight", {n_embd});
+        add(p + "post_attention_norm.weight", {n_embd});
+        if (il == 0) {
+            add(p + "attn_qkv.weight", {n_embd, 3 * n_embd});
+            add(p + "attn_gate.weight", {n_embd, n_embd});
+            add(p + "ssm_conv1d.weight", {4, 3 * n_embd});
+            add(p + "ssm_dt.bias", {1});
+            add(p + "ssm_a", {1});
+            add(p + "ssm_beta.weight", {n_embd, 1});
+            add(p + "ssm_alpha.weight", {n_embd, 1});
+            add(p + "ssm_norm.weight", {n_embd});
+            add(p + "ssm_out.weight", {n_embd, n_embd});
+        } else {
+            add(p + "attn_q.weight", {n_embd, n_embd * 2});
+            add(p + "attn_k.weight", {n_embd, n_embd});
+            add(p + "attn_v.weight", {n_embd, n_embd});
+            add(p + "attn_output.weight", {n_embd, n_embd});
+            add(p + "attn_q_norm.weight", {n_embd});
+            add(p + "attn_k_norm.weight", {n_embd});
+        }
+        add(p + "ffn_gate.weight", {n_embd, 128});
+        add(p + "ffn_up.weight", {n_embd, 128});
+        add(p + "ffn_down.weight", {128, n_embd});
+        if (il == 2) {
+            add(p + "nextn.enorm.weight", {n_embd});
+            add(p + "nextn.hnorm.weight", {n_embd});
+            add(p + "nextn.eh_proj.weight", {2 * n_embd, n_embd});
+            add(p + "nextn.shared_head_norm.weight", {n_embd});
+        }
+    }
+    require(gguf_write_to_file(meta.get(), path.c_str(), false), "write qwen35 mtp fixture");
+}
+
 // The same on real weights: a head-only GGUF given on the command line. One row first, so that
 // the full catch-up ubatch that follows is planned from scratch, as after any draft.
 static void test_catchup_real_head(const std::string & path) {
-    auto model = load_model(path);
-    require(bool(model), "load the real head");
-    auto params = llama_context_default_params();
-    params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-    params.n_ctx = 4096;
-    params.n_batch = 2048;
-    params.n_ubatch = 512;
-    params.n_seq_max = 1;
-    params.n_outputs_max = 1; // as the server's draft context
-    params.n_threads = params.n_threads_batch = 12;
-    params.type_k = params.type_v = GGML_TYPE_Q8_0;
-    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
-    require(bool(ctx), "create an MTP context on the real head");
-    const int rows = int(llama_n_ubatch(ctx.get()));
-    const size_t width = llama_model_n_embd_out(model.get());
-    const std::vector<float> hidden(size_t(rows) * width, 0.01f);
-    int pos = 0;
-    const auto run = [&](int n_rows, int n_outputs) {
-        common_batch batch(ctx.get());
-        for (int i = 0; i < n_rows; ++i) {
-            const int idx = batch.add(5, pos + i, 0, i >= n_rows - n_outputs);
-            require(idx >= 0 && batch.set_embd_state(idx, {hidden.data() + i*width, 1, width}), "real head row");
+    for (ggml_type kv_type : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        auto mp_fit = llama_model_default_params();
+        ggml_backend_dev_t devs[] = {test_device, nullptr};
+        mp_fit.devices = devs;
+        mp_fit.n_gpu_layers = test_device ? 99 : 0;
+        mp_fit.load_mtp = true;
+        mp_fit.no_alloc = true;
+        mp_fit.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model_ptr model_fit(llama_model_load_from_file(path.c_str(), mp_fit));
+        require(bool(model_fit), "no_alloc load the real head");
+
+        auto params = llama_context_default_params();
+        params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        params.n_ctx = 4096;
+        params.n_batch = 2048;
+        params.n_ubatch = 512;
+        params.n_seq_max = 1;
+        params.n_outputs_max = 1; // as the server's draft context
+        params.n_threads = params.n_threads_batch = 12;
+        params.type_k = params.type_v = kv_type;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+        llama_context_ptr ctx_fit(llama_init_from_model(model_fit.get(), params));
+        require(bool(ctx_fit), "no_alloc create an MTP context on the real head");
+        llama_set_embeddings_nextn(ctx_fit.get(), true, true);
+        llama_sched_reserve(ctx_fit.get());
+        const size_t fit_est = compute_bytes(ctx_fit.get());
+        ctx_fit.reset();
+        model_fit.reset();
+
+        auto model = load_model(path);
+        require(bool(model), "load the real head");
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        require(bool(ctx), "create an MTP context on the real head");
+        const int rows = int(llama_n_ubatch(ctx.get()));
+        const size_t width = llama_model_n_embd_out(model.get());
+        const std::vector<float> hidden(size_t(rows) * width, 0.01f);
+        int pos = 0;
+        const auto run = [&](int n_rows, int n_outputs) {
+            common_batch batch(ctx.get());
+            for (int i = 0; i < n_rows; ++i) {
+                const int idx = batch.add(5, pos + i, 0, i >= n_rows - n_outputs);
+                require(idx >= 0 && batch.set_embd_state(idx, {hidden.data() + i*width, 1, width}), "real head row");
+            }
+            llama_set_embeddings_nextn(ctx.get(), true, true);
+            const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            require(rc == 0, "decode on the real head");
+            pos += n_rows;
+        };
+        run(1, 1);
+        const size_t reserved = compute_bytes(ctx.get());
+        run(rows, 0);
+        const size_t used = compute_bytes(ctx.get());
+        fprintf(stderr, "real head (%s): %.4f MiB fit, %.4f MiB reserved, %.4f MiB after a %d-row catch-up\n",
+                ggml_type_name(kv_type), fit_est / 1048576.0, reserved / 1048576.0, used / 1048576.0, rows);
+        // Not an equality. The reserved graph carries the attention mask of a full cache and a decode a
+        // smaller one, and best fit is not monotonic in tensor sizes: on the Q8_0 Qwen3.8 head one
+        // 8 KiB tensor then lands above a 20 MiB one instead of in a hole, and the decode plans 8 KiB
+        // more than was reserved. The missing reservation this test is about was 11 MiB.
+        const size_t plan_noise_bytes = 1024 * 1024;
+        require(used <= fit_est + plan_noise_bytes, "a full catch-up ubatch fits the fit-time compute estimate");
+        require(used <= reserved + plan_noise_bytes, "a full catch-up ubatch fits the reserved compute buffers");
+        fprintf(stderr, "PASS catch-up on a real head (%s)\n", ggml_type_name(kv_type));
+    }
+}
+
+// Compact scaled Qwen4Exp fixture (n_embd=256, hc=4 -> n_hidden=1024, n_vocab=8192) where logits and
+// the wide hyper-connection residual dominate the compute graph peak, matching real-scale proportions.
+static void write_scaled_qwen4exp_fixture(const std::string & path) {
+    const int e = 256;
+    const int hc = 4;
+    const int h = e * hc;
+    const int rank = 32;
+    const int v = 8192;
+    const int ff = 128;
+    const int n_exp = 4;
+    const int n_head = 4;
+    const int n_head_kv = 2;
+    const int hd = 64;
+
+    gguf_context_ptr meta(gguf_init_empty());
+    kv_writer ms(LLM_ARCH_QWEN4EXP, meta.get());
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE, "qwen4exp");
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH, uint32_t(1024));
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH, uint32_t(e));
+    ms.add_kv(LLM_KV_BLOCK_COUNT, uint32_t(3));
+    ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS, uint32_t(1));
+    ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, uint32_t(ff));
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, uint32_t(ff));
+    ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, uint32_t(ff));
+    ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(n_exp));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, uint32_t(n_head));
+    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, uint32_t(n_head_kv));
+    ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH, uint32_t(hd));
+    ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH, uint32_t(hd));
+    ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, 1e-6f);
+    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 8, 8, 8}));
+    ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL, uint32_t(2));
+    ms.add_kv(LLM_KV_SSM_CONV_KERNEL, uint32_t(4));
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE, uint32_t(e));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE, uint32_t(64));
+    ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK, uint32_t(e / 64));
+    ms.add_kv(LLM_KV_SSM_GROUP_COUNT, uint32_t(e / 64));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(hc));
+    ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK, uint32_t(rank));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(2));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, uint32_t(256));
+    ms.add_kv(LLM_KV_TOKENIZER_MODEL, "test");
+    std::vector<std::string> vocab;
+    vocab.reserve(v);
+    for (int i = 0; i < v; ++i) { vocab.push_back("tok_" + std::to_string(i)); }
+    ms.add_kv(LLM_KV_TOKENIZER_LIST, vocab);
+    ms.add_kv(LLM_KV_TOKENIZER_SCORES, std::vector<float>(v, 0.0f));
+
+    ggml_context_ptr tensors(ggml_init({128 * 1024 * ggml_tensor_overhead(), nullptr, true}));
+    std::vector<std::vector<uint8_t>> storage;
+    auto add = [&](const std::string & name, std::initializer_list<int64_t> dims, ggml_type ttype = GGML_TYPE_F32) {
+        ggml_tensor * t = ggml_new_tensor(tensors.get(), ttype, dims.size(), dims.begin());
+        ggml_set_name(t, name.c_str());
+        storage.emplace_back(ggml_nbytes(t), 0);
+        t->data = storage.back().data();
+        if (ttype == GGML_TYPE_F32) {
+            float * d = static_cast<float *>(t->data);
+            const bool is_norm = name.find("norm") != std::string::npos;
+            const bool is_a = name.find("ssm_a") != std::string::npos && name.find("ssm_alpha") == std::string::npos;
+            const float val = is_a ? -0.1f : (is_norm ? 1.0f : 0.01f);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = val; }
         }
-        llama_set_embeddings_nextn(ctx.get(), true, true);
-        const int rc = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
-        require(rc == 0, "decode on the real head");
-        pos += n_rows;
+        gguf_add_tensor(meta.get(), t);
     };
-    run(1, 1);
-    const size_t reserved = compute_bytes(ctx.get());
-    run(rows, 0);
-    const size_t used = compute_bytes(ctx.get());
-    fprintf(stderr, "real head: %.4f MiB reserved, %.4f MiB after a %d-row catch-up\n",
-            reserved / 1048576.0, used / 1048576.0, rows);
-    // Not an equality. The reserved graph carries the attention mask of a full cache and a decode a
-    // smaller one, and best fit is not monotonic in tensor sizes: on the Q8_0 Qwen3.8 head one
-    // 8 KiB tensor then lands above a 20 MiB one instead of in a hole, and the decode plans 8 KiB
-    // more than was reserved. The missing reservation this test is about was 11 MiB.
-    const size_t plan_noise_bytes = 1024 * 1024;
-    require(used <= reserved + plan_noise_bytes, "a full catch-up ubatch fits the reserved compute buffers");
-    fprintf(stderr, "PASS catch-up on a real head\n");
+    add("token_embd.weight", {e, v}, GGML_TYPE_Q8_0);
+    add("output.weight", {e, v}, GGML_TYPE_Q8_0);
+    add("output_hc_norm.weight", {h});
+    add("output_hc_down.weight", {h, rank});
+    add("output_hc_up.weight", {rank, h});
+    for (int il = 0; il < 3; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        for (const char * part : {"attn", "ffn"}) {
+            const std::string hp = p + "hc_" + part;
+            add(hp + "_norm.weight", {h});
+            add(hp + "_down.weight", {h, rank});
+            add(hp + "_up.weight", {rank, h});
+            add(hp + "_inject.weight", {h, hc});
+        }
+        if (il == 0) {
+            add(p + "attn_qkv.weight", {e, 3 * e});
+            add(p + "attn_gate.weight", {e, e});
+            add(p + "ssm_conv1d.weight", {4, 3 * e});
+            add(p + "ssm_dt.bias", {e / 64});
+            add(p + "ssm_a", {e / 64});
+            add(p + "ssm_beta.weight", {e, e / 64});
+            add(p + "ssm_alpha.weight", {e, e / 64});
+            add(p + "ssm_norm.weight", {64});
+            add(p + "ssm_out.weight", {e, e});
+        } else {
+            add(p + "attn_q.weight", {e, n_head * hd * 2});
+            add(p + "attn_k.weight", {e, n_head_kv * hd});
+            add(p + "attn_v.weight", {e, n_head_kv * hd});
+            add(p + "attn_output.weight", {n_head * hd, e});
+            add(p + "attn_q_norm.weight", {hd});
+            add(p + "attn_k_norm.weight", {hd});
+            add(p + "indexer.q_proj.weight", {e, 2 * 64});
+            add(p + "indexer.k_proj.weight", {e, 64});
+            add(p + "indexer.q_norm.weight", {64});
+            add(p + "indexer.k_norm.weight", {64});
+        }
+        add(p + "ffn_gate_inp.weight", {e, n_exp});
+        add(p + "ffn_down_exps.weight", {ff, e, n_exp});
+        add(p + "ffn_gate_exps.weight", {e, ff, n_exp});
+        add(p + "ffn_up_exps.weight", {e, ff, n_exp});
+        add(p + "ffn_gate_inp_shexp.weight", {e});
+        add(p + "ffn_gate_shexp.weight", {e, ff});
+        add(p + "ffn_up_shexp.weight", {e, ff});
+        add(p + "ffn_down_shexp.weight", {ff, e});
+        if (il == 2) {
+            add(p + "nextn.enorm.weight", {e});
+            add(p + "nextn.hnorm.weight", {h});
+            add(p + "nextn.eh_proj.weight", {2 * e, e});
+            add(p + "nextn.hc_head_norm.weight", {h});
+            add(p + "nextn.hc_head_down.weight", {h, rank});
+            add(p + "nextn.hc_head_up.weight", {rank, h});
+        }
+    }
+    require(gguf_write_to_file(meta.get(), path.c_str(), false), "write scaled qwen4exp fixture");
+}
+
+// Verify fit-time (no_alloc) accounting matches runtime high-water marks for both target and draft:
+//   - target unmasked hidden-state export growth when logits + t_h_nextn set the compute peak
+//   - target h_nextn_dev device buffer accounting in memory_breakdown() (no_alloc and allocated)
+//   - no_alloc sched_reserve() high-water preservation across export toggles (non-shrinking)
+//   - general MTP zero-output catch-up reservation for non-Qwen4Exp architectures (Qwen3.5)
+static void test_fit_mtp_accounting(const std::filesystem::path & dir) {
+    // 1. Target export + h_nextn_dev accounting on a scaled Qwen4Exp fixture where logits dominate peak.
+    const std::string wide_path = (dir / "scaled-qwen4exp.gguf").string();
+    write_scaled_qwen4exp_fixture(wide_path);
+    const int scaled_hidden = 256 * 4;
+
+    auto make_mp = [](bool no_alloc) {
+        auto mp = llama_model_default_params();
+        static ggml_backend_dev_t devs[2];
+        devs[0] = test_device;
+        devs[1] = nullptr;
+        mp.devices = devs;
+        mp.n_gpu_layers = test_device ? 99 : 0;
+        mp.load_mtp = true;
+        mp.no_alloc = no_alloc;
+        mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        return mp;
+    };
+    auto make_cp = [](llama_context_type ctype) {
+        auto cp = llama_context_default_params();
+        cp.ctx_type = ctype;
+        cp.n_ctx = 1024;
+        cp.n_batch = 128;
+        cp.n_ubatch = 64;
+        cp.n_seq_max = 1;
+        cp.n_outputs_max = ctype == LLAMA_CONTEXT_TYPE_MTP ? 1 : 128;
+        cp.n_threads = cp.n_threads_batch = 2;
+        cp.type_k = cp.type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        return cp;
+    };
+    auto buft_map = [](const llama_context * ctx, bool is_ctx) {
+        std::map<std::string, size_t> m;
+        for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+            m[ggml_backend_buft_name(buft)] += is_ctx ? mb.context : mb.compute;
+        }
+        return m;
+    };
+
+    // Fit-time no_alloc measurement on target before and after MTP exports (+ dev_rows on device backends),
+    // plus chained draft (n_outputs_max = 16, matching common_base_params_to_speculative).
+    std::map<std::string, size_t> fit_before_cmp, fit_after_cmp, fit_before_ctx, fit_after_ctx, fit_chain_cmp;
+    bool fit_dev_rows = false;
+    {
+        llama_model_ptr m_fit(llama_model_load_from_file(wide_path.c_str(), make_mp(true)));
+        require(bool(m_fit), "no_alloc load wide-vocab qwen4exp");
+        llama_context_ptr c_fit(llama_init_from_model(m_fit.get(), make_cp(LLAMA_CONTEXT_TYPE_DEFAULT)));
+        require(bool(c_fit), "no_alloc create target context");
+        fit_before_cmp = buft_map(c_fit.get(), false);
+        fit_before_ctx = buft_map(c_fit.get(), true);
+
+        llama_set_embeddings_nextn(c_fit.get(), true, false);
+        llama_sched_reserve(c_fit.get());
+        const auto fit_post_export_cmp = buft_map(c_fit.get(), false);
+
+        // With n_embd=256, hc=4 (n_hidden=1024), n_vocab=8192 and n_ubatch=64, logits (2 MiB) dominate peak
+        // and keeping t_h_nextn (256 KiB) alive across crop_after_nextn + logits must increase reserved compute.
+        size_t sum_before = 0, sum_export = 0;
+        for (const auto & [_, v] : fit_before_cmp) { sum_before += v; }
+        for (const auto & [_, v] : fit_post_export_cmp) { sum_export += v; }
+        require(sum_export > sum_before,
+                "enabling unmasked nextn export on a logits-peak target increases reserved compute bytes");
+
+        if (test_device != nullptr) {
+            fit_dev_rows = llama_set_embeddings_nextn_dev(c_fit.get(), true);
+            llama_sched_reserve(c_fit.get());
+        }
+        fit_after_cmp = buft_map(c_fit.get(), false);
+        fit_after_ctx = buft_map(c_fit.get(), true);
+        if (fit_dev_rows) {
+            const size_t min_h_bytes = size_t(scaled_hidden) * (128 + 1) * sizeof(float);
+            size_t ctx_before_sum = 0, ctx_after_sum = 0;
+            for (const auto & [_, v] : fit_before_ctx) { ctx_before_sum += v; }
+            for (const auto & [_, v] : fit_after_ctx) { ctx_after_sum += v; }
+            require(ctx_after_sum >= ctx_before_sum + min_h_bytes,
+                    "no_alloc memory_breakdown accounts for buf_h_nextn_dev");
+        }
+
+        auto cp_chain = make_cp(LLAMA_CONTEXT_TYPE_MTP);
+        cp_chain.n_outputs_max = 16;
+        llama_context_ptr c_dft_fit(llama_init_from_model(m_fit.get(), cp_chain));
+        require(bool(c_dft_fit), "no_alloc create chained draft context");
+        llama_set_embeddings_nextn(c_dft_fit.get(), true, true);
+        llama_sched_reserve(c_dft_fit.get());
+        fit_chain_cmp = buft_map(c_dft_fit.get(), false);
+    }
+
+    // Allocated runtime target: enable exports (+ dev_rows), run 1-row and 2-ubatch (0-output prefix) prefill,
+    // plus chained draft (catch-up + 16-step chain + 64-row 0-output catch-up).
+    {
+        llama_model_ptr m_rt(llama_model_load_from_file(wide_path.c_str(), make_mp(false)));
+        require(bool(m_rt), "alloc load wide-vocab qwen4exp");
+        llama_context_ptr c_rt(llama_init_from_model(m_rt.get(), make_cp(LLAMA_CONTEXT_TYPE_DEFAULT)));
+        require(bool(c_rt), "alloc create target context");
+        llama_set_embeddings_nextn(c_rt.get(), true, false);
+        if (fit_dev_rows) {
+            require(llama_set_embeddings_nextn_dev(c_rt.get(), true), "alloc enable h_nextn_dev");
+        }
+        llama_sched_reserve(c_rt.get());
+
+        common_batch b1(c_rt.get());
+        require(b1.add(1, 0, 0, true) >= 0 && llama_process(c_rt.get(), LLAMA_PROCESS_TYPE_DECODE, b1.get()) == 0,
+                "target 1-row decode");
+        common_batch bp(c_rt.get());
+        for (int i = 0; i < 128; ++i) {
+            require(bp.add(2, 1 + i, 0, i == 127) >= 0, "target 2-ubatch prefill row");
+        }
+        require(llama_process(c_rt.get(), LLAMA_PROCESS_TYPE_DECODE, bp.get()) == 0, "target 2-ubatch prefill");
+
+        const auto rt_cmp = buft_map(c_rt.get(), false);
+        const auto rt_ctx = buft_map(c_rt.get(), true);
+        for (const auto & [name, act] : rt_cmp) {
+            auto it = fit_after_cmp.find(name);
+            const size_t est = it == fit_after_cmp.end() ? 0 : it->second;
+            require(act <= est, "target runtime compute bytes stay within fit-time estimate per buffer type");
+        }
+        for (const auto & [name, act] : rt_ctx) {
+            auto it = fit_after_ctx.find(name);
+            const size_t est = it == fit_after_ctx.end() ? 0 : it->second;
+            require(act == est, "target runtime context bytes (including h_nextn_dev) match fit-time estimate");
+        }
+
+        auto cp_chain = make_cp(LLAMA_CONTEXT_TYPE_MTP);
+        cp_chain.n_outputs_max = 16;
+        llama_context_ptr c_dft_rt(llama_init_from_model(m_rt.get(), cp_chain));
+        require(bool(c_dft_rt), "alloc create chained draft context");
+        llama_set_embeddings_nextn(c_dft_rt.get(), true, true);
+        llama_sched_reserve(c_dft_rt.get());
+
+        const std::vector<float> hidden(size_t(64) * scaled_hidden, 0.01f);
+        {
+            common_batch bch(c_dft_rt.get());
+            for (int i = 0; i < 32; ++i) {
+                const int r = bch.add(i <= 16 ? 5 : 0, i, 0, i >= 16);
+                require(r >= 0 && bch.set_embd_state(r, {hidden.data() + size_t(i) * scaled_hidden, 1, size_t(scaled_hidden)}),
+                        "chained draft row");
+            }
+            llama_set_mtp_chain(c_dft_rt.get(), true);
+            const int rc = llama_process(c_dft_rt.get(), LLAMA_PROCESS_TYPE_DECODE, bch.get());
+            llama_set_mtp_chain(c_dft_rt.get(), false);
+            require(rc == 0, "chained draft decode");
+        }
+        {
+            common_batch bcu(c_dft_rt.get());
+            for (int i = 0; i < 64; ++i) {
+                const int r = bcu.add(5, 32 + i, 0, false);
+                require(r >= 0 && bcu.set_embd_state(r, {hidden.data() + size_t(i) * scaled_hidden, 1, size_t(scaled_hidden)}),
+                        "chained draft full catch-up row");
+            }
+            require(llama_process(c_dft_rt.get(), LLAMA_PROCESS_TYPE_DECODE, bcu.get()) == 0,
+                    "chained draft full 0-output catch-up decode");
+        }
+        const auto rt_chain_cmp = buft_map(c_dft_rt.get(), false);
+        for (const auto & [name, act] : rt_chain_cmp) {
+            auto it = fit_chain_cmp.find(name);
+            const size_t est = it == fit_chain_cmp.end() ? 0 : it->second;
+            require(act <= est, "chained draft runtime compute bytes stay within fit-time estimate per buffer type");
+        }
+    }
+
+    // 2. General MTP catch-up reservation and no_alloc high-water preservation on a non-Qwen4Exp model (Qwen3.5).
+    const std::string q35_path = (dir / "qwen35-mtp.gguf").string();
+    write_qwen35_mtp_fixture(q35_path);
+    {
+        // Draft context must reserve the zero-output catch-up graph even though arch != QWEN4EXP.
+        reserve_log_capture logs;
+        llama_model_ptr m_q35(llama_model_load_from_file(q35_path.c_str(), make_mp(false)));
+        require(bool(m_q35), "load qwen35 mtp fixture");
+        llama_context_ptr c_dft(llama_init_from_model(m_q35.get(), make_cp(LLAMA_CONTEXT_TYPE_MTP)));
+        require(bool(c_dft), "create qwen35 mtp draft context");
+        require(logs.catchup_graphs >= 1, "non-Qwen4Exp MTP context reserves zero-output catch-up graph");
+
+        // Target no_alloc high-water mark must not shrink across sched_reserve() when export simplifies the graph.
+        llama_model_ptr m_q35_fit(llama_model_load_from_file(q35_path.c_str(), make_mp(true)));
+        require(bool(m_q35_fit), "no_alloc load qwen35 mtp fixture");
+        llama_context_ptr c_fit(llama_init_from_model(m_q35_fit.get(), make_cp(LLAMA_CONTEXT_TYPE_DEFAULT)));
+        require(bool(c_fit), "no_alloc create qwen35 target context");
+        const auto pre_cmp = buft_map(c_fit.get(), false);
+        llama_set_embeddings_nextn(c_fit.get(), true, false);
+        llama_sched_reserve(c_fit.get());
+        const auto post_cmp = buft_map(c_fit.get(), false);
+        for (const auto & [name, pre] : pre_cmp) {
+            auto it = post_cmp.find(name);
+            const size_t post = it == post_cmp.end() ? 0 : it->second;
+            require(post >= pre, "no_alloc sched_reserve preserves compute high-water mark across export toggle");
+        }
+
+        llama_context_ptr c_rt(llama_init_from_model(m_q35.get(), make_cp(LLAMA_CONTEXT_TYPE_DEFAULT)));
+        require(bool(c_rt), "alloc create qwen35 target context");
+        llama_set_embeddings_nextn(c_rt.get(), true, false);
+        llama_sched_reserve(c_rt.get());
+        const auto rt_cmp = buft_map(c_rt.get(), false);
+        for (const auto & [name, act] : rt_cmp) {
+            auto it = post_cmp.find(name);
+            const size_t est = it == post_cmp.end() ? 0 : it->second;
+            require(act <= est, "qwen35 target runtime compute bytes stay within no_alloc high-water estimate");
+        }
+    }
+
+    // 3. End-to-end common_fit_apply with MTP exports (shared & chained) on the active backend.
+    for (bool chained : {false, true}) {
+        common_params params;
+        params.model.path = wide_path;
+        params.n_ctx = 128;
+        params.n_batch = 64;
+        params.n_ubatch = 32;
+        params.n_gpu_layers = test_device ? 99 : 0;
+        params.devices = {test_device, nullptr};
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
+        params.cache_type_k = params.cache_type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.fit_params = true;
+        params.fit_params_min_ctx = 128;
+        std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), 0);
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+        params.speculative.draft.chain = chained;
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+        common_fit_apply(params, mparams, cparams);
+        require(cparams.n_ctx == 128, "common_fit_apply succeeds with MTP export accounting");
+    }
+
+    fprintf(stderr, "PASS fit MTP target/draft accounting (wide-vocab export, h_nextn_dev, high-water, qwen35 catch-up)\n");
 }
 
 static void test_fit(const std::string & target_path, const std::string & head_path, bool separate_only = false) {
@@ -1226,11 +1678,14 @@ int main(int argc, char ** argv) {
     }
     llama_backend_init();
     std::string real_head_path;
+    bool fit_accounting_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--q8-kv") {
             q8_kv = true;
         } else if (std::string(argv[i]) == "--release-sampling-fixtures") {
             release_sampling_fixtures = true;
+        } else if (std::string(argv[i]) == "--fit-accounting-only") {
+            fit_accounting_only = true;
         } else if (std::string(argv[i]) == "--backend" && i + 1 < argc) {
             ggml_backend_load_all();
             test_device = ggml_backend_dev_by_name(argv[++i]);
@@ -1247,6 +1702,12 @@ int main(int argc, char ** argv) {
     }
     const auto dir = std::filesystem::temp_directory_path() / ("test-qwen4exp-mtp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     require(std::filesystem::create_directory(dir), "create temporary fixture directory");
+    if (fit_accounting_only) {
+        test_fit_mtp_accounting(dir);
+        std::filesystem::remove_all(dir);
+        llama_backend_free();
+        return 0;
+    }
     const std::string head_path = (dir / "head.gguf").string();
     const std::string target_path = (dir / "combined.gguf").string();
     const std::string changed_path = (dir / "changed.gguf").string();
@@ -1407,6 +1868,7 @@ int main(int argc, char ** argv) {
     test_fit(target_path, head_path);
     test_fit_ordinary_head(target_path, head_path);
     test_fit_borrowed_head(target_path, bare_path);
+    test_fit_mtp_accounting(dir);
     finish();
     fprintf(stderr, "PASS Qwen4Exp MTP regression suite\n");
     return 0;
