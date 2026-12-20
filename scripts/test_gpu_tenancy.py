@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,36 +66,66 @@ class FakeRunner:
         raise AssertionError(f"unexpected command {command}")
 
 
+DRM_MAJOR = 226
+NODE_MINORS = {"card0": 0, "renderD128": 128, "card1": 1, "renderD129": 129}
+
+
+def fake_stat(node: str) -> os.stat_result:
+    """Device numbers of /dev/dri/<name>, and /dev/null as a non-DRM character device."""
+    name = Path(node).name
+    if node == "/dev/null":
+        return os.stat_result((stat.S_IFCHR | 0o666, 0, 0, 1, 0, 0, 0, 0, 0, 0), {"st_rdev": os.makedev(1, 3)})
+    if not node.startswith("/dev/dri/") or name not in NODE_MINORS:
+        if node.startswith("/tmp/"):
+            return os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        raise FileNotFoundError(2, "No such file or directory", node)
+    rdev = os.makedev(DRM_MAJOR, NODE_MINORS[name])
+    return os.stat_result((stat.S_IFCHR | 0o660, 0, 0, 1, 0, 0, 0, 0, 0, 0), {"st_rdev": rdev})
+
+
 class SysfsCase(unittest.TestCase):
+    """A sysfs tree laid out like the kernel's: class/drm and dev/char link into devices/."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.sysfs = root / "sys"
         drm = self.sysfs / "class" / "drm"
+        char = self.sysfs / "dev" / "char"
         drm.mkdir(parents=True)
+        char.mkdir(parents=True)
+        (self.sysfs / "devices" / "virtual" / "mem" / "null").mkdir(parents=True)
+        os.symlink(self.sysfs / "devices" / "virtual" / "mem" / "null", char / "1:3")
         for pdev, nodes in ((PDEV, ("card0", "renderD128")), ("0000:10:00.0", ("card1", "renderD129"))):
             device = self.sysfs / "devices" / "pci0000:00" / pdev
-            device.mkdir(parents=True)
             for node in nodes:
-                (drm / node).mkdir()
-                os.symlink(device, drm / node / "device")
+                entry = device / "drm" / node
+                entry.mkdir(parents=True)
+                os.symlink(device, entry / "device")
+                os.symlink(entry, drm / node)
+                os.symlink(entry, char / f"{DRM_MAJOR}:{NODE_MINORS[node]}")
         self.clients_path = f"{TENANCY.DEBUGFS_DRI}/{PDEV}/clients"
 
     def probe(self, runner: FakeRunner, node: str = "/dev/dri/renderD128", **options):
         sleeps: list[float] = []
-        result = TENANCY.probe_holders(node, runner=runner, sleep=sleeps.append, sysfs_root=self.sysfs, **options)
+        result = TENANCY.probe_holders(node, runner=runner, sleep=sleeps.append, sysfs_root=self.sysfs,
+                                       stat_node=fake_stat, **options)
         return result, sleeps
 
 
 class DeviceTests(SysfsCase):
     def test_render_node_resolves_to_pci_address_and_card_minor(self) -> None:
-        self.assertEqual(TENANCY.device_of("/dev/dri/renderD128", self.sysfs), (PDEV, [PDEV, "0"]))
-        self.assertEqual(TENANCY.device_of("/dev/dri/card1", self.sysfs), ("0000:10:00.0", ["0000:10:00.0", "1"]))
+        self.assertEqual(TENANCY.device_of("/dev/dri/renderD128", self.sysfs, fake_stat), (PDEV, [PDEV, "0"]))
+        self.assertEqual(TENANCY.device_of("/dev/dri/card1", self.sysfs, fake_stat),
+                         ("0000:10:00.0", ["0000:10:00.0", "1"]))
 
     def test_non_drm_node_fails_closed(self) -> None:
-        with self.assertRaises(TENANCY.TenancyProbeError):
-            TENANCY.device_of("/dev/null", self.sysfs)
+        # /dev/null is a character device but not a DRM one; the others are a regular file
+        # named like a render node and a missing path.
+        for node in ("/dev/null", "/tmp/renderD128", "/dev/dri/renderD200"):
+            with self.subTest(node=node), self.assertRaises(TENANCY.TenancyProbeError):
+                TENANCY.device_of(node, self.sysfs, fake_stat)
 
 
 class ParseTests(unittest.TestCase):
@@ -118,6 +149,9 @@ class ParseTests(unittest.TestCase):
         text = (fdinfo(10, 3, 7, {"rcs": 5, "ccs": 10}) + fdinfo(10, 4, 8, {"ccs": 1}, pdev="0000:10:00.0")
                 + "/proc/10/fdinfo/5:pos:\t0\n")
         self.assertEqual(TENANCY.parse_fdinfo_cycles(text, PDEV), {(10, 7): 15})
+
+    def test_fdinfo_without_cycle_counters_records_no_sample(self) -> None:
+        self.assertEqual(TENANCY.parse_fdinfo_cycles(fdinfo(10, 3, 7, {}), PDEV), {})
 
 
 class SampleTests(unittest.TestCase):
@@ -151,6 +185,13 @@ class ProbeTests(SysfsCase):
         runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")}, [first, second])
         holders, _ = self.probe(runner)
         self.assertEqual([(h.tgid, h.active) for h in holders], [(2840, False), (5000, True), (6000, None)])
+
+    def test_missing_cycle_counters_leave_activity_unknown(self) -> None:
+        text = HEADER + client_line("Xorg", 2840, 0, 7) + client_line("llama-server", 5000, 128, 8)
+        sample = fdinfo(2840, 3, 7, {}) + fdinfo(5000, 4, 8, {"ccs": 10})
+        runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")}, [sample, sample])
+        holders, _ = self.probe(runner)
+        self.assertEqual([(h.tgid, h.active) for h in holders], [(2840, None), (5000, False)])
 
     def test_failed_first_sample_skips_the_wait(self) -> None:
         text = HEADER + client_line("Xorg", 2840, 0, 7)

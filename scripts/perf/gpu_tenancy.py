@@ -10,6 +10,8 @@ closed when that does not work. It never closes or signals a holder.
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import time
 from dataclasses import dataclass, replace
@@ -47,13 +49,25 @@ class DrmClient:
         return f"pid {self.tgid} {self.command} on {node} (uid {self.uid}, client {self.client_id}): {state}"
 
 
-def device_of(node: str, sysfs_root: Path = Path("/sys")) -> tuple[str, list[str]]:
-    """PCI address of a DRM node, and the debugfs directory names to try for it."""
-    name = Path(node).resolve().name
+def device_of(node: str, sysfs_root: Path = Path("/sys"),
+              stat_node: Callable[[str], os.stat_result] = os.stat) -> tuple[str, list[str]]:
+    """PCI address of a DRM node, and the debugfs directory names to try for it.
+
+    The node must be a character device (symlinks are followed); its sysfs entry is found by
+    device number, so a regular file named like a DRM node fails closed.
+    """
+    try:
+        info = stat_node(node)
+    except OSError as exc:
+        raise TenancyProbeError(f"{node} is not a DRM node: {exc}") from exc
+    if not stat.S_ISCHR(info.st_mode):
+        raise TenancyProbeError(f"{node} is not a DRM node (not a character device)")
+    char_dev = sysfs_root / "dev" / "char" / f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+    entry = char_dev.resolve()
+    if entry.parent.name != "drm" or not (entry / "device").exists():
+        raise TenancyProbeError(f"{node} is not a DRM node ({char_dev} is not a DRM class device)")
     drm = sysfs_root / "class" / "drm"
-    if not (drm / name / "device").exists():
-        raise TenancyProbeError(f"{node} is not a DRM node ({drm / name} has no device)")
-    device = (drm / name / "device").resolve()
+    device = (entry / "device").resolve()
     candidates = [device.name]
     for entry in sorted(drm.glob("card[0-9]*")):
         if entry.name[4:].isdigit() and (entry / "device").resolve() == device:
@@ -111,9 +125,12 @@ def parse_fdinfo_cycles(text: str, pdev: str) -> dict[tuple[int, int], int]:
         parts = path.split("/")
         if len(parts) < 3 or not parts[2].isdigit() or keys.get("drm-pdev") != pdev:
             continue
+        counters = [v for k, v in keys.items() if k.startswith("drm-cycles-")]
+        if not counters:
+            continue  # no cycle counters: activity stays unknown rather than reading as idle
         try:
             client = (int(parts[2]), int(keys["drm-client-id"]))
-            total = sum(int(v) for k, v in keys.items() if k.startswith("drm-cycles-"))
+            total = sum(int(v) for v in counters)
         except (KeyError, ValueError):
             continue
         cycles[client] = max(cycles.get(client, 0), total)
@@ -140,6 +157,7 @@ def sample_cycles(pids: list[int], pdev: str, runner: Callable[..., subprocess.C
 
 def probe_holders(node: str = DEFAULT_NODE, *, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
                   sleep: Callable[[float], None] = time.sleep, sysfs_root: Path = Path("/sys"),
+                  stat_node: Callable[[str], os.stat_result] = os.stat,
                   timeout: float = PROBE_TIMEOUT_S, sample_activity: bool = True,
                   activity_interval_s: float = ACTIVITY_INTERVAL_S) -> list[DrmClient]:
     """Every DRM client of the device behind `node`; empty only when the kernel lists none.
@@ -148,7 +166,7 @@ def probe_holders(node: str = DEFAULT_NODE, *, runner: Callable[..., subprocess.
     a holder whose drm-cycles did not grow is idle (for example an idle desktop), otherwise active.
     Activity is informational; a holder is a holder either way.
     """
-    pdev, candidates = device_of(node, sysfs_root)
+    pdev, candidates = device_of(node, sysfs_root, stat_node)
     clients = read_clients(candidates, runner, timeout)
     if not clients or not sample_activity:
         return clients
