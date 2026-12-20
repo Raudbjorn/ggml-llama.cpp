@@ -1,9 +1,11 @@
 # Integrating the Raudbjorn llama.cpp fork into Fission: seam choice and kernel specialisation
 
 > **Archived 2026-12-19, never implemented.** Recovered from local disk, where it was
-> written on 2026-07-26 and never committed. File and line citations refer to the tree of
-> that date (fork `a3a8f7b99`) and have drifted; treat every claim as historical until
-> re-verified against current source. Non-ASCII characters were transliterated.
+> written on 2026-07-26 and never committed. File and line citations refer to the fork copy
+> vendored in the Fission checkout of that date (`/mnt/mrgr/fission` at `0a40afa`), not to a
+> commit of this repository; most match there, a few are off by some lines. Treat every
+> claim as historical until re-verified against current source. Non-ASCII characters were
+> transliterated.
 
 **Date:** 2026-07-26
 **Status:** research report, no code changed
@@ -77,6 +79,8 @@ None require `libllama` access.
 2. **The larger unflagged threat is TurboQuant itself, not caching.** turbo4 shifts logits by +0.27-1.31 % PPL, and PPL *is* mean negative logprob. `treefinder.py:50-51` computes
    `suff = min(1.0, exp(lp_subset - lp_full))` and `nec = max(0.0, 1.0 - exp(lp_removed - lp_full))`
     -  `exp()` of logprob differences, **clamped to [0,1]**. Quantization drift therefore **saturates silently against the clamp instead of surfacing as an error**. If N/S scores are ever computed under turbo KV, quantization noise dominates the error budget, not cache reuse. **No magnitude measurement exists anywhere. This is the experiment to run first.**
+
+   *Editorial correction (2026-12-20): perplexity is `exp` of the mean negative logprob (`tools/perplexity/perplexity.cpp` returns `std::exp(nll / count)`), so +0.27-1.31 % PPL is a shift of about 0.003-0.013 nats in the mean per-token negative logprob. It says nothing about how far an individual logit or logprob moves, and is not a measurement of logit drift.*
 
 ### R3  -  Consume logprobs over HTTP, not a custom native path. (high confidence)
 
