@@ -203,25 +203,40 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
     const int     tid    = warp_size * item_ct1.get_local_id(1) + item_ct1.get_local_id(2);
     __builtin_assume(tid < nthreads);
 
-    constexpr int ne_KQ      = ncols*D;
-    // Stage combine partials in warp chunks of at most 16 KB so work-group SLM fits in 64 KB
-    // on Xe-HPG/DG2 even for Turbo V at D=256/512 (V_cols_per_iter=8). Shapes whose full
-    // combine fits in 16 KB (F16 builds at 128 threads) keep combine_warp_chunk == nwarps and
-    // add no barriers; F32 builds at D=512 and 256-thread launches take more than one pass.
-    constexpr int max_combine_bytes      = 16384;
+    constexpr int    ne_KQ            = ncols * D;
+    constexpr size_t lsm_size1        = ncols * warp_size;
+    constexpr size_t lsm_size2        = ncols * warp_size;
+    constexpr size_t turbo_lut_size   = n_centroids_lut > 0 ? D * lut_stride * sizeof(v_type) : 0;
+    constexpr int    lsm_header_bytes = (int) ((lsm_size1 + lsm_size2) * sizeof(float) + turbo_lut_size);
+
+    // Stage combine partials in power-of-2 warp chunks so total work-group SLM (including
+    // KQ_max_shared / KQ_sum_shared) stays inside Xe-HPG/DG2's power-of-2 SLM buckets:
+    //   - 8 KB bucket (16 WGs/Xe-core) when D <= 128 or V is non-turbo (low/zero GRF spill)
+    //   - 16 KB bucket (8 WGs/Xe-core) when D >= 256 and V is turbo (avoids 16-WG spill-cache
+    //     contention at D=256 and matches the 256-GRF thread cap at D=512).
+    // Rounding combine_warp_chunk down to a power of 2 guarantees nwarps % combine_warp_chunk == 0
+    // on power-of-2 work-group sizes so the per-chunk tail guard folds away at compile time.
+    constexpr int target_slm_bytes       = (D >= 256 && V_is_turbo) ? 16384 : 8192;
+    constexpr int max_combine_bytes      = target_slm_bytes > lsm_header_bytes ? (target_slm_bytes - lsm_header_bytes) : 0;
     constexpr int bytes_per_warp_combine = V_cols_per_iter * D * (int) sizeof(v_type);
-    constexpr int combine_warp_chunk     = (bytes_per_warp_combine > 0 && nwarps * bytes_per_warp_combine > max_combine_bytes)
+    constexpr int raw_combine_chunk      = (bytes_per_warp_combine > 0 && nwarps * bytes_per_warp_combine > max_combine_bytes)
         ? ((max_combine_bytes / bytes_per_warp_combine) > 1 ? (max_combine_bytes / bytes_per_warp_combine) : 1)
         : nwarps;
-    constexpr int ne_combine = combine_warp_chunk * V_cols_per_iter * D;
+    constexpr int combine_warp_chunk = [] {
+        int c = 1;
+        while (c * 2 <= raw_combine_chunk) {
+            c *= 2;
+        }
+        return c;
+    }();
+    constexpr int    ne_combine           = combine_warp_chunk * V_cols_per_iter * D;
+    constexpr size_t lsm_size3            = (ne_KQ > ne_combine ? ne_KQ : ne_combine);
+    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2) * sizeof(float) + lsm_size3 * sizeof(v_type) + turbo_lut_size;
+    static_assert(lsm_size3 >= (size_t) (ncols * nthreads), "KQ SLM buffer too small");
+    static_assert(local_share_mem_size <= 65536, "VEC work-group SLM exceeds 64 KB");
 
-    constexpr size_t lsm_size1 = ncols * warp_size;
-    constexpr size_t lsm_size2 = ncols * warp_size;
 #ifdef GGML_SYCL_F16
     sycl::half2 VKQ[ncols][(D / 2) / nthreads_V] = { { { 0.0f, 0.0f } } };
-    constexpr size_t lsm_size3 = (ne_KQ > ne_combine ? ne_KQ : ne_combine);
-    constexpr size_t turbo_lut_size = n_centroids_lut > 0 ? D * lut_stride * sizeof(sycl::half) : 0;
-    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2)*sizeof(float) + lsm_size3*sizeof(sycl::half) + turbo_lut_size;
 
     syclex::work_group_static<char[local_share_mem_size]> lsm;
 
@@ -233,11 +248,6 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
 #else
     sycl::float2 VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
-
-    constexpr size_t lsm_size3 = (ne_KQ > ne_combine ? ne_KQ : ne_combine);
-    constexpr size_t turbo_lut_size = n_centroids_lut > 0 ? D * lut_stride * sizeof(float) : 0;
-    constexpr size_t local_share_mem_size = (lsm_size1 + lsm_size2 + lsm_size3)*sizeof(float) + turbo_lut_size;
-
 
     syclex::work_group_static<char[local_share_mem_size]> lsm;
     float *KQ_max_shared = (float *)&lsm;
@@ -645,9 +655,12 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             dst_acc[ia] = 0.0f;
         }
 
+        constexpr bool combine_exact_chunks = (nwarps % combine_warp_chunk == 0);
         const int wid = item_ct1.get_local_id(1);
         for (int w0 = 0; w0 < nwarps; w0 += combine_warp_chunk) {
-            const int w_chunk = (w0 + combine_warp_chunk < nwarps) ? combine_warp_chunk : (nwarps - w0);
+            const int w_chunk = combine_exact_chunks
+                ? combine_warp_chunk
+                : ((w0 + combine_warp_chunk < nwarps) ? combine_warp_chunk : (nwarps - w0));
 
             if (wid >= w0 && wid < w0 + w_chunk) {
 #ifdef GGML_SYCL_F16
@@ -682,11 +695,11 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                 for (int ia = 0; ia < n_acc; ++ia) {
                     const int i0 = ia * nthreads;
                     if (i0 + tid < D) {
-                        // constexpr bound keeps the loop unrollable; the guard folds away when
-                        // combine_warp_chunk == nwarps
+                        // constexpr bound keeps the loop unrollable; combine_exact_chunks folds
+                        // away the tail guard for all power-of-2 work-group sizes
 #pragma unroll
                         for (int w = 0; w < combine_warp_chunk; ++w) {
-                            if (w < w_chunk) {
+                            if (combine_exact_chunks || w < w_chunk) {
 #pragma unroll
                                 for (int v = 0; v < V_cols_per_iter; ++v) {
                                     dst_acc[ia] += float(KQ[w*V_cols_per_iter*D + v*D + i0 + tid]);
