@@ -170,10 +170,14 @@ int main() {
         res.devices = {
             {0, 860, 0, 0, 12*MiB + 512*1024},
             {1, 860, 0, 0, 7*MiB + 900*1024},
-            {2, 860, 0, 0, 1*MiB}, // below minimum_device_bytes -> must be excluded
         };
         expect(common_moe_cache_fit_derived_budget_mib(res) == 7,
-                "derived budget should take min over usable devices only and floor to MiB");
+                "derived budget should take min over all usable devices floored to MiB");
+
+        common_moe_cache_fit_result mixed = res;
+        mixed.devices.push_back({2, 860, 0, 0, 1*MiB}); // below minimum_device_bytes
+        expect(common_moe_cache_fit_derived_budget_mib(mixed) == 0,
+                "heterogeneous fit with an under-provisioned device must not emit a scalar budget");
 
         common_moe_cache_fit_result boundary;
         boundary.feasible = true;

@@ -313,10 +313,11 @@ size_t common_moe_cache_fit_derived_budget_mib(const common_moe_cache_fit_result
     }
     size_t min_bytes = SIZE_MAX;
     for (const common_moe_cache_fit_device & device : fit_res.devices) {
-        // Skip devices that do not meet the plan's minimum pool floor;
-        // common_moe_cache_plan_fit retains them in devices[] even when excluded from useful_devices.
+        // A single scalar budget_mib applies uniformly at runtime (and SYCL targets device 0).
+        // If any candidate device is below the pool floor, skip automatic scalar budget
+        // propagation rather than emitting a too-small cap or over-budgeting that device.
         if (device.cache_bytes < fit_res.minimum_device_bytes) {
-            continue;
+            return 0;
         }
         min_bytes = std::min(min_bytes, device.cache_bytes);
     }
