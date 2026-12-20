@@ -144,14 +144,22 @@ static void test_cpu_rejects_quants_first_q8() {
 static void check_dims(ggml_type tk, ggml_type tv, uint32_t hk, uint32_t hv, bool mla, bool gpu,
                        uint32_t want_k, uint32_t want_v, const char * msg) {
     const llama_kv_cache_head_dims d = llama_kv_cache_turbo_head_dims(tk, tv, hk, hv, mla, gpu);
-    check((int) d.k, (int) want_k, msg);
-    check((int) d.v, (int) want_v, msg);
+    if (d.k != want_k) {
+        std::printf("FAIL: %s [K] (want %u, got %u)\n", msg, want_k, d.k);
+        ++failures;
+    }
+    if (d.v != want_v) {
+        std::printf("FAIL: %s [V] (want %u, got %u)\n", msg, want_v, d.v);
+        ++failures;
+    }
 }
 
 static void test_turbo_head_dims() {
     const ggml_type Q8 = GGML_TYPE_Q8_0;
     const ggml_type F16 = GGML_TYPE_F16;
     const ggml_type T3 = GGML_TYPE_TURBO3_0;
+    const ggml_type T5 = GGML_TYPE_TURBO5_0;
+    const ggml_type T6 = GGML_TYPE_TURBO6_0;
 
     // CPU flash attention takes DK != DV: only the turbo side pads (the #136 follow-up)
     check_dims(Q8, T3,  64,  64, false, false,  64, 128, "cpu q8_0 K / turbo3 V at 64 pads V only");
@@ -160,6 +168,11 @@ static void test_turbo_head_dims() {
     // GPU flash attention needs matching dims: both sides pad
     check_dims(Q8, T3,  64,  64, false, true,  128, 128, "gpu q8_0 K / turbo3 V at 64 pads both");
     check_dims(T3, Q8,  96,  96, false, true,  128, 128, "gpu turbo3 K / q8_0 V at 96 pads both");
+    check_dims(F16, T3, 48,  48, false, true,  128, 128, "gpu f16 K / turbo3 V at 48 pads both to 128");
+    check_dims(Q8, T3, 160, 160, false, true,  256, 256, "gpu q8_0 K / turbo3 V at 160 pads both to 256");
+    // CPU-only turbo5/turbo6 never run GPU FA, so do not pad the plain side even on GPU layers
+    check_dims(Q8, T5,  64,  64, false, true,   64, 128, "gpu q8_0 K / cpu-only turbo5 V pads V only");
+    check_dims(T6, Q8,  96,  96, false, true,  128,  96, "gpu cpu-only turbo6 K / q8_0 V pads K only");
     // symmetric turbo pads both on either device
     check_dims(T3, T3,  64,  64, false, false, 128, 128, "cpu turbo3 K/V at 64 pads both");
     check_dims(T3, T3,  64,  64, false, true,  128, 128, "gpu turbo3 K/V at 64 pads both");
@@ -174,6 +187,18 @@ static void test_turbo_head_dims() {
     // MLA has no V: turbo K pads, turbo type_v is ignored
     check_dims(T3, T3, 576, 512, true,  true,  640, 512, "mla turbo K pads 576 -> 640");
     check_dims(Q8, T3, 576, 512, true,  true,  576, 512, "mla ignores turbo V");
+}
+
+static void test_gqa_width_eff() {
+    // Unpadded layers preserve n_embd_gqa verbatim, including transposed variable-V caches where
+    // n_embd_v_gqa_max() is not divisible by this layer's head_v.
+    check((int) llama_kv_cache_gqa_width_eff(768, 512, 512), 768, "unpadded variable-V keeps 768 when head_v=512");
+    check((int) llama_kv_cache_gqa_width_eff(384, 256, 256), 384, "unpadded variable-V keeps 384 when head_v=256");
+    check((int) llama_kv_cache_gqa_width_eff(256,  64,  64), 256, "unpadded normal width stays unchanged");
+    // Padded layers scale per-head width.
+    check((int) llama_kv_cache_gqa_width_eff(256,  64, 128), 512, "padded head 64 -> 128 doubles 4-head width");
+    check((int) llama_kv_cache_gqa_width_eff(384,  96, 128), 512, "padded head 96 -> 128 scales 4-head width");
+    check((int) llama_kv_cache_gqa_width_eff(640, 160, 256), 1024, "padded head 160 -> 256 scales 4-head width");
 }
 
 int main() {
@@ -206,6 +231,7 @@ int main() {
     test_auto_asymmetric_turbo_k();
     test_cpu_rejects_quants_first_q8();
     test_turbo_head_dims();
+    test_gqa_width_eff();
 
     if (failures == 0) {
         std::printf("test-kv-cache-adaptive-mode: all cases PASS\n");
