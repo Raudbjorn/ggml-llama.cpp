@@ -166,12 +166,21 @@ int main() {
     {
         common_moe_cache_fit_result res;
         res.feasible = true;
+        res.minimum_device_bytes = 2*MiB;
         res.devices = {
             {0, 860, 0, 0, 12*MiB + 512*1024},
             {1, 860, 0, 0, 7*MiB + 900*1024},
+            {2, 860, 0, 0, 1*MiB}, // below minimum_device_bytes -> must be excluded
         };
         expect(common_moe_cache_fit_derived_budget_mib(res) == 7,
-                "derived budget should take the minimum per-device cache_bytes floored to MiB");
+                "derived budget should take min over usable devices only and floor to MiB");
+
+        common_moe_cache_fit_result boundary;
+        boundary.feasible = true;
+        boundary.minimum_device_bytes = 5*MiB/4; // 1.25 MiB
+        boundary.devices = {{0, 860, 0, 0, 5*MiB/4}};
+        expect(common_moe_cache_fit_derived_budget_mib(boundary) == 0,
+                "MiB floor dropping below minimum_device_bytes must not emit an insufficient budget");
 
         common_moe_cache_fit_result infeasible = res;
         infeasible.feasible = false;

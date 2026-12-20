@@ -313,9 +313,22 @@ size_t common_moe_cache_fit_derived_budget_mib(const common_moe_cache_fit_result
     }
     size_t min_bytes = SIZE_MAX;
     for (const common_moe_cache_fit_device & device : fit_res.devices) {
+        // Skip devices that do not meet the plan's minimum pool floor;
+        // common_moe_cache_plan_fit retains them in devices[] even when excluded from useful_devices.
+        if (device.cache_bytes < fit_res.minimum_device_bytes) {
+            continue;
+        }
         min_bytes = std::min(min_bytes, device.cache_bytes);
     }
-    return (min_bytes != SIZE_MAX && min_bytes >= MiB_bytes) ? (min_bytes / MiB_bytes) : 0;
+    if (min_bytes == SIZE_MAX || min_bytes < MiB_bytes) {
+        return 0;
+    }
+    const size_t floored_mib = min_bytes / MiB_bytes;
+    // Never propagate a MiB-floored budget that drops below the minimum complete pool requirement.
+    if (floored_mib * MiB_bytes < fit_res.minimum_device_bytes) {
+        return 0;
+    }
+    return floored_mib;
 }
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
@@ -1450,9 +1463,30 @@ static void common_params_fit_impl(
             return;
         }
         const size_t derived_mib = common_moe_cache_fit_derived_budget_mib(fit_res);
-        if (derived_mib > 0) {
-            moe_cache->budget_mib = derived_mib;
+        if (derived_mib == 0) {
+            return;
         }
+        // Only promote an automatically derived budget when every device reporting an
+        // explicit memory-query status has measured free memory (not TOTAL_AS_FREE).
+        for (ggml_backend_dev_t dev : devs) {
+            if (!dev) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            auto query = reg ? reinterpret_cast<ggml_backend_dev_memory_status_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_memory_status")) : nullptr;
+            if (!query) {
+                continue;
+            }
+            size_t probe_free = 0, probe_total = 0;
+            const enum ggml_backend_memory_status st = query(dev, &probe_free, &probe_total);
+            if (st == GGML_BACKEND_MEMORY_TOTAL_AS_FREE || st == GGML_BACKEND_MEMORY_FAILURE) {
+                LOG_WRN("%s: skipping derived MoE cache budget propagation because %s reports unmeasured free memory (status=%d)\n",
+                        __func__, ggml_backend_dev_name(dev), (int) st);
+                return;
+            }
+        }
+        moe_cache->budget_mib = derived_mib;
     };
 
     if (moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF) {
