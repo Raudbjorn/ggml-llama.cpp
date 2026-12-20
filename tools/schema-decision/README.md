@@ -4,7 +4,7 @@ Answers a finite JSON schema about one or more contexts by scoring the allowed v
 field instead of generating the JSON token by token. Each field's allowed values (enum strings,
 booleans, bounded integers, numbers on a grid) form a token trie after the field's own suffix.
 Every scored trie node runs as its own sequence forked from the context, so the fields are
-scored in batched `llama_decode` calls and cannot see each other's answers. The JSON object is
+scored in batched `llama_process` calls and cannot see each other's answers. The JSON object is
 assembled by code, so it always matches the schema.
 
 The engine (`schema-decision.{h,cpp}`) is shared with `llama-server`'s `POST /v1/decision`. It was
@@ -144,6 +144,7 @@ fit the budget; more sequences mean fewer decodes, not different results. The KV
 unified so that branches share the trunk's cells: a plain attention model needs about the prompt
 length plus the scored rows of one group in cells. A sliding-window model allocates its window per
 sequence, and a recurrent or hybrid model (Qwen3.5, Nemotron-H) one recurrent state per sequence.
+The engine only decodes, so it refuses a model with an encoder (T5, a DFlash draft head).
 
 Recurrent layers take a ubatch only when every sequence in it holds the same number of tokens.
 On those models every group of branches is right-padded to its longest branch and bounded by
@@ -152,6 +153,8 @@ padding does not change them. `scored_rows` counts the padded rows, since they a
 limit of 65,536 rows per context counts the rows before padding. Groups are taken longest first,
 so one scoring round adds at most (free sequences - 1) x (longest - shortest branch) rows.
 
+A prompt that leaves no position for a value is refused as soon as it is tokenized, before the
+next context is, and cancellation is checked between contexts while the request is planned.
 A request that runs out of KV space, is cancelled, or fails in any other way returns an error and
 leaves none of the engine's sequences behind; the next request rebuilds the cached prefix. In
 llama-server the slots and the engine reclaim each other's idle cells: a slot drops the cached
@@ -168,7 +171,8 @@ prefix when no idle slot is left to purge, and a decision purges idle slots befo
   level requests against an oracle that decodes every trie prefix from an empty memory on one
   sequence. Tree, greedy and auto modes, cached and uncached prefix, a single context against the
   batch, 3 sequences against 16, a one-value field, cancellation, KV exhaustion and invalid plans.
-  Results match the oracle within 4e-8.
+  Results match the oracle within 4e-8. `--encoder` (same ctest, on a DFlash fixture): a model
+  with an encoder is refused.
 - `tools/server/tests/unit/test_schema_decision.py`: the endpoint on a running server: disabled
   without `--decision-seqs`, cached prefix, batch against single contexts, modes, invalid requests
   (400), a context too long (400), KV exhaustion (503) with the server still answering after it,

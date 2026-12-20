@@ -3,7 +3,6 @@
 #include "common.h"
 #include "llama-cpp.h"
 #include "log.h"
-#include "../src/llama-ext.h"
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
@@ -202,12 +201,11 @@ struct probe {
 
     rows decode(llama_context * ctx, const tokens & input, size_t begin, size_t count, int pos,
                 bool all, const std::string & phase) {
-        llama_batch batch = llama_batch_init(count, 0, 1);
+        common_batch batch(ctx);
         for (size_t i = 0; i < count; ++i) {
-            common_batch_add(batch, input[begin + i], pos + int(i), {0}, all || i + 1 == count);
+            batch.add(input[begin + i], pos + int(i), 0, all || i + 1 == count);
         }
-        const int rc = llama_decode(ctx, batch);
-        llama_batch_free(batch);
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         report["decodes"].push_back({{"phase", phase}, {"position", pos}, {"count", count}, {"return_code", rc},
                                      {"sequence", 0}, {"all_logits", all}});
         write_json(output / "report.json", report);

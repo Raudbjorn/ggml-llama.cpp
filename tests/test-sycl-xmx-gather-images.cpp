@@ -8,6 +8,10 @@
 extern int g_ggml_sycl_xmx_gather_types;
 int g_ggml_sycl_xmx_gather_types = 0;
 int g_ggml_sycl_xmx_gather_shapes = 0;
+int g_ggml_sycl_xmx_emulated_hw = 0;
+int g_ggml_sycl_mmid_sched = 0;
+int g_ggml_sycl_mmid_esimd = 0;
+int g_ggml_sycl_enable_esimd = 0;
 int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
 
@@ -30,7 +34,8 @@ int main() {
             ++named;
         }
     }
-    // Each compiled matrix combination contributes nine IQ kernels; retain at least one complete set.
-    std::printf("registered gather kernels: %d (expected a positive multiple of 9)\n", named);
-    return named >= 9 && named % 9 == 0 ? 0 : 1;
+    // Nine canonical IQ kernels, plus reordered variants for all except IQ1_S and IQ1_M.
+    constexpr int per_combo = 9 + 7;
+    std::printf("registered gather kernels: %d (expected a positive multiple of %d)\n", named, per_combo);
+    return named >= per_combo && named % per_combo == 0 ? 0 : 1;
 }

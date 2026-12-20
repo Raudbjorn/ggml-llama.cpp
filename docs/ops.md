@@ -26,6 +26,7 @@ Legend:
 |                        COL2IM_1D | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                           CONCAT | ❌ | ✅ | 🟡 | ✅ | ✅ |
 |                             CONT | ❌ | ✅ | ✅ | ✅ | ✅ |
+|                       CONV_1D_DW | ❌ | ✅ | ❌ | ❌ | ❌ |
 |                          CONV_2D | ❌ | 🟡 | ❌ | ✅ | 🟡 |
 |                       CONV_2D_DW | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                          CONV_3D | ❌ | ✅ | ❌ | ✅ | ✅ |
@@ -38,7 +39,7 @@ Legend:
 |          CROSS_ENTROPY_LOSS_BACK | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                           CUMSUM | ❌ | ✅ | ✅ | ✅ | ✅ |
 |                             DIAG | ❌ | ✅ | ✅ | ✅ | ✅ |
-|                    DIAG_MASK_INF | ❌ | ✅ | ❌ | ✅ | ✅ |
+|                    DIAG_MASK_INF | ❌ | ❌ | ❌ | ✅ | ✅ |
 |                              DIV | ❌ | ✅ | 🟡 | ✅ | ✅ |
 |                     DSV4_HC_COMB | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                     DSV4_HC_POST | ❌ | ✅ | ❌ | ✅ | ✅ |
@@ -76,6 +77,9 @@ Legend:
 |                       MUL_MAT_ID | ❌ | ✅ | ❌ | 🟡 | 🟡 |
 |                  MUL_MAT_ID_W4A4 | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                  MUL_MAT_ID_W4A8 | ❌ | ✅ | ❌ | ✅ | ✅ |
+|           MUL_MAT_PREC_SRC1_BF16 | ❌ | ✅ | ❌ | ❌ | ❌ |
+|      MUL_MAT_PREC_SRC1_BF16_SRC0 | ❌ | ✅ | ❌ | ❌ | ❌ |
+|            MUL_MAT_PREC_SRC1_F32 | ❌ | ✅ | ❌ | ❌ | ❌ |
 |                     MUL_MAT_W4A4 | 🟡 | ✅ | 🟡 | ✅ | ✅ |
 |                     MUL_MAT_W4A8 | 🟡 | ✅ | 🟡 | ✅ | ✅ |
 |                              NEG | ❌ | ✅ | ✅ | ✅ | ✅ |
@@ -107,9 +111,11 @@ Legend:
 |                  SET_ROWS_TURBO4 | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                              SGN | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                          SIGMOID | ❌ | ✅ | ✅ | ✅ | ✅ |
+|                     SIGMOID_BACK | ❌ | ✅ | ❌ | ❌ | ❌ |
 |                             SILU | ❌ | ✅ | ✅ | ✅ | ✅ |
 |                        SILU_BACK | ❌ | ✅ | ❌ | ❌ | ✅ |
 |                              SIN | ❌ | ✅ | ❌ | ✅ | ✅ |
+|                            SLEEP | ❌ | ✅ | ❌ | ❌ | ❌ |
 |                         SOFTPLUS | ❌ | ✅ | ✅ | ✅ | ✅ |
 |                         SOFT_MAX | ❌ | ✅ | ✅ | ✅ | ✅ |
 |                    SOFT_MAX_BACK | ❌ | 🟡 | ❌ | 🟡 | ✅ |
@@ -128,6 +134,7 @@ Legend:
 |                             TANH | ❌ | ✅ | ✅ | ✅ | ✅ |
 |               TIMESTEP_EMBEDDING | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                            TOP_K | ❌ | ✅ | ❌ | ✅ | ✅ |
+|                       TOP_K_MASK | ❌ | ✅ | ❌ | ❌ | ❌ |
 |                              TRI | ❌ | ✅ | ✅ | ✅ | ✅ |
 |                            TRUNC | ❌ | ✅ | ❌ | ✅ | ✅ |
 |                        TURBO_WHT | ❌ | ✅ | ❌ | ✅ | ✅ |

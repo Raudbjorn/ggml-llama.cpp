@@ -83,24 +83,23 @@ static std::vector<llama_tokens> driver_drafts(
         // This isolates depth changes from target-model acceptance variability.
         llama_memory_clear(llama_get_memory(target.get()), true);
         llama_memory_clear(llama_get_memory(draft.get()), true);
-        llama_batch batch = llama_batch_init(32, 0, 1);
+        common_batch batch(target.get());
         std::vector<llama_tokens> prompts(n_seq), results(n_seq);
         for (int seq = 0; seq < n_seq; ++seq) {
             prompts[seq].assign(prompt_length, llama_token(3 + seq));
         }
         for (int pos = 0; pos < prompt_length; ) {
-            common_batch_clear(batch);
+            batch.clear();
             const int end = std::min(prompt_length, pos + 32 / n_seq);
             for (int seq = 0; seq < n_seq; ++seq) {
                 for (int i = pos; i < end; ++i) {
-                    common_batch_add(batch, prompts[seq][i], i, {seq}, true);
+                    batch.add(prompts[seq][i], i, seq, true);
                 }
             }
-            require(llama_decode(target.get(), batch) == 0, "driver target prefill");
+            require(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "driver target prefill");
             require(common_speculative_process(spec.get(), batch), "driver processes target hidden states");
             pos = end;
         }
-        llama_batch_free(batch);
 
         auto request_drafts = [&]() {
             for (int seq = 0; seq < n_seq; ++seq) {
@@ -207,11 +206,11 @@ static void test_ordinary_draft_driver(llama_model * target_model, llama_model *
 
     llama_tokens prompt = {3, 4};
     llama_tokens result;
-    llama_batch batch = llama_batch_init(32, 0, 1);
+    common_batch batch(target.get());
     for (size_t i = 0; i < prompt.size(); ++i) {
-        common_batch_add(batch, prompt[i], i, {0}, true);
+        batch.add(prompt[i], i, 0, true);
     }
-    require(llama_decode(target.get(), batch) == 0, "ordinary draft driver target prefill");
+    require(llama_process(target.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "ordinary draft driver target prefill");
     require(common_speculative_process(spec.get(), batch), "draft-simple driver mirrors the target batch");
 
     common_speculative_begin(spec.get(), 0, prompt);
@@ -227,15 +226,15 @@ static void test_ordinary_draft_driver(llama_model * target_model, llama_model *
     // Without a trunk each draft token depends on its predecessor alone.
     llama_tokens expected;
     llama_token token = dp.id_last;
+    common_batch step(reference.get());
     for (int i = 0; i < params.draft.n_max; ++i) {
-        common_batch_clear(batch);
-        common_batch_add(batch, token, i, {0}, true);
-        require(llama_decode(reference.get(), batch) == 0, "ordinary draft reference decode");
+        step.clear();
+        step.add(token, i, 0, true);
+        require(llama_process(reference.get(), LLAMA_PROCESS_TYPE_DECODE, step.get()) == 0, "ordinary draft reference decode");
         const float * logits = llama_get_logits_ith(reference.get(), -1);
         token = std::max_element(logits, logits + n_vocab) - logits;
         expected.push_back(token);
     }
-    llama_batch_free(batch);
     require(result == expected, "draft-simple drafts follow the trunkless head");
     fprintf(stderr, "PASS draft-simple driver on an MTP-only head\n");
 }

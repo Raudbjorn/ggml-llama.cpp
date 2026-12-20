@@ -1,18 +1,12 @@
 //
-// XMX (DPAS) flash-attention — first ggml-sycl integration cut. SCAFFOLD.
-//
-// Validated standalone (docs/research/xmx_fa_*.cpp): fused online-softmax FA with
-// QK^T and PV on DPAS at sub-group 8, f16 in / f32 accumulate. This wires that into
-// the ggml-sycl fattn dispatch for the f16-KV, D=128, causal (no explicit mask),
-// GQA-packed decode case. OFF unless GGML_SYCL_FA_XMX is set. Correctness on real
-// ggml tensors is pending the CPU-vs-SYCL harness; q8_0/turbo dequant-into-tile,
-// explicit masks, ALiBi, D in {256,512}, and prefill are follow-ups.
+// XMX (DPAS) flash attention for Xe-HPG.
 //
 
 #include "fattn-xmx.hpp"
 #include "fattn-common.hpp"
 #include <sycl/sycl.hpp>
 
+#if GGML_SYCL_FA_XMX_BUILD
 namespace sycl_matrix = sycl::ext::oneapi::experimental::matrix;
 
 // DPAS tile + the mandatory DG2 sub-group (8, NOT the backend WARP_SIZE 16).
@@ -285,3 +279,4 @@ void ggml_sycl_flash_attn_ext_xmx(ggml_backend_sycl_context & ctx, ggml_tensor *
     else GGML_ABORT("XMX FA: unsupported D");
 #undef XMX_LAUNCH_ARGS
 }
+#endif // GGML_SYCL_FA_XMX_BUILD

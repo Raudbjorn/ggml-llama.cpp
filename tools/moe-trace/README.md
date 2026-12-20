@@ -21,8 +21,9 @@ tools/moe-trace/simulate.py eval.csv --profile work.csv --budgets 0.125,0.25
 Lines starting with `#` carry provenance: tool version, a per-run `session`
 id, model path/description/size, architecture, `n_layer`, the router
 fingerprint (`# router_fingerprint=`, 16 hex digits: FNV-1a over each MoE layer's
-`ffn_gate_inp` type, shape and bytes; quantizations of one checkpoint share it, a
-fine-tune of the same shapes does not), the adapters applied at run time
+`ffn_gate_inp` type, shape and bytes in the model files; quantizations of one
+checkpoint share it, a fine-tune of the same shapes does not), the adapters
+applied at run time
 (`# adapters=`: `none`, or `lora:ID@SCALE` and `cvec:ID@STRENGTH` entries with the
 control vectors' `layers=START-END`, where ID is FNV-1a over the adapter file), `n_expert`,
 `n_expert_used`, prompt length and identity (`# prompt_tokens=COUNT:FNV-1a-64` of the token ids
@@ -65,6 +66,8 @@ token; layer 0 always has every prompt token.
   is a routing sample, not a throughput or overlap measurement.
 - A backend that fuses the router away from `ffn_moe_topk-<il>` produces no rows;
   the tool then exits with an error instead of writing an empty trace.
+- Unset `LLAMA_MOE_RANDOM_ROUTING` for tracing. This benchmark mode substitutes
+  random experts after the router tap, so the tool refuses to write a trace.
 - `-n` must be positive and the prompt plus `-n` must fit the context.
 
 ## Expert prediction diagnostics (experimental)
@@ -150,8 +153,8 @@ one layer on the target link.
 `simulate.py` scores decode rows only. Per-layer policies use `S = budget x
 n_expert` slots: `static` (top-S from a separate `--profile` trace),
 `static-oracle` (top-S from the scored trace itself; optimistic, not
-deployable), `static-prefill`, `lru`, `lfu-decay` and `reelect-K`. The
-`dynamic` policy models the `--moe-cache` provider. The provider keeps one pool
+deployable), `static-prefill` (top-S per session from that session's own
+prompt), `lru`, `lfu-decay` and `reelect-K`. The `dynamic` policy models the `--moe-cache` provider. The provider keeps one pool
 per weight type and expert size, caps it at the creating tensor's `n_expert`
 slabs whatever the budget, keys its entries by (expert tensor, expert) and plans
 each `MUL_MAT_ID` on its own. With the trace's `# expert_tensors=` lines the
@@ -160,10 +163,12 @@ listed order, on the pool of its type and size. Gate, up and down of one type
 and size therefore compete for one pool, and hit and `ins/tok` are weighted by
 bytes, the inserts in (layer, expert) units. The byte budget holds `S` experts of
 every expert tensor. `--provider sycl` (the default) follows the SYCL provider's
-per-device budget: the pools take it in the order the graph meets them,
+per-device budget: the pools take it in the order the provider creates them, at the
+first plan it accepts (a prompt plan over `--max-batch` tokens is refused, while a
+last layer that routes only the output row is accepted),
 `min((left - scratch) / expert size, n_expert)` slabs each, so a later pool can get
 less than its share or nothing. `scratch` is the device scratch the provider holds
-back, sized by the largest plan met so far (f32 outputs and q8_1 activations for 64
+back, sized by the largest accepted plan met so far (f32 outputs and q8_1 activations for 64
 ids, `sycl_moe_scratch_bytes`); without the widths in the trace it is left out and
 the report calls the figure an upper bound. `--provider vulkan` follows the Vulkan provider, which sizes
 every pool from the whole budget, so its pools together can exceed it. A trace without
@@ -174,9 +179,10 @@ not created (models with fewer than 64 experts get no dynamic hits), the
 order is LRU, units with more than `--hot-uses` uses are evicted only when every
 unit is hot, and like the provider each plan fills at most `--inserts-per-plan`
 misses (default 8, as `GGML_CUDA_MOE_CACHE_INSERTS`) and never evicts a unit it
-hit or filled; the other misses run on the CPU and are not inserted. The provider also caps fills
-at `GGML_CUDA_MOE_CACHE_QUEUE_MB / expert size`, which the simulator does not
-model (with the 512 MiB default it binds only above 64 MiB per expert tensor).
+hit or filled; the other misses run on the CPU and are not inserted. Like the providers, a
+plan also fills at most `--queue-mb / expert size` experts (default 512, as
+`GGML_CUDA_MOE_CACHE_QUEUE_MB`; it binds above 64 MiB per expert tensor). That needs the
+expert sizes of the `# expert_tensors=` lines; an older trace is replayed without it.
 The replay assumes the provider takes every MoE layer. It does not: expert tensors
 below its minimum (`GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`; the provider logs the value
 in use as `min-expert=`) and unsupported weight types stay on the CPU. The
@@ -207,9 +213,10 @@ the same rule to a `--moe-pack-profile`, between its sessions and against the
 loaded model, and refuses a profile traced with adapters: it cannot check that
 the context applies the same ones. Sessions are replayed in file order with cache state
 carried over; `reelect-K` adds each session's prompt routing to its counts when
-that session starts. The cost columns appear only when `--slab-mb`,
-`--ram-gbs` and `--link-gbs` are all given; they are an assumed model that
-excludes kernels, activation transfers, synchronization and compilation.
+that session starts. The cost columns require `--slab-mb` in MiB and both
+`--ram-gbs` and `--link-gbs` in decimal GB/s. They estimate milliseconds per
+decode step for host reads and uploads, excluding kernels, activation transfers,
+synchronization and compilation.
 
 Tests: `tests/test-moe-trace.sh` (ctest `test-moe-trace`, with
 `tests/moe_trace_oracle.py`) and `tests/test_moe_trace_simulate.py` (ctest

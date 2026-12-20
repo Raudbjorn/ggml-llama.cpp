@@ -36,16 +36,19 @@ This is a single-maintainer fork. No production deployments are tracked here -- 
 |---|---|---|---|---|
 | `TQ3_1S` | weights | 4.0 | smaller VRAM than `q8_0`; CPU `vec_dot` and Vulkan kernels; SYCL single-token matvec only (see backend table) | [weight-compression-tq4](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/weight-compression-tq4.md) |
 | `TQ4_1S` | weights | 5.0 | smaller VRAM than `q8_0`; CPU `vec_dot` and Vulkan kernels; SYCL single-token matvec only (see backend table) | [weight-compression-tq4](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/weight-compression-tq4.md) |
+| `TQ3_4S` | weights | 3.5 | CPU only; eight 6-bit scales per 128 weights | [format](docs/turboquant/KV-cache-quantization.md#weight-quantization-and-validation) |
 | `turbo2` | KV cache | 2.125 | aggressive; pair with Boundary V | [block-size-experiment](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/block-size-experiment.md) |
 | `turbo3` | KV cache | 3.125 | 5.12x analytic compression vs f16; +5.11% PPL vs q8_0 with turbo3 K and V on Llama-3.1-8B-Instruct Q4_K_M at ctx 512 on this fork (see [turbo3 gate note](docs/research/turbo/turbo3-quality-gate-llama31-8b-2026-09.md)) | [attn-rotation-and-ppl-artifact](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/attn-rotation-and-ppl-artifact.md) |
 | `turbo4` | KV cache | 4.25 | rehabilitated to beat `q4_0` on fidelity | [turbo4-resurrection](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/turbo4-resurrection.md) |
+| `turbo5` | KV cache | 5.125 | CPU only; 32 centroids | [format](docs/turboquant/KV-cache-quantization.md) |
+| `turbo6` | KV cache | 6.125 | CPU only; 64 centroids | [format](docs/turboquant/KV-cache-quantization.md) |
 
 Bits per value include the stored scales (block sizes in `ggml/src/ggml-common.h`, table in [docs/turboquant/KV-cache-quantization.md](docs/turboquant/KV-cache-quantization.md)). The KV types use Walsh-Hadamard rotation followed by polar codebook quantization on 128-element blocks; `TQ3_1S` / `TQ4_1S` use WHT-rotated Lloyd-Max codebooks on 32-element blocks. Why this works where MSE-driven codecs fail: [why-mse-fails-for-kv-quantization](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/why-mse-fails-for-kv-quantization.md).
 
 ### Compression policies
 
 - **Auto-asymmetric K/V compression** -- V tolerates aggressive compression while K does not; when the same turbo type is requested for K and V on a high-GQA or Qwen-family model, K is rewritten to `q8_0` (see [Automatic behavior](#automatic-behavior)). [asymmetric-kv-compression](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/asymmetric-kv-compression.md)
-- **Boundary V (experimental, layer-aware)** -- auto-enabled for `turbo2-V`. Protects layers where aggressive V quantization degrades quality, leaves the rest at full aggression. [layer-aware-v-compression](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/layer-aware-v-compression.md), [moe-v-compression-frontier](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/moe-v-compression-frontier.md)
+- **Boundary V (experimental, layer-aware)** -- auto-enabled for `turbo2-V` on models with at least 8 layers. Protects layers where aggressive V quantization degrades quality, leaves the rest at full aggression. [layer-aware-v-compression](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/layer-aware-v-compression.md), [moe-v-compression-frontier](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/moe-v-compression-frontier.md)
 - **Sparse V dequantization** is described in the paper corpus ([sparse-v-dequant](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/sparse-v-dequant.md)) but is **not implemented in this tree**: the SYCL and Vulkan flash-attention kernels dequantize every attended V position. The `fattn-sparse` files serve DeepSeek/MiniMax sparse-attention graphs, not turbo V.
 - **InnerQ per-channel equalization** has CPU and SYCL hooks (`ggml/src/ggml-innerq.c`, `ggml/src/ggml-sycl/innerq.cpp`) but is off by default (`LLAMA_ENABLE_INNERQ=1` opts in) and is not runtime-proven end to end on the A770 ([skipped-cases ledger](docs/research/sycl/2026-07-09-a770-skipped-cases-ledger.md)).
 
@@ -53,8 +56,8 @@ Bits per value include the stored scales (block sizes in `ggml/src/ggml-common.h
 
 | Backend | Quant kernels | Flash Attention | Notes |
 |---|---|---|---|
-| **SYCL** (Intel Arc / oneAPI) | turbo `SET_ROWS` / `CPY` / dequant converters + WHT custom op (the turbo `mmvq` kernels are not selected by the mat-mul router); `TQ3_1S` / `TQ4_1S` single-token dequant matvec only (MoE `MUL_MAT_ID` on these types has no SYCL kernel and aborts, [ornith research section 8](docs/research/sycl/ornith-a770-perf-research-2026-09-27.md)); fused single-token MoE `mul_mat_id`; `q8_0` KV "quants-first" layout (default on) | `q8_0` / `f16` KV at mainline parity with VEC, TILE and oneMKL prefill routes; turbo K or V takes the VEC route by default (head dim must be a multiple of 128), with an opt-in XMX (DPAS) route (`GGML_SYCL_FA_XMX=1`, same turbo type on K and V, head dim 128 or 256). In the CPU-vs-SYCL correctness harness (section [5], run with `LLAMA_TEST_TURBO_FA=1`) turbo3/turbo4 pass and turbo2 is XFAIL (2-bit precision below the cosine floor) | A770 (DG2) is the canonical target; builds with `GGML_SYCL_F16=ON` or `OFF` |
-| **Vulkan** | `TQ3_1S` / `TQ4_1S` weights (mat-mul, mat-vec, MoE `mul_mat_id`), `SET_ROWS` / `GET_ROWS` / `CPY` for `turbo2`/`turbo3`/`turbo4` | scalar and coopmat1 flash attention accept `turbo2`/`turbo3`/`turbo4` K and V (dequant fused into the shader); not on the coopmat2 path | Compute-shader path |
+| **SYCL** (Intel Arc / oneAPI) | turbo `SET_ROWS` / `CPY` / dequant converters + WHT custom op (the turbo `mmvq` kernels are not selected by the mat-mul router); `TQ3_1S` / `TQ4_1S` single-token DMMV, including the per-expert `MUL_MAT_ID` fallback; fused single-token MoE `mul_mat_id`; `q8_0` KV "quants-first" layout (default on) | `q8_0` / `f16` KV at mainline parity with VEC, TILE and oneMKL prefill routes; turbo K or V defaults to VEC for supported heads of 128, 256 or 512 elements, with an opt-in XMX (DPAS) route (`GGML_SYCL_FA_XMX=1`, same turbo type on K and V, head dim 128 or 256). In the CPU-vs-SYCL correctness harness (section [5], run with `LLAMA_TEST_TURBO_FA=1`) turbo3/turbo4 pass and turbo2 is XFAIL (2-bit precision below the cosine floor) | A770 (DG2) is the canonical target; builds with `GGML_SYCL_F16=ON` or `OFF` |
+| **Vulkan** | `TQ3_1S` / `TQ4_1S` weights (mat-mul, mat-vec, MoE `mul_mat_id`), `SET_ROWS` / `GET_ROWS` / `CPY` for `turbo2`/`turbo3`/`turbo4` | scalar and coopmat1 flash attention accept `turbo2`/`turbo3`/`turbo4` K and V (dequant fused into the shader). A turbo type on either side excludes coopmat2, including for multi-row batches | Compute-shader path |
 
 
 OpenVINO is shipped in-tree but is not exercised by the TurboQuant+ probes in this fork -- build with `-DGGML_OPENVINO=ON` only if you need the upstream OpenVINO backend.
@@ -122,7 +125,7 @@ KV-cache types are selected per-side via the standard `--cache-type-k` / `--cach
 
 The core finding from the asymmetric-kv-compression paper -- [**Asymmetric K/V Cache Compression: Why V is Free and K is Everything**](https://github.com/TheTom/turboquant_plus/blob/main/docs/papers/asymmetric-kv-compression.md) -- drives all the configs below: **V tolerates aggressive compression, K does not**. Always keep K at higher precision than V; never start symmetric. That paper documents the specific failure modes you'll hit if you ignore this and compress K aggressively (PPL blow-up on certain model families, attention-rotation interaction with low-bit K, etc.) -- read it before considering step 6.
 
-Higher turbo number = more bits per element = less aggressive compression. The V-side compression ladder is `turbo4` (lightest) -> `turbo3` -> `turbo2` (heaviest). On the K side, prefer `f16` or `q8_0`; never lead with a turbo K.
+Higher turbo numbers use more bits per element. For GPU-resident caches the V-side compression ladder is `turbo4` (lightest) -> `turbo3` -> `turbo2` (heaviest). CPU caches also support `turbo5` and `turbo6`. On the K side, prefer `f16` or `q8_0`; never lead with a turbo K.
 
 Recommendations, ordered from most conservative to most aggressive:
 
@@ -162,14 +165,14 @@ llama-quantize model.f16.gguf model.tq4_1s.gguf TQ4_1S
 llama-quantize model.f16.gguf model.tq3_1s.gguf TQ3_1S
 ```
 
-Vulkan has mat-mul, mat-vec and MoE kernels for both types; SYCL has only a single-token matvec, and MoE models on these types abort there (see the backend table). No in-tree PPL measurement of either type exists yet.
+Vulkan has mat-mul, mat-vec and MoE kernels for both types. SYCL accepts single-token matvecs, including one per routed expert for MoE (see the backend table). No in-tree PPL measurement of either type exists yet.
 
 ### Automatic behavior
 
 The following activate based on the selected types -- no flags required:
 
 - **Auto-asymmetric K/V** -- when K and V request the same turbo type on a model with GQA ratio >= 6 or from the Qwen family, K is rewritten to `q8_0` and V keeps the turbo type; MLA and DeepSeek4 models are exempt, and `TURBO_AUTO_ASYMMETRIC=0` opts out (`src/llama-kv-cache.cpp`). Measured motivation: Qwen2.5 7:1 GQA with symmetric turbo K went from PPL 7.4 to 2887; Mistral 4:1 was fine. Kernels downstream must accept `K=q8_0, V=turbo*`.
-- **Boundary V (layer-aware)** -- `TURBO_LAYER_ADAPTIVE` mode 7 auto-enables for `turbo2-V` on models with at least 8 layers (`TURBO_LAYER_ADAPTIVE=0` opts out); shallower models stay uniform, and it's inert for non-turbo types.
+- **Boundary V (layer-aware)** -- `TURBO_LAYER_ADAPTIVE` mode 7 auto-enables for `turbo2-V` on models with at least 8 layers (`TURBO_LAYER_ADAPTIVE=0` opts out); shallower models default to mode 0 (uniform). Non-turbo types are unaffected.
 - **Flash Attention** -- a turbo K or V type turns flash attention on even when it was disabled (a Grok model with flash attention disabled is rejected instead; `src/llama-context.cpp`). It works with turbo KV at runtime on SYCL (VEC route by default, opt-in XMX via `GGML_SYCL_FA_XMX=1`) and Vulkan (scalar / coopmat1). `LLAMA_TEST_TURBO_FA=1` is an opt-in for the CPU-vs-SYCL correctness harness, not a runtime switch.
 
 If this fork or any of its quantization types is used in your work, please cite the corresponding paper from the [TurboQuant+ paper corpus](https://github.com/TheTom/turboquant_plus/tree/main/docs/papers).
@@ -195,25 +198,20 @@ labelled as a paired campaign as order-of-magnitude.
   2% there, and whether Ornith's MoE segments replay at all has not been observed. Batched submission gave +32% tg128 on
   dense Mistral-7B in the 2026-08-13 paired probe and has not been measured on Ornith. Whether the two gains add is
   unmeasured until a paired run crosses both settings. Neither is on by default in the fork or the runtime.
-- **MoE prefill is bounded by the per-expert loop.** SYCL `mul_mat_id` is fused only for single-token decode; any batch
-  larger than one runs one small GEMM per *touched* expert (the loop skips experts nothing routed to). The exception
-  is the IQ grouped XMX path on devices with the required matrix shape, while each expert's row slice stays narrow
-  (`GGML_SYCL_XMX_GATHER_TYPES`). The A770 rejects this path; its IQ4_NL / IQ3_S measurements exercised library
-  fallback, leaving fused-kernel correctness and performance unmeasured (ornith research section 8).
-  Ornith's Q4_K / Q6_K experts take the loop. A large
-  prefill ubatch is likely to touch every expert at least once, so at ub=512-2048 that's close to the 256 x 3
-  launches per layer upper bound; a small speculative-decoding verify batch of `n` tokens touches at most `8*n`
-  (8 experts/token), far fewer. Per-matrix cost is nearly flat from 512 to 2048 tokens, so a larger `--ubatch-size`
-  amortises the large-batch case almost linearly, but the *launch count* still scales with the small batch's own
-  `8*n`, which is why draft-based speculation only wins at very high acceptance (n-gram on code) on this backend. A
-  grouped kernel over the expert-sorted rows for the K-quants is the open code item.
+- **MoE prefill and batched generation.** For multi-token `MUL_MAT_ID`, SYCL can group routed rows across
+  experts in one XMX GEMM. This includes eligible IQ formats and K-quants such as Ornith's Q4_K and Q6_K.
+  The device scheduler can build the routing table on the GPU. The host scheduler also tries grouped GEMM
+  before falling back to one matmul per touched expert. The weight mask, precision, batch shape and available
+  kernel images determine eligibility (see [SYCL runtime settings](docs/backend/SYCL.md#runtime)).
+  The [September Ornith probes](docs/research/sycl/ornith-a770-perf-research-2026-09-27.md) measured the
+  fallback on the A770. Those results do not measure the newer subgroup-8 kernels.
 - **CPU/GPU expert placement.** `--fit` on SYCL sees free VRAM equal to total VRAM on this driver, so it assumes sole
   tenancy and only `--fit-target` protects you. CPU-resident experts land in pinned host memory (not repacked); each
   CPU-resident expert layer adds two synchronous split boundaries per token. For a 16 GiB card and a Q4_K_M 35B-A3B
   model that is roughly 17 of 40 expert layers on the CPU.
 - **Dead ends already measured** (do not re-run without a driver or compiler change): SLM centroid-LUT dequant in FA,
   global large-GRF mode, GPU oneDNN prefill, alternate MMVQ geometry, tensor-core WHT, `joint_matrix` XMX at sub-group
-  16 (IGC internal error; SG 8 is 4-7x slower than VEC, so XMX ships off).
+  16 for flash attention (IGC internal error). The SG 8 attention kernel measured 4-7x slower than VEC and remains opt-in.
 
 Where the evidence lives: [ornith-a770-perf-research-2026-09-27](docs/research/sycl/ornith-a770-perf-research-2026-09-27.md),
 [round2-decode-probes-2026-08-13](docs/research/sycl/round2-decode-probes-2026-08-13.md),
@@ -274,8 +272,8 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
             <i>VLM session with <b>llama cli</b></i>
         </td>
         <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
+            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
+            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
         </td>
     </tr>
 <table>
@@ -315,6 +313,7 @@ Full index: [docs/README.md](docs/README.md). Research corpus: [docs/research/RE
 - [cli](tools/cli/README.md)
 - [completion](tools/completion/README.md)
 - [server](tools/server/README.md)
+- [Text-to-speech (TTS) models](docs/features/multimodal/tts.md)
 - [GBNF grammars](grammars/README.md)
 
 #### Development
@@ -339,7 +338,7 @@ Full index: [docs/README.md](docs/README.md). Research corpus: [docs/research/RE
 ## Acknowledgements
 
 - [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
+- [google/wuffs](https://github.com/google/wuffs) - Single-file image format decoder, used by multimodal subsystem - Apache 2.0 or MIT license
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain

@@ -1,5 +1,5 @@
 name = "model-spec-engineer"
-description = "Use when a change touches the model layer or speculative decoding - src/models graph builders, model loading, conversion (convert_hf_to_gguf.py, conversion/, gguf-py), common/speculative.cpp, src/llama-ext.h drafting APIs, MTP heads (Qwen4Exp), or the server's draft and accept loops - including fixes to an existing architecture. Do NOT use to add a brand-new architecture end to end (the main session runs the interactive skills/add-new-model workflow), for the server HTTP/proxy/UI layer (use server-engineer), or to time drafting (use a770-benchmarker)."
+description = "Use when a change touches model loading, architecture graphs, conversion/gguf-py, draft generation/MTP heads, drafting APIs, or P04 cycle recording/P10 stopping. Do NOT use for sampling and acceptance mathematics (sampling-engineer), generic graph/KV allocation (runtime-memory-engineer), HTTP/proxy/UI (server-engineer), or timing/harness code (a770-benchmarker). New architectures use the main session add-new-model workflow."
 model_reasoning_effort = "high"
 developer_instructions = """
 Read docs/development/agents.md, including "Codex adaptation", then read the

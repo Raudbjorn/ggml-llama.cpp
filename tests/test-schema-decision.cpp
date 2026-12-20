@@ -7,6 +7,7 @@
 //                                          oracle (any tokenizer, e.g. test-llama-archs fixtures)
 //   test-schema-decision --e2e FILE...     text requests through the chat template against the
 //                                          oracle on the joint tokenization (a real model)
+//   test-schema-decision --encoder FILE... a model with an encoder is refused: the engine only decodes
 //
 // The oracle decodes every trie prefix from an empty memory on one sequence: no forks, no
 // cached prefix, no grouping and no padding, so it checks all of those in the engine.
@@ -22,8 +23,9 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <dirent.h>
+#include <filesystem>
 #include <map>
 #include <random>
 #include <string>
@@ -266,6 +268,41 @@ static void test_schema() {
         CHECK(a.ok() && a.value.at("decision").at("x").get<long long>() == 9007199254740993LL, "large integer %s: %s", agg,
               a.ok() ? a.value.at("decision").dump().c_str() : a.error.c_str());
     }
+    // the float probabilities sum to 1 only to about 1e-7 (0.1f + 0.8f + 0.1f = 1.0000000149): times
+    // a grid value near 1e9 that is 15 grid steps, so the mean must not weight the raw values
+    {
+        auto cs = compile_text(R"({"x": {"type": "number", "minimum": 1000000000, "maximum": 1000000002, "step": 1, "aggregate": "mean", "description": "d"}})");
+        CHECK(cs.ok(), "large number mean schema: %s", cs.error.c_str());
+        if (cs.ok()) {
+            result r;
+            field_result fr;
+            fr.winner = 0;
+            fr.tree   = true;
+            fr.probs  = { 0.1f, 0.8f, 0.1f };
+            r.fields  = { fr };
+            const auto a = assemble(cs.value, r);
+            CHECK(a.ok() && a.value.at("decision").at("x").get<double>() == 1000000001.0 &&
+                      std::fabs(a.value.at("fields").at("x").at("mean").get<double>() - 1000000001.0) < 1e-3,
+                  "large number mean: %s", a.ok() ? a.value.dump().c_str() : a.error.c_str());
+        }
+    }
+    // near 1e13 a double's spacing is about 0.002, so differences of the rounded grid values are off
+    // by a fifth of the 0.01 step: the mean 1e13 + 0.02495 must still select 1e13 + 0.02
+    {
+        auto cs = compile_text(R"({"x": {"type": "number", "minimum": 10000000000000, "maximum": 10000000000000.05, "step": 0.01, "aggregate": "mean", "description": "d"}})");
+        CHECK(cs.ok(), "fine number mean schema: %s", cs.error.c_str());
+        if (cs.ok()) {
+            result r;
+            field_result fr;
+            fr.winner = 0;
+            fr.tree   = true;
+            fr.probs  = { 0.501f, 0.0f, 0.0f, 0.0f, 0.0f, 0.499f };
+            r.fields  = { fr };
+            const auto a = assemble(cs.value, r);
+            CHECK(a.ok() && a.value.at("decision").at("x").get<double>() == std::strtod("10000000000000.02", nullptr),
+                  "fine number mean: %s", a.ok() ? a.value.dump().c_str() : a.error.c_str());
+        }
+    }
     if (g_failures == failures_at_start) {
         printf("ok: schema compiler and request parser\n");
     }
@@ -311,17 +348,13 @@ static bool check_plan(const char * label, const llama_vocab * vocab, const std:
 
 static std::vector<std::string> list_vocabs(const std::string & dir) {
     std::vector<std::string> out;
-    DIR * d = opendir(dir.c_str());
-    if (!d) {
-        return out;
-    }
-    while (dirent * e = readdir(d)) {
-        const std::string name = e->d_name;
-        if (name.rfind("ggml-vocab-", 0) == 0 && name.size() > 5 && name.substr(name.size() - 5) == ".gguf") {
-            out.push_back(dir + "/" + name);
+    std::error_code ec;
+    for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("ggml-vocab-", 0) == 0 && entry.path().extension() == ".gguf") {
+            out.push_back(entry.path().generic_string());
         }
     }
-    closedir(d);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -340,7 +373,7 @@ static void test_plan_budget(const std::string & dir) {
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;
     const std::string path = dir + "/ggml-vocab-llama-bpe.gguf";
-    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    llama_model * model = common_model_load({ path }, mp);
     CHECK(model != nullptr, "cannot load %s", path.c_str());
     if (!model) {
         return;
@@ -401,7 +434,7 @@ static void test_vocabs(const std::string & dir) {
     for (const auto & path : files) {
         llama_model_params mp = llama_model_default_params();
         mp.vocab_only = true;
-        llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+        llama_model * model = common_model_load({ path }, mp);
         if (!model) {
             continue;
         }
@@ -456,21 +489,23 @@ struct oracle {
         }
         llama_memory_clear(llama_get_memory(ctx), true);
         const int n_batch = (int) llama_n_batch(ctx);
-        llama_batch b = llama_batch_init(n_batch, 0, 1);
-        bool ok = true;
-        for (size_t i0 = 0; ok && i0 < prefix.size(); i0 += n_batch) {
-            common_batch_clear(b);
+        common_batch b(ctx);
+        for (size_t i0 = 0; i0 < prefix.size(); i0 += n_batch) {
+            b.clear();
             const size_t i1 = std::min(prefix.size(), i0 + n_batch);
             for (size_t i = i0; i < i1; ++i) {
-                common_batch_add(b, prefix[i], (llama_pos) i, { 0 }, i + 1 == prefix.size());
+                if (b.add(prefix[i], (llama_pos) i, 0, i + 1 == prefix.size()) < 0) {
+                    return nullptr;
+                }
             }
-            ok = llama_decode(ctx, b) == 0;
-        }
-        llama_batch_free(b);
-        if (!ok) {
-            return nullptr;
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+                return nullptr;
+            }
         }
         const float * l = llama_get_logits_ith(ctx, -1);
+        if (!l) {
+            return nullptr;
+        }
         return &cache.emplace(prefix, std::vector<float>(l, l + n_vocab)).first->second;
     }
 };
@@ -717,6 +752,7 @@ static llama_context * make_context(llama_model * model, int n_ctx, int n_seq, i
     cp.n_batch         = n_batch;
     cp.n_ubatch        = n_ubatch;
     cp.n_seq_max       = n_seq;
+    cp.n_outputs_max   = std::min(n_seq, n_batch);
     cp.kv_unified      = true;
     cp.n_threads       = 2;
     cp.n_threads_batch = 2;
@@ -726,7 +762,7 @@ static llama_context * make_context(llama_model * model, int n_ctx, int n_seq, i
 static void test_model(const std::string & path) {
     const int failures_at_start = g_failures;
     llama_model_params mp = llama_model_default_params();
-    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    llama_model * model = common_model_load({ path }, mp);
     CHECK(model != nullptr, "cannot load %s", path.c_str());
     if (!model) {
         return;
@@ -770,6 +806,17 @@ static void test_model(const std::string & path) {
         const batch_result again = e.decide_plan(plan, opt, err);
         CHECK(!err && again.cache_hit, "%s: second request must reuse the cached prefix", name.c_str());
         compare_with_oracle("tree, cached prefix", o, plan, again, opt, tol);
+
+        // run() can reject a request before decide_batch gets a chance to clean up.
+        const auto invalid = parse_request(common_json::parse(R"({
+            "schema": {"x": {"type": "integer", "minimum": 1, "maximum": 3, "aggregate": "median", "description": "d"}},
+            "contexts": ["test"], "mode": "greedy"
+        })"));
+        CHECK(invalid.ok(), "%s: request setup: %s", name.c_str(), invalid.error.c_str());
+        const auto rejected = run(e, nullptr, false, invalid.value);
+        CHECK(!rejected.ok() && rejected.code == error_code::invalid_request && rejected.error.find("median") != std::string::npos,
+              "%s: expected greedy aggregate rejection: %s", name.c_str(), rejected.error.c_str());
+        CHECK(!e.has_cached_prefix() && engine_seqs_empty(ctx, 0, 16), "%s: prefix kept after request rejection", name.c_str());
 
         opt.allow_cache = false;
         compare_with_oracle("tree, cache off", o, plan, e.decide_plan(plan, opt, err), opt, tol);
@@ -846,6 +893,34 @@ static void test_model(const std::string & path) {
         CHECK(engine_seqs_empty(ctx, 0, 16), "%s: sequences left after a cancelled request", name.c_str());
         opt.should_abort = nullptr;
 
+        // planning stops as soon as a prompt leaves no room for a value, before the next context is
+        // tokenized or any cut is planned, and when cancelled
+        {
+            const auto cs = compile_text(R"({"x": {"type": "enum", "choices": ["a", "b"], "description": "d"}})");
+            CHECK(cs.ok(), "%s: enum schema: %s", name.c_str(), cs.error.c_str());
+            std::string big = "one two three ";
+            while (common_tokenize(llama_model_get_vocab(model), big, false, true).size() <= 2 * llama_n_ctx_seq(ctx)) {
+                big += big;
+            }
+            const std::vector<std::string> texts = { big, "" };
+            // a failed plan leaves none of the engine's sequences behind, a prefix cached by an earlier
+            // request included (as a failure in decide_plan does)
+            e.decide_plan(plan, opt, err);
+            CHECK(!err && e.has_cached_prefix(), "%s: prefix before a refused plan: %s", name.c_str(), err.message.c_str());
+            e.decide_batch("", texts, cs.value.inputs, opt, err);
+            CHECK(err.code == error_code::invalid_request && err.message.find("context 0 needs at least") != std::string::npos,
+                  "%s: oversized prompt: '%s'", name.c_str(), err.message.c_str());
+            CHECK(!e.has_cached_prefix() && engine_seqs_empty(ctx, 0, 16), "%s: cached prefix kept after a refused plan",
+                  name.c_str());
+            int plan_polls = 0;
+            opt.should_abort = [&]() { return ++plan_polls > 0; };
+            e.decide_batch("", { "" }, cs.value.inputs, opt, err);
+            CHECK(err.code == error_code::cancelled && plan_polls == 1, "%s: cancel while planning: '%s' after %d polls",
+                  name.c_str(), err.message.c_str(), plan_polls);
+            opt.should_abort = nullptr;
+            CHECK(engine_seqs_empty(ctx, 0, 16), "%s: sequences left after a refused plan", name.c_str());
+        }
+
         // invalid plans are refused before anything is decoded
         token_plan broken = plan;
         broken.tails[0][0].paths.push_back({ broken.tails[0][0].paths[0][0] }); // a prefix of another value
@@ -885,6 +960,9 @@ static void test_model(const std::string & path) {
 
     // the smallest sequence budget: one context and one branch per decode
     {
+        common_batch slot(ctx);
+        CHECK(slot.add(plan.shared.front(), 0, 0, false) >= 0 && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, slot.get()) == 0,
+              "%s: cannot seed a sequence outside the decision pool", name.c_str());
         auto small = engine::create(ctx, 4, 3);
         CHECK(small.ok(), "%s: %s", name.c_str(), small.error.c_str());
         options opt;
@@ -895,6 +973,8 @@ static void test_model(const std::string & path) {
             CHECK(!err, "%s: 3 sequences: %s", name.c_str(), err.message.c_str());
             compare_with_oracle("tree, 3 sequences", o, plan, r, opt, tol);
             CHECK(r.decodes > 10, "%s: 3 sequences took only %d decodes", name.c_str(), r.decodes);
+            small.value->reset();
+            CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == 0, "%s: unrelated sequence was lost", name.c_str());
         }
         CHECK(!engine::create(ctx, 14, 3).ok(), "sequence range beyond n_seq_max accepted");
         CHECK(!engine::create(ctx, 0, 2).ok(), "2 sequences accepted");
@@ -946,10 +1026,36 @@ static void test_model(const std::string & path) {
 
 // ---------------------------------------------------------------- end to end on a real model
 
+// the engine only decodes: on a model with an encoder (T5, a DFlash draft head) it would score
+// against stale or unset encoder output, so it must refuse the context
+static void test_encoder_model(const std::string & path) {
+    const int failures_at_start = g_failures;
+    llama_model_params mp = llama_model_default_params();
+    llama_model * model = common_model_load({ path }, mp);
+    CHECK(model != nullptr, "cannot load %s", path.c_str());
+    if (!model) {
+        return;
+    }
+    const std::string name = path.substr(path.rfind('/') + 1);
+    CHECK(llama_model_has_encoder(model), "%s: the fixture has no encoder", name.c_str());
+    llama_context * ctx = make_context(model, 512, 4, 64, 32);
+    CHECK(ctx != nullptr, "%s: context creation failed", name.c_str());
+    if (ctx) {
+        const auto eng = engine::create(ctx, 0, 3);
+        CHECK(!eng.ok() && eng.error.find("encoder") != std::string::npos, "%s: engine with an encoder: %s",
+              name.c_str(), eng.ok() ? "accepted" : eng.error.c_str());
+        llama_free(ctx);
+    }
+    llama_model_free(model);
+    if (g_failures == failures_at_start) {
+        printf("ok: %s: a model with an encoder is refused\n", name.c_str());
+    }
+}
+
 static void test_e2e(const std::string & path) {
     const int failures_at_start = g_failures;
     llama_model_params mp = llama_model_default_params();
-    llama_model * model = llama_model_load_from_file(path.c_str(), mp);
+    llama_model * model = common_model_load({ path }, mp);
     CHECK(model != nullptr, "cannot load %s", path.c_str());
     if (!model) {
         return;
@@ -1037,7 +1143,7 @@ static void test_e2e(const std::string & path) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s --vocab DIR | --model FILE... | --e2e FILE...\n", argv[0]);
+        fprintf(stderr, "usage: %s --vocab DIR | --model FILE... | --e2e FILE... | --encoder FILE...\n", argv[0]);
         return 2;
     }
     llama_log_set(quiet_log, nullptr);
@@ -1055,6 +1161,10 @@ int main(int argc, char ** argv) {
     } else if (mode == "--e2e") {
         for (int i = 2; i < argc; i++) {
             test_e2e(argv[i]);
+        }
+    } else if (mode == "--encoder") {
+        for (int i = 2; i < argc; i++) {
+            test_encoder_model(argv[i]);
         }
     } else {
         fprintf(stderr, "unknown mode %s\n", mode.c_str());

@@ -17,6 +17,9 @@ trace_bin=$2
 python_bin=${3:-}
 simulate_py=${4:-}
 
+# Reduced precision can change the sampled token when the diagnostic graph adds a split.
+export GGML_OPENVINO_CPU_CONFIG="${GGML_OPENVINO_CPU_CONFIG:-INFERENCE_PRECISION_HINT=f32}"
+
 for bin in "$archs_bin" "$trace_bin"; do
     if [ ! -x "$bin" ]; then
         printf 'required binary is not executable: %s\n' "$bin" >&2
@@ -27,7 +30,9 @@ done
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/llama-moe-trace.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT
 
-"$archs_bin" -o "$work_dir" -a '^(qwen3moe|qwen35moe|grovemoe|llama)$' > "$work_dir/archs.log" 2>&1
+# Route a subset of the experts so the host oracle can distinguish a wrong top-k set.
+"$archs_bin" -o "$work_dir" -a '^(qwen3moe|qwen35moe|grovemoe|llama)$' -s 42 --n-expert 4 --n-expert-used 2 \
+    > "$work_dir/archs.log" 2>&1
 
 fail() {
     printf 'FAIL: %s\n' "$1" >&2
@@ -82,6 +87,17 @@ for arch in qwen3moe qwen35moe; do
     n_rows=$(grep -v '^#' "$out" | awk -F, '$2 == 0 && $1 < 0' | wc -l)
     [ "$n_rows" -eq "$n_prompt" ] || fail "$arch: $n_rows layer 0 prompt rows for $n_prompt tokens"
 
+    # Only the last token of each ubatch reaches the final FFN, including the short final chunk.
+    n_layer=$(sed -n 's/^# n_layer=\([0-9]*\)$/\1/p' "$out")
+    awk -F, -v layer="$((n_layer - 1))" -v n="$n_prompt" '
+        $1 ~ /^-/ && $2 == layer {
+            end += 4
+            if (end > n) { end = n }
+            if (-$1 != end || seen[end]++) { exit 1 }
+        }
+        END { if (end != n) { exit 1 } }
+    ' "$out" || fail "$arch: final layer prompt rows do not match ubatch ends"
+
     n_decode=$(grep -v '^#' "$out" | awk -F, '$2 == 0 && $1 >= 0' | wc -l)
     [ "$n_decode" -ge 1 ] && [ "$n_decode" -le "$n_predict" ] || fail "$arch: $n_decode decode rows for -n $n_predict"
 
@@ -121,7 +137,6 @@ for arch in qwen3moe qwen35moe; do
     if [ -n "$python_bin" ]; then
         "$python_bin" "$(dirname "$simulate_py")/hidden.py" "$hid" > "$work_dir/$arch.hidsum" 2>&1 \
             || fail "$arch: hidden.py rejected the dump: $(tail -n 2 "$work_dir/$arch.hidsum")"
-        n_layer=$(sed -n 's/^# n_layer=\([0-9]*\)$/\1/p' "$out")
         for tag in layer_out residual_after_attention router_input; do
             grep -q "^records $tag: $((3 * n_layer))$" "$work_dir/$arch.hidsum" \
                 || fail "$arch: expected $((3 * n_layer)) $tag records: $(cat "$work_dir/$arch.hidsum")"
@@ -135,6 +150,22 @@ for arch in qwen3moe qwen35moe; do
     fi
     printf 'ok: %s diagnostics (%s spec rows in layer 0)\n' "$arch" "$n_spec0"
 done
+
+# at a tie on the k-th logit the oracle accepts only the tied experts: [10, 5, 5, -100] with k = 2
+# takes {0, 1} or {0, 2}, never {2, 3}, {1, 2}, a duplicate or an id out of range
+if [ -n "$python_bin" ] && "$python_bin" -c 'import numpy' > /dev/null 2>&1; then
+    "$python_bin" - "$(dirname "$0")" <<'PY' || fail "the oracle accepts a wrong top-k set at a tie"
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from moe_trace_oracle import same_top
+logits = np.array([10.0, 5.0, 5.0, -100.0])
+good = [[0, 1], [2, 0]]
+bad = [[2, 3], [1, 2], [0, 0], [0, 4], [0, -1]]
+sys.exit(0 if all(same_top(logits, g) for g in good) and not any(same_top(logits, b) for b in bad) else 1)
+PY
+    printf 'ok: the oracle accepts only the tied experts at the top-k boundary\n'
+fi
 
 # a LoRA adapter on the router wraps its matmul: --hidden-out must stop instead of dropping router_input
 if [ -n "$python_bin" ] && "$python_bin" -c 'import numpy' > /dev/null 2>&1; then
@@ -288,6 +319,23 @@ cmp -s <(grep -v '^#' "$work_dir/bs0.csv") <(grep -v '^#' "$work_dir/bs1.csv") \
     || fail "a --backend-sampling trace replayed with its recorded seed $seed routed differently"
 printf 'ok: the recorded seed reproduces every sampler\n'
 
+# the penalty history starts with the prompt on either sampler: the backend samples the first token
+# during the prompt decode, so the prompt must be accepted before it. Greedy under a presence
+# penalty, so the two samplers must pick the same tokens ("two" repeats itself on this fixture)
+for pr in "two" "one" "The cat sat on the mat"; do
+    for mode in cpu backend; do
+        extra=""
+        [ "$mode" = backend ] && extra="--backend-sampling"
+        # shellcheck disable=SC2086
+        "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "$pr" -n 4 -c 64 --temp 0 --presence-penalty 50 -dev none \
+            $extra -o "$work_dir/hist-$mode.csv" > "$work_dir/hist.log" 2>&1 \
+            || fail "$mode penalty-history trace failed: $(tail -n 2 "$work_dir/hist.log")"
+    done
+    cmp -s <(grep -v '^#' "$work_dir/hist-cpu.csv") <(grep -v '^#' "$work_dir/hist-backend.csv") \
+        || fail "--backend-sampling routed '$pr' differently: its penalties did not see the prompt"
+done
+printf 'ok: backend sampling penalizes the prompt\n'
+
 # the header identifies the prompt: equal token counts, different tokens, different identities
 for p in a b a2; do
     case "$p" in b) text="four five six" ;; *) text="one two three" ;; esac
@@ -306,6 +354,13 @@ if "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "hello" -n 2 -c 64 \
     fail "an unwritable output path must fail"
 fi
 printf 'ok: unwritable output rejected\n'
+
+if LLAMA_MOE_RANDOM_ROUTING=1 "$trace_bin" -m "$work_dir/qwen3moe-moe.gguf" -p "hello" -n 1 -c 64 \
+        -o "$work_dir/random.csv" > "$work_dir/random.log" 2>&1; then
+    fail "benchmark-only random expert routing must not produce a trace"
+fi
+grep -q "LLAMA_MOE_RANDOM_ROUTING" "$work_dir/random.log" || fail "random routing: missing diagnostic"
+[ ! -e "$work_dir/random.csv" ] || fail "random routing left an invalid trace"
 
 for bad in '--spec-router 12abc' '--spec-router -1' '--hidden-n 0'; do
     # shellcheck disable=SC2086
@@ -461,7 +516,7 @@ if grep -q "was traced on another model" "$work_dir/own.log"; then
     fail "a profile of the model itself was refused"
 fi
 mkdir -p "$work_dir/reseed"
-"$archs_bin" -o "$work_dir/reseed" -a '^qwen3moe$' -s 4242 > "$work_dir/reseed.log" 2>&1
+"$archs_bin" -o "$work_dir/reseed" -a '^qwen3moe$' -s 4242 --n-expert 4 --n-expert-used 2 > "$work_dir/reseed.log" 2>&1
 "$trace_bin" -m "$work_dir/reseed/qwen3moe-moe.gguf" -p "hello" -n 1 -c 64 --moe-pack-profile "$work_dir/again.csv" \
     --moe-pack-slots 1 -o "$work_dir/reseed.csv" > "$work_dir/reseed-trace.log" 2>&1 \
     || fail "tracing the reseeded fixture failed: $(tail -n 2 "$work_dir/reseed-trace.log")"
@@ -496,6 +551,45 @@ PY
     fp_w=$(fp "$work_dir/wide/qwen3moe-moe.csv")
     [ -n "$fp_w" ] && [ "$fp_w" != "$(fp "$work_dir/wide/row1.csv")" ] \
         || fail "a changed router row kept router fingerprint $fp_w"
+    # the fingerprint reads the model files: an F16 router over a multiple of 32 experts sits
+    # in an AMX buffer on a CPU that has AMX, and such a buffer cannot be read back
+    "$python_bin" - "$(dirname "$0")/../gguf-py" "$work_dir/wide/qwen3moe-moe.gguf" "$work_dir/wide/f16.gguf" <<'PY' \
+        || fail "could not write the F16-router fixture"
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import gguf
+src = gguf.GGUFReader(sys.argv[2])
+arch = src.fields[gguf.Keys.General.ARCHITECTURE].contents()
+dst = gguf.GGUFWriter(sys.argv[3], arch=arch, endianess=src.endianess)
+for field in src.fields.values():
+    if field.name == gguf.Keys.General.ARCHITECTURE or field.name.startswith("GGUF."):
+        continue
+    vtype = field.types[0]
+    stype = field.types[-1] if vtype == gguf.GGUFValueType.ARRAY else None
+    dst.add_key_value(field.name, field.contents(), vtype, sub_type=stype)
+tensors = []
+for t in src.tensors:
+    data, ttype = t.data, t.tensor_type
+    if t.name.endswith("ffn_gate_inp.weight"):
+        data, ttype = data.astype(np.float16), gguf.GGMLQuantizationType.F16
+    dst.add_tensor_info(t.name, data.shape, data.dtype, data.nbytes, ttype)
+    tensors.append((data, ttype))
+dst.write_header_to_file()
+dst.write_kv_data_to_file()
+dst.write_ti_data_to_file()
+for data, ttype in tensors:
+    dst.write_tensor_data(data, tensor_endianess=src.endianess, raw_dtype=ttype)
+dst.close()
+PY
+    "$trace_bin" -m "$work_dir/wide/f16.gguf" -p "hello" -n 1 -c 64 -lv 4 -o "$work_dir/wide/f16.csv" \
+        > "$work_dir/wide/f16.log" 2>&1 \
+        || fail "tracing the F16-router fixture failed: $(tail -n 2 "$work_dir/wide/f16.log")"
+    fp_h=$(fp "$work_dir/wide/f16.csv")
+    { [ -n "$fp_h" ] && [ "$fp_h" != "$fp_w" ]; } || fail "the F16 routers got router fingerprint '$fp_h'"
+    if grep -q "AMX model buffer size" "$work_dir/wide/f16.log"; then
+        printf 'ok: router fingerprint of F16 routers in an AMX buffer\n'
+    fi
 else
     printf 'skip: one changed router row (no numpy)\n'
 fi

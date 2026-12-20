@@ -24,6 +24,8 @@ the fork's own; [development/upstream-merge.md](development/upstream-merge.md) l
 - [OPENVINO.md](backend/OPENVINO.md) - OpenVINO backend
 - [AOCL.md](backend/AOCL.md) - AMD AOCL-BLAS through the generic BLAS backend
 - [MOE-CACHE.md](backend/MOE-CACHE.md) - MoE expert cache
+- [MOE-PACK.md](backend/MOE-PACK.md) - static expert packs selected from routing traces
+- [CPU-TP.md](backend/CPU-TP.md) - CPU participation in tensor parallelism
 - [ops.md](ops.md) - op support per backend, generated from [ops/](ops/) by `scripts/create_ops_docs.py`.
   The tables come from `test-backend-ops support --output csv` per backend. The Vulkan, SYCL and
   OpenVINO columns were measured on the Arc A770, OpenVINO with `GGML_OPENVINO_DEVICE=GPU`, whose
@@ -52,7 +54,9 @@ the fork's own; [development/upstream-merge.md](development/upstream-merge.md) l
 ## development/ - working on the code
 
 - [agents.md](development/agents.md) - Claude Code and Codex subagents, setup, routing and shared contract
+- [agent-evidence-2026-10-09.md](development/agent-evidence-2026-10-09.md) - agent ownership from history, source, plans and PR resolutions
 - [upstream-merge.md](development/upstream-merge.md) - merge upstream into this fork
+- [MoE offload integration](development/moe-offload-integration-context.md) - routing traces, expert placement and validation
 - [turboquant-upstream-merge-notes.md](development/turboquant-upstream-merge-notes.md) - notes from earlier upstream catch-up merges
 - [HOWTO-add-model.md](development/HOWTO-add-model.md) - add a model architecture
 - [debugging-tests.md](development/debugging-tests.md) - debug tests

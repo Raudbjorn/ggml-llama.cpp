@@ -4,6 +4,7 @@ import pytest
 from utils import *
 
 server = ServerPreset.tinyllama2()
+LORA_FILE_URL = "https://huggingface.co/ggml-org-dev/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf"
 
 
 @pytest.fixture(autouse=True)
@@ -60,6 +61,19 @@ def test_decision_disabled():
     assert "--decision-seqs" in res.body["error"]["message"]
 
 
+def test_decision_router_auth_and_model_selection():
+    global server
+    server = ServerPreset.router()
+    server.api_key = "test-decision-key"
+    server.start()
+    body = {"model": "missing-decision-model", "schema": SCHEMA, "contexts": CONTEXTS[:1]}
+    for path in ("/decision", "/v1/decision"):
+        assert server.make_request("POST", path, data=body).status_code == 401
+        res = server.make_request("POST", path, data=body, headers={"Authorization": f"Bearer {server.api_key}"})
+        assert res.status_code == 400
+        assert body["model"] in res.body["error"]["message"]
+
+
 def test_decision_basic_and_cached_prefix():
     global server
     server.start()
@@ -113,6 +127,9 @@ def test_decision_modes():
     res = decide(CONTEXTS[:1], mode="greedy")
     assert res.status_code == 400
     assert '"score" has a median aggregate' in res.body["error"]["message"]
+    retry = decide(CONTEXTS[:1], mode="greedy", schema=no_aggregate)
+    assert retry.status_code == 200
+    assert retry.body["usage"]["cached_tokens"] == 0
     auto = decide(CONTEXTS[:1], mode="auto", tree_max=4)
     assert auto.status_code == 200
     fields = auto.body["results"][0]["fields"]
@@ -246,7 +263,7 @@ def test_decision_after_embedding_request():
 def test_decision_ignores_per_request_lora():
     global server
     server = ServerPreset.stories15m_moe()
-    server.lora_files = [download_file("https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf")]
+    server.lora_files = [download_file(LORA_FILE_URL)]
     server.n_ctx = 2048
     server.n_batch = 256
     server.decision_seqs = 6
@@ -270,7 +287,7 @@ def test_decision_ignores_per_request_lora():
 def test_decision_prefix_follows_global_lora_scale():
     global server
     server = ServerPreset.stories15m_moe()
-    server.lora_files = [download_file("https://huggingface.co/ggml-org/stories15M_MOE/resolve/main/moe_shakespeare15M.gguf")]
+    server.lora_files = [download_file(LORA_FILE_URL)]
     server.n_ctx = 2048
     server.n_batch = 256
     server.decision_seqs = 6

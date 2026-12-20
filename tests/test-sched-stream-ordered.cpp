@@ -48,6 +48,12 @@ struct deferred_device {
         host_device.context = this;
         cpu->device = &host_device;
         device.context = this;
+        // The scheduler queries capabilities, but these contexts are not CPU device contexts.
+        host_device.iface.get_props = device.iface.get_props = [](ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+            props->type = ggml_backend_dev_type(dev);
+            props->caps.async = dev->iface.event_new != nullptr;
+            props->caps.events = props->caps.async && static_cast<deferred_device *>(dev->context)->events;
+        };
         device.reg = &reg;
         buft.device = &device;
         buft.iface.is_host = [](ggml_backend_buffer_type_t) { return false; };
@@ -258,7 +264,7 @@ static bool mapped_weights() {
 
 // A CPU split that fails on the scheduler's worker must not return while a device split launched
 // beside it still runs: the caller may reset or reallocate that memory next.
-static bool async_cpu_failure() {
+static bool async_cpu_failure(bool dependent) {
     deferred_device dev(false);
     dev.device.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
     dev.cpu->iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) { return GGML_STATUS_FAILED; };
@@ -272,7 +278,7 @@ static bool async_cpu_failure() {
     ggml_set_input(a);
     ggml_set_input(b);
     auto on_cpu = ggml_scale(ctx, a, 2.0f);
-    auto on_dev = ggml_scale(ctx, b, 3.0f);
+    auto on_dev = dependent ? ggml_add(ctx, on_cpu, b) : ggml_scale(ctx, b, 3.0f);
     ggml_set_output(on_cpu);
     ggml_set_output(on_dev);
     auto graph = ggml_new_graph(ctx);
@@ -288,11 +294,12 @@ static bool async_cpu_failure() {
     ggml_backend_tensor_set(a, values, 0, sizeof(values));
     ggml_backend_tensor_set(b, values, 0, sizeof(values));
     ok &= ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_FAILED;
-    // the device split was launched beside the CPU split, and has run by the time the error returns
+    // A dependent split must not read the failed result; an independent one must be drained.
     const bool launched = !dev.queue.empty();
     const bool drained  = dev.completed == dev.queue.size();
-    ok &= launched && drained;
-    std::printf("async CPU failure: launched=%d, drained=%d: %s\n", launched, drained, ok ? "PASS" : "FAIL");
+    ok &= launched == !dependent && drained;
+    std::printf("async CPU failure: dependent=%d, launched=%d, drained=%d: %s\n",
+                dependent, launched, drained, ok ? "PASS" : "FAIL");
     ggml_backend_sched_synchronize(sched);
     ggml_backend_sched_free(sched);
     ggml_free(ctx);
@@ -313,6 +320,7 @@ int main(int argc, char ** argv) {
     ok &= run_case("serial null events", false, false, false, false, false);
     ok &= run_case("parallel null events", false, true, false, false, false);
     ok &= mapped_weights();
-    ok &= async_cpu_failure();
+    ok &= async_cpu_failure(false);
+    ok &= async_cpu_failure(true);
     return ok ? 0 : 1;
 }

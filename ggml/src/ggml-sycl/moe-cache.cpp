@@ -31,7 +31,6 @@
 #include "ggml-sycl.h"
 
 #include "common.hpp"
-#include "mem.hpp"
 #include "mmvq.hpp"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
@@ -143,41 +142,6 @@ static void sycl_moe_quantize_act_q8_1(const float * src, block_q8_1 * dst,
     }
 }
 
-// Whether ggml_sycl_mul_mat_vec_q_id() (mmvq.cpp) has a dispatch case for
-// this type. Kept as a local copy rather than a shared predicate so this
-// provider has no cross-file dependency on mmvq.{hpp,cpp} beyond the
-// dispatch function itself - keep in sync with that function's switch.
-static bool sycl_moe_wtype_dispatchable(ggml_type wtype) {
-    switch (wtype) {
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q1_0:
-        case GGML_TYPE_Q2_0:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_MXFP4:
-        case GGML_TYPE_NVFP4:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_IQ4_XS:
-            return true;
-        default:
-            return false;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Query functions
 // ---------------------------------------------------------------------------
@@ -277,7 +241,7 @@ static int sycl_moe_query_shape(int wtype, int64_t n_in, int64_t n_out,
         return 0;
     }
     if (!ggml_moe_cache_wtype_supported(wtype) ||
-        !sycl_moe_wtype_dispatchable((ggml_type)wtype)) {
+        !ggml_sycl_mul_mat_vec_q_id_supports_type((ggml_type)wtype)) {
         return 0;
     }
 
@@ -721,7 +685,7 @@ static void * sycl_moe_begin(const char * name, const void * host_base,
         n_tokens < 1 || expert_size < session->config.min_expert_bytes ||
         n_in <= 0 || n_out <= 0 || n_expert <= 0 ||
         !ggml_moe_cache_wtype_supported(wtype) ||
-        !sycl_moe_wtype_dispatchable((ggml_type)wtype)) {
+        !ggml_sycl_mul_mat_vec_q_id_supports_type((ggml_type)wtype)) {
         return nullptr;
     }
     if (n_rows < n_tokens || n_rows % n_tokens != 0 ||

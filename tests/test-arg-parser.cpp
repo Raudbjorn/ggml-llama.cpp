@@ -18,7 +18,27 @@
 #undef NDEBUG
 #include <cassert>
 
+static void test_device_report_schema() {
+    const auto report = common_json::parse(common_available_devices_report());
+    assert(report.is_object());
+    assert(report.at("schema_version").get<int>() == 1);
+    assert(report.at("devices").is_array());
+    for (const auto & device : report.at("devices")) {
+        assert(device.at("capabilities").at("async").is_boolean());
+        const auto & memory = device.at("memory");
+        if (memory.at("status") == "failure") {
+            // Unavailable memory must be distinguishable from zero free bytes.
+            assert(memory.at("free_bytes").is_null());
+            assert(memory.at("total_bytes").is_null());
+        } else {
+            assert(memory.at("free_bytes").is_number_integer());
+            assert(memory.at("total_bytes").is_number_integer());
+        }
+    }
+}
+
 static void test(void) {
+    test_device_report_schema();
     common_params params;
 
     auto assert_output_limits = [](int32_t n_batch, int32_t n_parallel, int32_t n_draft,
@@ -216,13 +236,23 @@ static void test(void) {
         base.n_parallel = 4;
         base.n_outputs_max_per_seq = 8;
         base.n_seq_decision = 6;
+        base.n_ubatch = 512;
 
-        const auto draft = common_base_params_to_speculative(base);
-        assert(draft.n_outputs_max == 4);
-        assert(draft.n_outputs_max_per_seq == 1);
-        // decisions run on the target context only: the draft reserves no decision sequences
-        assert(draft.n_seq_decision == 0);
-        assert(common_context_params_to_llama(draft).n_seq_max == 4);
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(draft.n_outputs_max == 4);
+            assert(draft.n_outputs_max_per_seq == 1);
+            assert(draft.n_ubatch == 512); // inherits the target by default
+            // Decisions use only the target context, not draft sequences.
+            assert(draft.n_seq_decision == 0);
+            assert(common_context_params_to_llama(draft).n_seq_max == 4);
+        }
+
+        base.speculative.draft.n_ubatch = 8;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(draft.n_ubatch == 8);
+        }
     }
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
@@ -390,6 +420,16 @@ static void test(void) {
             common_params tp_params;
             assert(false == common_params_parse(argv_case.size(), list_str_to_char(argv_case).data(), tp_params, LLAMA_EXAMPLE_COMMON));
         }
+        // -ts shares are refused unless finite and not negative, before any device is looked at: NaN
+        // passes both < 0 and == 0, and an infinite share makes every normalized share NaN
+        for (const float bad : { NAN, INFINITY, -1.0f }) {
+            common_params ts_params;
+            ts_params.cpu_tp          = true;
+            ts_params.split_mode      = LLAMA_SPLIT_MODE_TENSOR;
+            ts_params.tensor_split[0] = 1.0f;
+            ts_params.tensor_split[1] = bad;
+            assert(common_cpu_tp_prepare(ts_params).find("finite and not negative") != std::string::npos);
+        }
 
         ggml_backend_load_all();
         size_t n_acc = 0;
@@ -425,11 +465,64 @@ static void test(void) {
         printf("test-arg-parser: --cpu-tp checked with %zu accelerator(s)\n", n_acc);
     }
 
+    // --ignore-eos is not supported with a grammar
+    {
+        common_params grammar_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--grammar", "root ::= \"ok\""};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_params, LLAMA_EXAMPLE_COMMON));
+
+        common_params grammar_eos_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--grammar", "root ::= \"ok\"", "--ignore-eos"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_eos_params, LLAMA_EXAMPLE_COMMON));
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
+
+    {
+        auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
+            common_params shard_params;
+            args.insert(args.begin(), {"binary_name", "-m", "model_file.gguf"});
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), shard_params, LLAMA_EXAMPLE_COMMON));
+            auto paths = shard_params.model.get_paths();
+            assert(paths.front() == "model_file.gguf");
+            return std::vector<std::string>(paths.begin() + 1, paths.end());
+        };
+        assert(parse_shards({"--shard", "a.gguf"}) == std::vector<std::string>({"a.gguf"}));
+        const std::vector<std::string> two = {"a.gguf", "b.gguf"};
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf"}) == two);
+        assert(parse_shards({"--shard", "a.gguf,b.gguf"}) == two);
+        const std::vector<std::string> three = {"a.gguf", "b.gguf", "c.gguf"};
+        assert(parse_shards({"--shard", "a.gguf,b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--ple", "p.gguf"}) == parse_shards({"--shard", "p.gguf"}));
+        assert(parse_shards({"--shard", "model_file.gguf,a.gguf,b.gguf,a.gguf"}) == two);
+    }
+
+    {
+        // An exact proxy exception must not enable the broader private-network switch.
+        common_params server;
+        argv = {"binary_name", "--ui-mcp-proxy", "--ui-mcp-proxy-allow", " localhost, ,example.com ",
+                "--tools-cwd-root", "/workspace", "--cache-ram", "-1"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), server, LLAMA_EXAMPLE_SERVER));
+        assert(server.ui_mcp_proxy_allow == std::vector<std::string>({"localhost", "example.com"}));
+        assert(!server.ui_mcp_proxy_allow_private_urls);
+        assert(server.server_tools_cwd_root == "/workspace");
+        assert(server.cache_ram_explicit && server.cache_ram_mib == -1);
+    }
+
+    for (const auto * alias : {"--dflash", "--eagle3"}) {
+        // Size the target's rollback buffer before the draft context is created.
+        common_params base;
+        argv = {"binary_name", alias, "--spec-draft-n-max", "7", "-c", "2048", "--ctx-size-draft", "4096"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), base, LLAMA_EXAMPLE_SERVER));
+        assert(common_speculative_n_max(&base.speculative) == 7);
+        assert(common_context_params_to_llama(base).n_rs_seq == 7);
+        assert(common_base_params_to_speculative(base).n_ctx == 4096);
+    }
 
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -540,6 +633,33 @@ static void test(void) {
     assert(params.lora_adapters[1].path == "file2,2.gguf");
     assert(params.lora_adapters[2].path == "file3\"3\".gguf");
     assert(params.lora_adapters[3].path == "file4\".gguf");
+
+    {
+        std::string ts_exact;
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            ts_exact += (i > 0 ? "," : "") + std::to_string(i + 1);
+        }
+        common_params p_ts;
+        argv = {"binary_name", "-m", "model.gguf", "-ts", ts_exact};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_ts, LLAMA_EXAMPLE_COMMON));
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            assert(p_ts.tensor_split[i] == static_cast<float>(i + 1));
+        }
+
+        common_params p_fitt;
+        argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_exact};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+        for (size_t i = 0; i < llama_max_devices(); ++i) {
+            assert(p_fitt.fit_params_target[i] == static_cast<size_t>(i + 1) * 1024 * 1024);
+        }
+
+        std::string ts_too_many = ts_exact + ",99";
+        argv = {"binary_name", "-m", "model.gguf", "-ts", ts_too_many};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_ts, LLAMA_EXAMPLE_COMMON));
+
+        argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_too_many};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+    }
 
     printf("test-arg-parser: test MoE cache and repack modes\n\n");
 
@@ -727,6 +847,7 @@ static void test(void) {
     assert(params.cpuparams.n_threads == 1010);
 #endif // _WIN32
 
+#if LLAMA_DOWNLOAD_ENABLED
     printf("test-arg-parser: test download functions\n\n");
     const char * GOOD_URL = "http://ggml.ai/";
     const char * BAD_URL  = "http://ggml.ai/404";
@@ -758,6 +879,15 @@ static void test(void) {
         }
     }
 
+#else
+    printf("test-arg-parser: test disabled download functions\n\n");
+    try {
+        common_remote_get_content("http://ggml.ai/", {});
+        assert(false && "disabled download should throw an error");
+    } catch (const std::runtime_error & e) {
+        assert(std::string(e.what()).find("LLAMA_DOWNLOAD=OFF") != std::string::npos);
+    }
+#endif
     printf("test-arg-parser: all tests OK\n\n");
 }
 

@@ -25,16 +25,6 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-// owns a llama_batch for the duration of one decode
-struct batch_holder {
-    llama_batch batch;
-
-    explicit batch_holder(int32_t n_tokens) : batch(llama_batch_init(n_tokens, 0, 1)) {}
-    ~batch_holder() { llama_batch_free(batch); }
-    batch_holder(const batch_holder &)             = delete;
-    batch_holder & operator=(const batch_holder &) = delete;
-};
-
 failure fail_with(error_code code, std::string message) {
     return { code, std::move(message) };
 }
@@ -46,7 +36,7 @@ failure decode_error(int rc, const char * what) {
     if (rc == 2) {
         return fail_with(error_code::cancelled, std::string("the decision ") + what + " decode was aborted");
     }
-    return fail_with(error_code::internal, std::string("llama_decode failed on the decision ") + what + " (" + std::to_string(rc) + ")");
+    return fail_with(error_code::internal, std::string("llama_process failed on the decision ") + what + " (" + std::to_string(rc) + ")");
 }
 
 failure cancelled() {
@@ -345,23 +335,53 @@ bool tokenize_fields(const llama_vocab * vocab, const cut_plan & cp, const std::
 // local, not proven: tests/test-schema-decision.cpp checks it against the joint tokenization on
 // the vocabularies in models/.
 outcome<token_plan> plan_tokens(const llama_vocab * vocab, const std::string & shared_text,
-                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs) {
+                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs,
+                                size_t max_prompt_tokens, const std::function<bool()> & should_abort) {
     outcome<token_plan> out;
     token_plan & plan = out.value;
+    const auto cancel = [&]() {
+        out.error = "the decision was cancelled";
+        out.code  = error_code::cancelled;
+        return out;
+    };
 
+    // a prompt needs one more position for a value: refuse it before the next one is tokenized
     const tokens_t shared = tokenize_text(vocab, shared_text, true);
-    std::vector<tokens_t> full;
+    if (shared.size() >= max_prompt_tokens) {
+        out.error = "the prompt needs " + std::to_string(shared.size()) + " tokens before any context, the context holds " +
+                    std::to_string(max_prompt_tokens) + " positions";
+        return out;
+    }
+    // per context, its tokens past the part it shares with the prompt alone: the prompt is held once
+    struct prompt_tail {
+        size_t   from;
+        tokens_t tokens;
+    };
+    std::vector<prompt_tail> prompts;
     size_t n_shared = shared.size();
-    for (const auto & text : contexts) {
-        full.push_back(tokenize_text(vocab, shared_text + text, true));
-        n_shared = std::min(n_shared, common_prefix(shared, full.back()));
+    for (size_t i = 0; i < contexts.size(); ++i) {
+        if (should_abort && should_abort()) {
+            return cancel();
+        }
+        const tokens_t f = tokenize_text(vocab, shared_text + contexts[i], true);
+        if (f.size() >= max_prompt_tokens) {
+            out.error = "context " + std::to_string(i) + " needs at least " + std::to_string(f.size() + 1) +
+                        " positions, the context holds " + std::to_string(max_prompt_tokens);
+            return out;
+        }
+        n_shared = std::min(n_shared, common_prefix(shared, f));
+        prompts.push_back({ n_shared, tokens_t(f.begin() + n_shared, f.end()) });
     }
     plan.shared.assign(shared.begin(), shared.begin() + n_shared);
 
     std::map<std::string, int> tail_index; // left + '\0' + rest -> tail
     size_t plan_size = 0;                  // token ids plus paths of the plans so far (max_plan_tokens)
-    for (size_t i = 0; i < full.size(); ++i) {
-        const tokens_t & f = full[i];
+    for (size_t i = 0; i < prompts.size(); ++i) {
+        if (should_abort && should_abort()) {
+            return cancel();
+        }
+        tokens_t f(shared.begin(), shared.begin() + prompts[i].from);
+        f.insert(f.end(), prompts[i].tokens.begin(), prompts[i].tokens.end());
         if (f.size() <= n_shared) {
             out.error = "context " + std::to_string(i) + " adds no tokens to the prompt";
             return out;
@@ -483,6 +503,12 @@ outcome<std::unique_ptr<engine>> engine::create(llama_context * ctx, llama_seq_i
         out.error = "a decision engine needs a context with memory";
         return out;
     }
+    // the engine only decodes: with an encoder (T5, a DFlash draft head) it would score against
+    // stale or unset encoder output
+    if (llama_model_has_encoder(llama_get_model(ctx))) {
+        out.error = "a decision engine needs a decoder-only model: it does not run the model's encoder";
+        return out;
+    }
     if (n_seqs < 3) {
         out.error = "a decision engine needs at least 3 sequences (cached prefix, trunk, branch), got " + std::to_string(n_seqs);
         return out;
@@ -492,6 +518,10 @@ outcome<std::unique_ptr<engine>> engine::create(llama_context * ctx, llama_seq_i
         out.error = "decision sequences [" + std::to_string(seq_base) + ", " + std::to_string((int64_t) seq_base + n_seqs) +
                     ") exceed the context's " + std::to_string(n_seq_max) + " sequences";
         return out;
+    }
+    // Backend samplers can replace full-vocabulary logits with a filtered candidate list.
+    for (llama_seq_id s = seq_base; s < seq_base + n_seqs; ++s) {
+        llama_set_sampler(ctx, s, nullptr);
     }
     out.value.reset(new engine(ctx, seq_base, n_seqs));
     return out;
@@ -511,29 +541,31 @@ void engine::reset() {
 
 // Decode several prompts, each on its own sequence, packed into as few batches as n_batch allows.
 failure engine::decode_parts(const std::vector<prompt_part> & parts, const options & opt, int & n_decodes) {
-    const int    n_batch = (int) llama_n_batch(ctx);
-    batch_holder b(n_batch);
+    const int n_batch = (int) llama_n_batch(ctx);
+    common_batch b(ctx);
     const auto flush = [&]() -> failure {
-        if (b.batch.n_tokens == 0) {
+        if (b.size() == 0) {
             return {};
         }
         if (aborted(opt)) {
             return cancelled();
         }
-        const int rc = llama_decode(ctx, b.batch);
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
         ++n_decodes;
-        common_batch_clear(b.batch);
+        b.clear();
         return rc == 0 ? failure{} : decode_error(rc, "prompt");
     };
     for (const auto & p : parts) {
         for (size_t i = 0; i < p.toks->size(); ++i) {
-            if (b.batch.n_tokens == n_batch) {
+            if (b.size() == n_batch) {
                 failure err = flush();
                 if (err) {
                     return err;
                 }
             }
-            common_batch_add(b.batch, (*p.toks)[i], p.pos0 + (llama_pos) i, { p.seq }, false);
+            if (b.add((*p.toks)[i], p.pos0 + (llama_pos) i, p.seq, false) < 0) {
+                return fail_with(error_code::internal, "failed to add a decision prompt token");
+            }
         }
     }
     return flush();
@@ -590,6 +622,8 @@ failure engine::score_branches(const std::vector<branch> & branches, llama_seq_i
         });
     }
     const int max_rows = (int) (pad_branches ? llama_n_ubatch(ctx) : llama_n_batch(ctx));
+    common_batch b(ctx);
+    std::vector<int32_t> out_idx;
     size_t start = 0;
     while (start < order.size()) {
         const int width = (int) branches[order[start]].toks.size(); // padded length of this group
@@ -612,8 +646,8 @@ failure engine::score_branches(const std::vector<branch> & branches, llama_seq_i
                 llama_memory_seq_rm(mem, first + (llama_seq_id) (k - start), -1, -1);
             }
         };
-        batch_holder     b(rows);
-        std::vector<int> out_idx;
+        b.clear();
+        out_idx.clear();
         for (size_t k = start; k < end; ++k) {
             const auto &       br  = branches[order[k]];
             const llama_seq_id seq = first + (llama_seq_id) (k - start);
@@ -623,17 +657,21 @@ failure engine::score_branches(const std::vector<branch> & branches, llama_seq_i
             rows_of[order[k]] = (size_t) n;
             for (int i = 0; i < n; ++i) {
                 const bool last = i + 1 == (int) br.toks.size();
-                if (last) {
-                    out_idx.push_back(b.batch.n_tokens);
+                const int32_t idx = b.add(br.toks[std::min(i, (int) br.toks.size() - 1)], br.pos0 + (llama_pos) i, seq, last);
+                if (idx < 0) {
+                    clear_group();
+                    return fail_with(error_code::internal, "failed to add a decision branch token");
                 }
-                common_batch_add(b.batch, br.toks[std::min(i, (int) br.toks.size() - 1)], br.pos0 + (llama_pos) i, { seq }, last);
+                if (last) {
+                    out_idx.push_back(idx);
+                }
             }
         }
         if (aborted(opt)) {
             clear_group();
             return cancelled();
         }
-        const int rc = llama_decode(ctx, b.batch);
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get());
         ++n_decodes;
         if (rc != 0) {
             clear_group();
@@ -679,7 +717,7 @@ batch_result engine::decide_batch(const std::string & shared_text, const std::ve
             }
         }
         if (err.empty()) {
-            auto planned = plan_tokens(vocab, shared_text, contexts, inputs);
+            auto planned = plan_tokens(vocab, shared_text, contexts, inputs, llama_n_ctx_seq(ctx), opt.should_abort);
             if (planned.ok()) {
                 return decide_plan(planned.value, opt, error);
             }
@@ -690,6 +728,9 @@ batch_result engine::decide_batch(const std::string & shared_text, const std::ve
         err  = std::string("unexpected error: ") + e.what();
         code = error_code::internal;
     }
+    // a failed request leaves none of the engine's sequences behind, the cached prefix included, as
+    // decide_plan's failures do
+    reset();
     error = { code, err };
     LOG_ERR("%s: %s (contexts %zu, fields %zu, shared %zu bytes)\n", __func__, err.c_str(), contexts.size(),
             inputs.size(), shared_text.size());
@@ -844,7 +885,7 @@ batch_result engine::decide_plan(const token_plan & plan, const options & opt, f
             if (err) {
                 return fail(err);
             }
-            llama_synchronize(ctx); // llama_decode is asynchronous: bill the prefill to the prefill time
+            llama_synchronize(ctx); // bill asynchronous prompt processing to the prefill time
             out.prefill_ms += ms_since(tp);
 
             // round 1 carries every tree node and each greedy field's first step; later rounds
@@ -1178,6 +1219,12 @@ outcome<field_spec> make_field(const std::string & name, const std::string & typ
             n = (hi_i - lo_i) / step_i;
         }
         f.type = "number";
+        // aggregates take the offsets from the first grid value in fixed point: near 1e13 a
+        // double's spacing is a fifth of a 0.01 step, so differences of the values distort it
+        double scale = 1;
+        for (int p = 0; p < places; ++p) {
+            scale *= 10;
+        }
         for (long long i = 0; i <= n; ++i) {
             const std::string text = fixed_text(first_i + i * step_i, places, shown);
             const double      back = std::strtod(text.c_str(), nullptr);
@@ -1189,7 +1236,10 @@ outcome<field_spec> make_field(const std::string & name, const std::string & typ
             }
             f.values.push_back(common_json(back));
             f.encoded.push_back(text); // fixed decimals: every value has the same shape
-            f.numbers.push_back(back);
+            f.numbers.push_back((double) (i * step_i) / scale);
+            if (i == 0) {
+                f.number_base = back;
+            }
         }
     } else {
         return bad("supported types are boolean, enum, integer and number");
@@ -1403,7 +1453,7 @@ outcome<rendered_prompt> render_prompt(const common_chat_templates * tmpls, bool
         usr.role    = "user";
         usr.content = sentinel;
         in.messages = { sys, usr };
-        const std::string prompt = common_chat_templates_apply(tmpls, in).prompt;
+        const std::string prompt = common_chat_templates_apply(tmpls, in).prompt.str();
         const size_t at = prompt.find(sentinel);
         if (at == std::string::npos || prompt.find(sentinel, at + 1) != std::string::npos) {
             out.error = "the chat template must render the user message exactly once and unchanged";
@@ -1448,20 +1498,26 @@ outcome<common_json> assemble(const compiled_schema & cs, const result & r) {
                 }
                 return order.back();
             };
-            double mean = 0;
+            // the mean as an offset from the smallest grid value over the actual probability mass:
+            // the float probabilities sum to 1 only to about 1e-7, which times a raw grid value
+            // near 1e9 moves the mean by whole grid steps
+            const double origin = sp.numbers[order.front()];
+            double mass = 0, offset = 0;
             for (size_t k = 0; k < sp.numbers.size(); ++k) {
-                mean += sp.numbers[k] * fr.probs[k];
+                mass   += fr.probs[k];
+                offset += (sp.numbers[k] - origin) * fr.probs[k];
             }
+            const double mean = mass > 0 ? offset / mass : 0;
             if (sp.aggregate == "median") {
                 idx = quantile(0.5);
             } else if (sp.aggregate == "mean") {
                 idx = 0; // the grid value nearest to the mean
                 for (size_t k = 1; k < sp.numbers.size(); ++k) {
-                    if (std::fabs(sp.numbers[k] - mean) < std::fabs(sp.numbers[idx] - mean)) {
+                    if (std::fabs(sp.numbers[k] - origin - mean) < std::fabs(sp.numbers[idx] - origin - mean)) {
                         idx = (int) k;
                     }
                 }
-                f["mean"] = sp.number_base + mean; // a statistic: rounds to a double
+                f["mean"] = sp.number_base + origin + mean; // a statistic: rounds to a double
             }
             common_json interval = common_json::array();
             interval.push_back(sp.values[quantile(0.1)]);
@@ -1578,21 +1634,25 @@ outcome<request> parse_request(const common_json & body) {
 }
 
 outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool use_jinja, const request & req) {
-    outcome<common_json> out;
+    // Validation and rendering can fail before scoring, and assembly can fail after it.
+    const auto fail = [&eng](error_code code, std::string message) -> outcome<common_json> {
+        if (eng.has_cached_prefix()) {
+            eng.reset();
+        }
+        return { {}, std::move(message), code };
+    };
     const auto t0 = std::chrono::steady_clock::now();
     try {
         // the engine refuses this too, by field index; name the field here
         for (const auto & sp : req.schema.specs) {
             if (req.opt.mode == score_mode::greedy && sp.aggregate != "mode") {
-                out.error = "field \"" + sp.name + "\" has a " + sp.aggregate + " aggregate, which greedy mode cannot score";
-                return out;
+                return fail(error_code::invalid_request,
+                            "field \"" + sp.name + "\" has a " + sp.aggregate + " aggregate, which greedy mode cannot score");
             }
         }
         auto rp = render_prompt(tmpls, use_jinja, req.schema.system_text);
         if (!rp.ok()) {
-            out.error = rp.error;
-            out.code  = rp.code;
-            return out;
+            return fail(rp.code, std::move(rp.error));
         }
         std::vector<std::string> texts;
         for (const auto & c : req.contexts) {
@@ -1603,9 +1663,7 @@ outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool
         failure err;
         const batch_result b = eng.decide_batch(shared, texts, req.schema.inputs, req.opt, err);
         if (err) {
-            out.error = err.message;
-            out.code  = err.code;
-            return out;
+            return fail(err.code, std::move(err.message));
         }
 
         common_json results = common_json::array();
@@ -1613,9 +1671,7 @@ outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool
         for (const auto & item : b.items) {
             auto a = assemble(req.schema, item);
             if (!a.ok()) {
-                out.error = a.error;
-                out.code  = error_code::internal;
-                return out;
+                return fail(error_code::internal, std::move(a.error));
             }
             common_json usage = common_json::object();
             usage["context_tokens"] = item.context_tokens;
@@ -1640,18 +1696,17 @@ outcome<common_json> run(engine & eng, const common_chat_templates * tmpls, bool
         timings["decodes"]         = b.decodes;
         timings["per_decision_ms"] = total_ms / (double) b.items.size();
 
+        outcome<common_json> out;
         out.value            = common_json::object();
         out.value["object"]  = "decision";
         out.value["mode"]    = mode_name(req.opt.mode);
         out.value["results"] = results;
         out.value["usage"]   = usage;
         out.value["timings"] = timings;
+        return out;
     } catch (const std::exception & e) {
-        out = {};
-        out.error = std::string("unexpected error: ") + e.what();
-        out.code  = error_code::internal;
+        return fail(error_code::internal, std::string("unexpected error: ") + e.what());
     }
-    return out;
 }
 
 } // namespace schema_decision

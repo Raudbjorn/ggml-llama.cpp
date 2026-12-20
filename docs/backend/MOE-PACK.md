@@ -115,13 +115,14 @@ fine-tune; quantizations of one checkpoint share it), an `# adapters=` line othe
 than `none` (a LoRA adapter or control vector routes differently, and the
 loader cannot check that the context applies it: trace without them), sessions
 whose header lines disagree, a layer the model does not have, or an expert id outside a
-layer's range. The `--fit` pass loads no weights, so it cannot check the router
-fingerprint.
+layer's range. The router fingerprint is read from the model files, so the
+`--fit` pass checks it too, and so does a model whose routers sit in a buffer
+that cannot be read back (AMX or repacked CPU weights).
 
 ## Memory
 
-Pack tensors are registered with the model's buffers, also in the memory-fit
-pass, so `--fit` places layers with the pack bytes included. Allocation is all
+`--fit` counts pack weights and maps only if the device supports the same
+single-token and 512-token `MUL_MAT_ID` probes as the real load. Allocation is all
 or nothing per device; a failure logs the requested size, the device's reported
 free memory and the slot count that would fit, and leaves that device's layers
 unpacked. Some backends report free memory equal to total (SYCL without Level
@@ -146,8 +147,8 @@ Zero Sysman), so the hint can be optimistic.
 - Each pack tensor is assembled in host memory and written in one call, since
   OpenVINO converts weights only on a full-tensor write. The load therefore holds
   one pack tensor (slots x one expert slab) of transient host memory.
-- Every packed layer adds about ten nodes (id remap, a second gate/up/down
-  chain, the add); the graph node budget grows by 16 per packed layer.
+- The graph reserves 16 extra nodes per packed layer for remapping, the second
+  expert chain and the merge, or 32 when the BF16 down projection needs rescaling.
 
 ## Overlapping the cold chain (`--sched-async-cpu`, experimental)
 
@@ -169,10 +170,10 @@ remap stays on the CPU, so nothing overlaps.
 
 | | |
 | --- | --- |
-| Waits for the CPU split | splits on CPU-device or host-buffer backends, splits sharing its buffer type, and splits that read a tensor root the CPU split writes or write one it uses |
+| Waits for the CPU split | splits on CPU-device or host-buffer backends, splits sharing its buffer type, splits with a host-weight copy callback, and splits that read a tensor root the CPU split writes or write one it uses |
 | Runs without the worker | graphs with an eval callback (`llama-moe-trace`, `LLAMA_ENABLE_INNERQ=1`), schedulers with a `--moe-cache` session, splits with a prefetch slot; BLAS splits and the `--cpu-tp` meta device's CPU member stay on the main thread |
 | On return | every graph compute has joined the worker, as without it |
-| Errors | a failed or aborted CPU split is the graph's status; `llama_decode` returns 2 on an abort |
+| Errors | a failed or aborted CPU split is the graph's status; `llama_process` returns 2 on a decode abort |
 | Counters | `ggml_backend_sched_free: async CPU splits: N, splits launched without waiting for one: M` at `-lv 5` (completion) or `-v` (bench); `M` counts the splits the scheduler launched while a CPU split was on the worker and not joined, not how long the two ran together (a short CPU split may have finished already): time decode for that |
 
 Hazards to measure before relying on it on the A770:
@@ -182,7 +183,7 @@ Hazards to measure before relying on it on the A770:
   about two per offloaded layer per token, and it is paid whether or not anything
   overlaps.
 - A `--moe-cache` provider submits to the device's own queue from inside the CPU
-  split (Vulkan without the backend's submit lock, SYCL on the backend's in-order
+  split (Vulkan under the backend's submit lock, SYCL on the backend's in-order
   stream), so a scheduler with a cache session refuses the worker
   (`ggml_backend_sched_set_async_cpu` returns false). Packs turn the cache off,
   so this costs the pack path nothing.

@@ -67,9 +67,11 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
    `llama_kv_cache::set_input_kq_prefix`. Keep existing mask builders and population unchanged for fallback and all excluded call sites.
 4. Extend the existing `GGML_OP_FLASH_ATTN_EXT` contract without moving source
    slots: `src[0]=Q`, `src[1]=K`, `src[2]=V`, `src[3]=mask-or-prefix`,
-   and `src[4]=sinks`. Add an op-param enum `MATERIALIZED`/
-   `PREFIX_LENGTHS`. Materialized FA preserves the existing nullable src3
-   contract; a present mask is F16 with existing shape and ALiBi rules.
+   `src[4]=sinks` and `src[5]=kv_rows`. Add an op-param enum `MATERIALIZED`/
+   `PREFIX_LENGTHS`. In materialized mode, preserve unmasked calls with
+   `src[3]=NULL` and `max_bias=0`. Positive bias or a `kv_rows` mapping
+   requires a mask. Validate F16, contiguity and shape only for a present
+   mask. Keep mapped KV rows on the materialized path.
    Prefix requires src3 I32 with `ne[0]=n_queries` and other dimensions
    1. Sinks semantics remain unchanged. The representation tag, not source-slot
    position alone, determines interpretation.
@@ -121,8 +123,8 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
 - `src/llama-kv-cache.cpp:2358-2395` - cached mask input population.
 - `src/llama-graph.cpp:30-65,477-508,2751-2775,2985-3020` - representation-aware inputs, reuse, operator construction, and ordinary cached MHA.
 - `src/llama-graph.cpp:1065-1099,3117,3501-3628,3823-3832` - mandatory materialized-mask call sites.
-- `src/llama-context.cpp:1840-1896,3123-3182` - move representation selection/reservation before `mctx->apply()`; later graph construction consumes that decision.
-- `ggml/src/ggml.c:5592-5665` - fixed FA source slots and representation op params.
+- `src/llama-context.cpp` - select and reserve at entry to `process_ubatch`, before `mctx->apply()`. Graph construction consumes that decision.
+- `ggml/src/ggml.c` - `ggml_flash_attn_ext_impl` mask validation, FA source slots and representation op params.
 - `ggml/src/ggml-backend-meta.cpp:1016` and `ggml/src/ggml-backend.cpp:1186-1195` - split metadata and backend placement.
 - `ggml/src/ggml-cpu` - CPU prefix FA implementation/support.
 - `ggml/src/ggml-sycl/fattn.cpp:871-1017` and `ggml/src/ggml-sycl/ggml-sycl.cpp:7017-8123` - route selection, support, and dispatch preflight.
@@ -150,11 +152,11 @@ timeout 2400 python3 scripts/perf/verify-causal-prefix-mask.py --server ./build-
 
 Expected evidence:
 
-- positive ordinary-transformer fixtures prove actual prefix dispatch; classify
-  exact Qwen4Exp target and draft eligibility separately, retaining fallback
-  checks instead of treating fallback parity as positive feature evidence;
-- existing null-mask and sinks operator cases continue to pass;
-
+- the dense Qwen3 fixture must record nonzero target-side prefix dispatch at
+  each depth. Separately verify materialized fallback for the hybrid recurrent
+  Qwen4Exp target and report its MTP draft eligibility independently;
+- existing unmasked, mapped KV and sinks cases continue to pass. Reject
+  missing masks with positive bias or mapped KV, and missing prefix payloads;
 - CPU and SYCL VEC/TILE outputs are byte-identical between the I32 prefix and
   materialized F16 FA representations;
 - every compact op has tag PREFIX_LENGTHS, shape-correct I32 prefix in src3,

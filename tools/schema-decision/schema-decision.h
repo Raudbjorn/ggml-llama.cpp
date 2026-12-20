@@ -7,7 +7,7 @@
 // Every field of a schema has a finite set of allowed values. After a shared context, each
 // field's values are scored as token paths that follow the field's own suffix. Every scored
 // path runs as its own sequence forked from the context (llama_memory_seq_cp), so the fields
-// are scored in batched llama_decode calls and cannot see each other. A tree field scores every
+// are scored in batched llama_process calls and cannot see each other. A tree field scores every
 // divergence node of its token trie and returns the constrained distribution over its values;
 // a greedy field walks the trie one divergence at a time.
 //
@@ -95,7 +95,7 @@ struct options {
     score_mode mode        = score_mode::automatic; // automatic: tree up to tree_max values
     int        tree_max    = 128;
     bool       allow_cache = true; // reuse the cached static prefix when it matches
-    // polled before every llama_decode; returning true stops the request with an error
+    // polled before every llama_process; returning true stops the request with an error
     std::function<bool()> should_abort;
 };
 
@@ -144,13 +144,16 @@ struct token_plan {
     std::vector<std::vector<field_tokens>> tails;   // per distinct context tail, the fields
 };
 
+// max_prompt_tokens: the positions of one sequence; a prompt that leaves no room for a value is
+// refused as soon as it is tokenized. should_abort is polled once per context.
 outcome<token_plan> plan_tokens(const llama_vocab * vocab, const std::string & shared_text,
-                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs);
+                                const std::vector<std::string> & contexts, const std::vector<field_input> & inputs,
+                                size_t max_prompt_tokens = SIZE_MAX, const std::function<bool()> & should_abort = nullptr);
 
 // Scores decisions on an existing context with the sequence ids [seq_base, seq_base + n_seqs):
 // one keeps the cached static prefix; the rest hold one trunk (prefix + context) per context in
 // flight, then branches. The context needs a unified KV cache so branches share the trunk's
-// cells, and n_outputs_max_per_seq >= 1.
+// cells, with room for one output per branch. The engine detaches backend samplers on its ids.
 class engine {
   public:
     static outcome<std::unique_ptr<engine>> create(llama_context * ctx, llama_seq_id seq_base, int n_seqs);
@@ -210,7 +213,7 @@ struct field_spec {
     std::string              aggregate; // mode | median | mean (median/mean: numeric fields)
     std::vector<common_json> values;    // typed values; index = candidate index
     std::vector<double>      numbers;   // numeric fields: value - number_base as doubles
-    double                   number_base = 0; // integer fields: minimum, so 64-bit values stay exact offsets
+    double                   number_base = 0; // the first grid value, so offsets stay exact (64-bit integers, fine steps)
     std::vector<std::string> encoded;   // JSON text of each value
 };
 

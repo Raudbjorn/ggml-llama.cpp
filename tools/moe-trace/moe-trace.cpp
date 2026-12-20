@@ -369,7 +369,7 @@ static bool write_sampling(FILE * out, const common_params_sampling & s, const s
         triggers = fnv1a("", 1, fnv1a(t.value.data(), t.value.size(), triggers));
         triggers = fnv1a(&t.token, sizeof(t.token), triggers);
     }
-    const std::string & grammar = s.grammar.grammar;
+    const std::string & grammar = common_grammar_value(s.grammar);
     bool failed = fprintf(out, "# sampling_chain=%s\n", chain.c_str()) < 0;
     failed |= fprintf(out, "# sampling_params=%s\n", params.c_str()) < 0;
     failed |= fprintf(out, "# sampling_inputs=n_prev=%d min_keep=%d dynatemp_range=%s dynatemp_exponent=%s "
@@ -572,7 +572,7 @@ static std::vector<std::string> named_files(int argc, char ** argv) {
 // the files named on the command line
 static std::vector<std::string> trace_inputs(const llama_model * model, const common_params & params,
                                              const std::vector<std::string> & named) {
-    std::vector<std::string> inputs = { params.model.path };
+    std::vector<std::string> inputs = params.model.get_paths();
     inputs.insert(inputs.end(), named.begin(), named.end());
     const std::string count = meta_str(model, "split.count");
     const int n_split = count.empty() ? 0 : atoi(count.c_str());
@@ -588,6 +588,9 @@ static std::vector<std::string> trace_inputs(const llama_model * model, const co
     }
     if (!params.prompt_file.empty()) {
         inputs.push_back(params.prompt_file);
+    }
+    if (!params.moe_pack_profile.empty()) {
+        inputs.push_back(params.moe_pack_profile);
     }
     return inputs;
 }
@@ -721,7 +724,7 @@ static int run_trace(common_params & params, trace_state & ts, const std::vector
         LOG_ERR("%s: empty prompt; pass -p or -f\n", __func__);
         return 1;
     }
-    const uint32_t n_ctx = llama_n_ctx(lctx);
+    const uint32_t n_ctx = llama_n_ctx_seq(lctx);
     if (tokens.size() + (size_t) params.n_predict > n_ctx) {
         LOG_ERR("%s: prompt (%zu tokens) + -n %d exceeds the context size %u\n",
                 __func__, tokens.size(), params.n_predict, n_ctx);
@@ -813,6 +816,13 @@ static int run_trace(common_params & params, trace_state & ts, const std::vector
                 __func__, ts.hid_n, max_mib, params.moe_trace_hidden_out.c_str());
     }
 
+    // like a server, the sampler's history (repeat, presence, frequency and DRY penalties) starts
+    // with the prompt. Accepted before the prompt is decoded: with --backend-sampling the context
+    // samples the first token during that decode, with the history it has then
+    for (llama_token t : tokens) {
+        common_sampler_accept(smpl, t, false);
+    }
+
     // one ubatch per decode call keeps the position of every captured row exact
     const int32_t n_chunk = std::max(1, (int32_t) std::min(llama_n_batch(lctx), llama_n_ubatch(lctx)));
     bool decode_ok = true;
@@ -823,20 +833,19 @@ static int run_trace(common_params & params, trace_state & ts, const std::vector
         ts.batch_start = (int64_t) i;
         ts.n_eval      = n_eval;
         ts.epoch++;
-        if (llama_decode(lctx, llama_batch_get_one(tokens.data() + i, n_eval)) != 0) {
+        common_batch batch = common_batch_get_one(lctx, tokens.data() + i, n_eval);
+        if (batch.size() != n_eval || llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             LOG_ERR("%s: prompt decode failed at token %zu of %zu\n", __func__, i, tokens.size());
             decode_ok = false;
         }
     }
 
     // the continuation is sampled with the command-line sampling flags so that
-    // the routing follows the generated tokens a server would see; like a server, the
-    // sampler's history (repeat, presence, frequency and DRY penalties) starts with the prompt
-    for (llama_token t : tokens) {
-        common_sampler_accept(smpl, t, false);
-    }
+    // the routing follows the generated tokens a server would see
     ts.prefill = false;
     ts.n_eval  = 1;
+    common_batch batch(lctx);
+    llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(lctx), 0) + 1;
     int n_decoded = 0;
     for (int i = 0; i < params.n_predict && decode_ok && !ts.write_failed && ts.router_wrapped < 0; i++) {
         llama_token tok = common_sampler_sample(smpl, lctx, -1);
@@ -847,7 +856,8 @@ static int run_trace(common_params & params, trace_state & ts, const std::vector
         }
         ts.decode_step = i;
         ts.epoch++;
-        if (llama_decode(lctx, llama_batch_get_one(&tok, 1)) != 0) {
+        batch.clear();
+        if (batch.add(tok, pos++, 0, true) < 0 || llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
             LOG_ERR("%s: decode failed at step %d\n", __func__, i);
             decode_ok = false;
             break;
@@ -913,6 +923,12 @@ int main(int argc, char ** argv) {
         common_log_flush(common_log_main());
         return 1;
     }
+    // Benchmark routing replaces the ids after the top-k tap, so the trace would describe the wrong experts.
+    if (const char * random = std::getenv("LLAMA_MOE_RANDOM_ROUTING"); random && std::atoi(random) != 0) {
+        LOG_ERR("%s: unset LLAMA_MOE_RANDOM_ROUTING to trace the experts that run\n", __func__);
+        common_log_flush(common_log_main());
+        return 1;
+    }
     {
         const uint16_t probe = 1;
         uint8_t first = 0;
@@ -929,6 +945,7 @@ int main(int argc, char ** argv) {
     // the callback copies every top-k tensor to the host; a warmup run would
     // write rows for a dummy batch
     params.warmup = false;
+    params.n_outputs_max = 1; // only the last token of each ubatch supplies logits
 
     trace_state ts;
     params.cb_eval           = trace_cb;

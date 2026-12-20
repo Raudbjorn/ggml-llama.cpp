@@ -6,7 +6,12 @@ This runner is intentionally explicit about environment-controlled modes:
 - pure: disables both auto policies so requested turbo K/V is what runs.
 - xmx: enables GGML_SYCL_FA_XMX to route eligible FA cases to the XMX path.
 
-It writes JSONL records for each subprocess plus a compact Markdown summary.
+--campaign compare profiles rep zero separately, then rotates two or three
+arms for each depth and writes compare.json only after all launches pass.
+Run from the checkout that built the binary. Use --experiment fa at a depth
+where MKL is eligible (e.g. 8192), grf at 0, wg at 16384,32768,65536.
+
+The legacy matrix writes JSONL records plus a compact Markdown summary.
 
 `--campaign product` adds a sole-tenancy product/depth harness used for the
 SYCL performance plan. One `llama-bench -r 1` invocation per sample with
@@ -17,12 +22,7 @@ target device. Six samples per cell,
 paired percent samples (candidate/baseline - 1)*100 with 95% t-interval.
 The runner probes `fuser /dev/dri/renderD128` immediately before each
 leg; if any holder is reported, the leg is aborted with exit 70 and the
-holder text is printed to stderr. The runner does NOT kill any
-Arc-using process; the authorized orchestrator command (run by the
-human) is:
-    sudo systemctl stop llama-sycl.cpp.service
-    sudo fuser -k /dev/dri/renderD128
-repeated until the fuser exit signals no holder.
+holder text is printed to stderr. The runner never kills a holder.
 
 By default both arms use `--bin-dir`. Supplying `--candidate-bin-dir`
 routes the candidate arm through an independently built `llama-bench`,
@@ -53,6 +53,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+from bench_submission import DMESG_RE, parse_graph_profile_records as _parse_graph_profile_records
+
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
 
 # Model paths are relative to MODELS_ROOT (default /mnt/mrgr); override the env var to relocate.
@@ -67,7 +70,7 @@ FA_ROUTE_RE = re.compile(
     r"head_dim=(?P<head_dim>\d+) gqa=(?P<gqa>\d+) "
     r"type_k=(?P<type_k>\S+) type_v=(?P<type_v>\S+) "
     r"k_quants_first=(?P<k_quants_first>[01]) "
-    r"v_quants_first=(?P<v_quants_first>[01])"
+    r"v_quants_first=(?P<v_quants_first>[01])(?: kv_tokens=(?P<kv_tokens>\d+))?"
 )
 FA_PROFILE_RE = re.compile(
     r"GGML_SYCL_FA_PROFILE: route=(?P<route>VEC|TILE) "
@@ -77,17 +80,6 @@ FA_PROFILE_RE = re.compile(
     r"combine_us=(?P<combine_us>\d+) gqa=(?P<gqa>\d+) "
     r"repeated_packed_kv_bytes=(?P<repeated_packed_kv_bytes>\d+)"
 )
-GRAPH_PROFILE_RE = re.compile(
-    r"GGML_SYCL_GRAPH_PROFILE: graph_calls=(?P<graph_calls>\d+) "
-    r"direct_calls=(?P<direct_calls>\d+) nodes=(?P<nodes>\d+) "
-    r"prepare_us=(?P<prepare_us>\d+) record_us=(?P<record_us>\d+) "
-    r"finalize_calls=(?P<finalize_calls>\d+) finalize_us=(?P<finalize_us>\d+) "
-    r"update_calls=(?P<update_calls>\d+) update_fallbacks=(?P<update_fallbacks>\d+) "
-    r"update_us=(?P<update_us>\d+) submit_us=(?P<submit_us>\d+) "
-    r"wait_us=(?P<wait_us>\d+) direct_enqueue_us=(?P<direct_enqueue_us>\d+)"
-)
-
-
 
 
 def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
@@ -100,6 +92,27 @@ def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
         "GGML_SYCL_FA_Q8_GQA_DIRECT",
         "GGML_SYCL_FA_LARGE_GRF",
         "GGML_SYCL_FA_PROFILE",
+        "GGML_SYCL_FFN_FUSION_PROFILE",
+        "GGML_SYCL_ROPE_FUSION_PROFILE",
+        "GGML_SYCL_MKL_FA_DIAG",
+        "GGML_SYCL_MKL_FA_DEBUG",
+        "GGML_SYCL_GRAPH_PROFILE",
+        "GGML_SYCL_MAX_WG_PER_CU",
+        "GGML_SYCL_MKL_FA_PARALLEL",
+        "GGML_SYCL_MKL_FA_ACCUMULATE",
+        "GGML_SYCL_MKL_FA_COMBINE_HEADS",
+        "GGML_SYCL_MKL_FA_Q_TILE",
+        "GGML_SYCL_Q4_K_ROWS_N4",
+        "GGML_SYCL_Q4_K_ROWS_N8",
+        "GGML_SYCL_Q4_K_N8_UNSHARED",
+        "GGML_SYCL_Q4_K_ESIMD_FIRST",
+        "GGML_SYCL_TURBO3_V4",
+        "GGML_SYCL_MOE_MMVQ_BATCH",
+        "GGML_SYCL_MMID_SCHED",
+        "GGML_SYCL_IQ3_S_ESIMD",
+        "GGML_SYCL_DEBUG",
+        "GGML_SYCL_MEMTRACE",
+        "GGML_SYCL_MEMTRACE_STEP",
         "GGML_SYCL_Q8_KV_QUANTS_FIRST",
         "LLAMA_ENABLE_INNERQ",
         "TURBO_LAYER_ADAPTIVE",
@@ -206,6 +219,10 @@ def collect_product_provenance(
         "repository_commit": _capture_command(
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"]
         ),
+        "tracked_changes": _capture_command(
+            ["git", "-C", str(repo_root), "diff", "--stat", "--no-ext-diff", "HEAD", "--"]
+        ),
+        "icpx_version": _capture_command(["icpx", "--version"], baseline_effective),
         "llama_cli_version": _capture_command(
             [str(bin_dir / "llama-cli"), "--version"], baseline_effective
         ),
@@ -259,8 +276,8 @@ def run(argv: list[str], env_extra: dict[str, str], timeout_s: int, cwd: Path | 
             "ok": False,
             "returncode": 124,
             "elapsed_s": round(time.time() - t0, 3),
-            "stdout": exc.stdout or "",
-            "stderr": exc.stderr or "",
+            "stdout": (exc.stdout or b"").decode(errors="replace"),
+            "stderr": (exc.stderr or b"").decode(errors="replace"),
             "timeout_s": timeout_s,
         }
     except OSError as exc:
@@ -295,6 +312,12 @@ def parse_bench(stdout: str) -> list[dict[str, Any]]:
             "type_k": row.get("type_k"),
             "type_v": row.get("type_v"),
             "flash_attn": row.get("flash_attn"),
+            "devices": row.get("devices"),
+            "n_depth": row.get("n_depth"),
+            "n_gpu_layers": row.get("n_gpu_layers"),
+            "tensor_buft_overrides": row.get("tensor_buft_overrides"),
+            "n_threads": row.get("n_threads"),
+            "moe_cache": row.get("moe_cache"),
             "n_prompt": row.get("n_prompt"),
             "n_gen": row.get("n_gen"),
             "avg_ts": row.get("avg_ts"),
@@ -326,11 +349,10 @@ def bench_case(bin_dir: Path, model: str, kv: tuple[str, str], fa: str, p: int, 
 DEFAULT_PRODUCT_DEPTHS: tuple[int, ...] = (0, 2048, 4096, 8192, 16384)
 DEFAULT_PRODUCT_KV_TYPES: tuple[tuple[str, str], ...] = (("f16", "f16"), ("q8_0", "q8_0"))
 DEFAULT_PRODUCT_REPETITIONS: int = 6
-
-# Treat both the current i915 driver and the xe driver as Arc fault sources.
-DMESG_RE = re.compile(
-    r"(i915|xe).*(?:reset|hang|timeout|GPU HANG|device.?lost)", re.IGNORECASE
-)
+# A noisy valid paired cell grows to 10 retained pairs before it is judged: on a
+# shared desktop the paired SD can reach 2.5-3.0%, where few pairs lose power for a 3% gate.
+ADAPTIVE_PAIRED_SD_THRESHOLD_PCT: float = 1.5
+ADAPTIVE_EXPANDED_REPETITIONS: int = 11
 
 SOLE_TENANCY_EXIT = 70
 QK8_0 = 32
@@ -340,10 +362,7 @@ Q8_0_BLOCK_BYTES = 34
 class SoleTenancyViolation(Exception):
     """Raised when /dev/dri/renderD128 has any holder.
 
-    The runner is a non-mutating probe: it does NOT kill the holder. The
-    authorized external orchestrator command (run by the human) is the
-    only authority for killing Arc-using processes. The campaign catches
-    this exception, prints the holder text to stderr, and exits 70.
+    The campaign reports the holder text on stderr and exits 70.
     """
 
     def __init__(self, holder_lines: list[str], probe_error: str | None = None):
@@ -352,12 +371,7 @@ class SoleTenancyViolation(Exception):
         head = "Sole tenancy violated: /dev/dri/renderD128 has holders."
         if probe_error:
             head += f" Probe error: {probe_error}"
-        head += (
-            " Aborting leg. Run the authorized orchestrator command: "
-            "sudo systemctl stop llama-sycl.cpp.service && "
-            "sudo fuser -k /dev/dri/renderD128, then repeat the non-mutating "
-            "probe until fuser exits 1 with no output."
-        )
+        head += " Aborting leg. Retry when fuser exits 1 with no output."
         super().__init__(head + "\n" + "\n".join(holder_lines))
 
 
@@ -416,6 +430,21 @@ def capture_dmesg(
         "\n".join(matches) + ("\n" if matches else ""), encoding="utf-8"
     )
     return len(matches)
+
+
+def _new_dmesg_lines(before_path: Path, after_path: Path) -> list[str]:
+    """Lines in the after capture with no unmatched counterpart in the before capture.
+
+    The capture window is rolling, so a line that merely aged out of it is not a new fault.
+    """
+    unmatched_before = before_path.read_text(encoding="utf-8").splitlines()
+    new_lines: list[str] = []
+    for line in after_path.read_text(encoding="utf-8").splitlines():
+        if line in unmatched_before:
+            unmatched_before.remove(line)
+        else:
+            new_lines.append(line)
+    return new_lines
 
 
 def _t_critical_95(df: int) -> float:
@@ -554,7 +583,7 @@ def _select_prompt_row(
             avg_ts = float(row.get("avg_ts", 0.0) or 0.0)
         except (TypeError, ValueError):
             continue
-        if row_prompt == n_prompt and row_gen == n_gen and avg_ts > 0:
+        if row_prompt == n_prompt and row_gen == n_gen and math.isfinite(avg_ts) and avg_ts > 0:
             return row
     return None
 
@@ -570,7 +599,7 @@ def _select_product_rows(
 
 
 def _parse_fa_route_records(logs: str) -> list[dict[str, Any]]:
-    """Parse structured one-time SYCL FlashAttention route records."""
+    """Parse SYCL FlashAttention route records, including prefill shape changes."""
     records: list[dict[str, Any]] = []
     for match in FA_ROUTE_RE.finditer(logs):
         groups = match.groupdict()
@@ -585,6 +614,7 @@ def _parse_fa_route_records(logs: str) -> list[dict[str, Any]]:
                 "type_v": groups["type_v"],
                 "k_quants_first": groups["k_quants_first"] == "1",
                 "v_quants_first": groups["v_quants_first"] == "1",
+                **({"kv_tokens": int(groups["kv_tokens"])} if groups["kv_tokens"] else {}),
             }
         )
     return records
@@ -609,14 +639,6 @@ def _parse_fa_profile_records(logs: str) -> list[dict[str, Any]]:
             }
         )
     return records
-
-
-def _parse_graph_profile_records(logs: str) -> list[dict[str, int]]:
-    """Parse aggregate SYCL graph lifecycle profile records."""
-    return [
-        {name: int(value) for name, value in match.groupdict().items()}
-        for match in GRAPH_PROFILE_RE.finditer(logs)
-    ]
 
 
 def _kv_bytes_per_element(kv_type: str) -> float:
@@ -857,6 +879,32 @@ def _align_cell_samples_by_rep(
     return aligned, failures
 
 
+def _graph_replay_summary(
+    cell_samples: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    """Per-arm graph reuse: replay_calls / (graph_calls + replay_calls + direct_calls).
+
+    A high replay share with little end-to-end gain points at GPU kernels rather
+    than host submission. Legacy records carry no replay counter; an arm with no
+    current-format record reports replay_share None (unmeasured, not zero reuse).
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for arm, samples in cell_samples.items():
+        totals = {"graph_calls": 0, "replay_calls": 0, "direct_calls": 0}
+        measured = False
+        for sample in samples:
+            for record in sample.get("graph_profile_records", []):
+                measured = measured or "replay_calls" in record
+                for key in totals:
+                    totals[key] += int(record.get(key, 0))
+        denom = sum(totals.values())
+        out[arm] = {
+            **totals,
+            "replay_share": totals["replay_calls"] / denom if measured and denom else None,
+        }
+    return out
+
+
 def run_product_cell(
     bin_dir: Path,
     model_path: str,
@@ -870,8 +918,14 @@ def run_product_cell(
     cell_idx: int,
     candidate_bin_dir: Path | None = None,
     ngl: int = 99,
+    adaptive_expansion: bool = False,
 ) -> dict[str, Any]:
-    """Run one paired product cell and retain both pp512 and tg128."""
+    """Run one paired product cell and retain both pp512 and tg128.
+
+    With adaptive_expansion, a valid paired cell whose paired SD exceeds
+    ADAPTIVE_PAIRED_SD_THRESHOLD_PCT grows to ADAPTIVE_EXPANDED_REPETITIONS
+    launches before it is judged.
+    """
     if repetitions < 3:
         raise ValueError(
             "repetitions must be >= 3 (sample 0 is always discarded, need at least 2 for CI)"
@@ -887,7 +941,7 @@ def run_product_cell(
     cell_samples: dict[str, list[dict[str, Any]]] = {
         name: [] for name, _, _ in arms
     }
-    for rep in range(repetitions):
+    def run_rep(rep: int) -> None:
         order = list(arms) if rep % 2 == 0 else list(reversed(arms))
         for arm_name, arm_env, arm_bin_dir in order:
             check_sole_tenancy()
@@ -949,6 +1003,7 @@ def run_product_cell(
                         "stderr": result.get("stderr", ""),
                         "fa_route_records": route_records,
                         "fa_profile_records": profile_records,
+                        "graph_profile_records": graph_profile_records,
                     },
                     sort_keys=True,
                 )
@@ -957,53 +1012,80 @@ def run_product_cell(
             )
             cell_samples[arm_name].append(sample_record)
 
-    retained_reps = list(range(1, repetitions))
-    expected = len(retained_reps)
-    failures: list[str] = []
-    metrics: dict[str, dict[str, Any]] = {}
-    cell_valid = True
-    zero_stats = {"median": 0.0, "mean": 0.0, "stddev": 0.0, "ci95": 0.0, "n": 0}
-    zero_paired = {
-        "pct_median": 0.0,
-        "pct_mean": 0.0,
-        "pct_stddev": 0.0,
-        "pct_ci95": 0.0,
-        "n": 0,
-    }
-    for metric_name in ("pp512", "tg128"):
-        aligned, metric_failures = _align_cell_samples_by_rep(
-            cell_samples, retained_reps, metric_name
-        )
-        failures.extend(metric_failures)
-        baseline = aligned["baseline"]
-        candidate = aligned.get("candidate", [])
-        metric_valid = len(baseline) == expected and all(ts > 0 for ts in baseline)
-        if has_candidate:
-            metric_valid = (
-                metric_valid
-                and len(candidate) == expected
-                and all(ts > 0 for ts in candidate)
-            )
-        cell_valid = cell_valid and metric_valid
-        metrics[metric_name] = {
-            "retained_baseline_ts": baseline,
-            "retained_candidate_ts": candidate if has_candidate else [],
-            "baseline_stats": _sample_stats(baseline),
-            "candidate_stats": _sample_stats(candidate) if has_candidate else dict(zero_stats),
-            "paired": (
-                _paired_percent(candidate, baseline)
-                if has_candidate and metric_valid
-                else dict(zero_paired)
-            ),
-        }
+    for rep in range(repetitions):
+        run_rep(rep)
 
-    if not cell_valid:
-        for metric in metrics.values():
-            metric["retained_baseline_ts"] = []
-            metric["retained_candidate_ts"] = []
-            metric["baseline_stats"] = dict(zero_stats)
-            metric["candidate_stats"] = dict(zero_stats)
-            metric["paired"] = dict(zero_paired)
+    def compute_metrics(
+        retained_reps: list[int],
+    ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+        expected = len(retained_reps)
+        failures: list[str] = []
+        metrics: dict[str, dict[str, Any]] = {}
+        cell_valid = True
+        zero_stats = {"median": 0.0, "mean": 0.0, "stddev": 0.0, "ci95": 0.0, "n": 0}
+        zero_paired = {
+            "pct_median": 0.0,
+            "pct_mean": 0.0,
+            "pct_stddev": 0.0,
+            "pct_ci95": 0.0,
+            "n": 0,
+        }
+        for metric_name in ("pp512", "tg128"):
+            aligned, metric_failures = _align_cell_samples_by_rep(
+                cell_samples, retained_reps, metric_name
+            )
+            failures.extend(metric_failures)
+            baseline = aligned["baseline"]
+            candidate = aligned.get("candidate", [])
+            metric_valid = len(baseline) == expected and all(ts > 0 for ts in baseline)
+            if has_candidate:
+                metric_valid = (
+                    metric_valid
+                    and len(candidate) == expected
+                    and all(ts > 0 for ts in candidate)
+                )
+            cell_valid = cell_valid and metric_valid
+            metrics[metric_name] = {
+                "retained_baseline_ts": baseline,
+                "retained_candidate_ts": candidate if has_candidate else [],
+                "baseline_stats": _sample_stats(baseline),
+                "candidate_stats": _sample_stats(candidate) if has_candidate else dict(zero_stats),
+                "paired": (
+                    _paired_percent(candidate, baseline)
+                    if has_candidate and metric_valid
+                    else dict(zero_paired)
+                ),
+            }
+
+        if not cell_valid:
+            for metric in metrics.values():
+                metric["retained_baseline_ts"] = []
+                metric["retained_candidate_ts"] = []
+                metric["baseline_stats"] = dict(zero_stats)
+                metric["candidate_stats"] = dict(zero_stats)
+                metric["paired"] = dict(zero_paired)
+        return metrics, failures, cell_valid
+
+    metrics, failures, cell_valid = compute_metrics(list(range(1, repetitions)))
+
+    expansion: dict[str, Any] | None = None
+    if adaptive_expansion and has_candidate and cell_valid and repetitions < ADAPTIVE_EXPANDED_REPETITIONS:
+        for metric_name in ("pp512", "tg128"):
+            paired_sd = metrics[metric_name]["paired"]["pct_stddev"]
+            if paired_sd > ADAPTIVE_PAIRED_SD_THRESHOLD_PCT:
+                initial_repetitions = repetitions
+                for rep in range(repetitions, ADAPTIVE_EXPANDED_REPETITIONS):
+                    run_rep(rep)
+                repetitions = ADAPTIVE_EXPANDED_REPETITIONS
+                metrics, failures, cell_valid = compute_metrics(list(range(1, repetitions)))
+                expansion = {
+                    "initial_repetitions": initial_repetitions,
+                    "final_repetitions": repetitions,
+                    "trigger_metric": metric_name,
+                    "trigger_paired_stddev_pct": paired_sd,
+                }
+                break
+
     return {
         "cell": cell_idx,
         "depth": depth,
@@ -1012,7 +1094,204 @@ def run_product_cell(
         "metrics": metrics,
         "failures": failures,
         "valid": cell_valid,
+        "repetitions": repetitions,
+        "adaptive_expansion": expansion,
+        "graph_replay": _graph_replay_summary(cell_samples),
     }
+
+
+# One timed shape per process. The first arm of each experiment is its control.
+EXPERIMENTS = {
+    "fa": (512, 0, {"serial": {}, "parallel": {"MKL_FA_PARALLEL": "1"}, "tile": {"ENABLE_MKL_FA": "0"}}),
+    "accumulate": (512, 0, {"serial": {}, "accumulate": {"MKL_FA_ACCUMULATE": "1"}}),
+    "combine": (512, 0, {"serial": {}, "combine": {"MKL_FA_COMBINE_HEADS": "1"}}),
+    "graph": (0, 128, {"eager": {}, "graph": {"ENABLE_GRAPH": "1"}}),
+    "grf": (512, 0, {"small": {"FA_LARGE_GRF": "0"}, "large": {"FA_LARGE_GRF": "1"}}),
+    "wg": (0, 64, {cap: {"MAX_WG_PER_CU": cap} for cap in ("16", "24", "32")}),
+    "kv": (0, 512, {"quants": {}, "canonical": {"Q8_KV_QUANTS_FIRST": "0"}, "mixed": {}}),
+    "turbo3": (0, 512, {"scalar": {}, "packed": {"TURBO3_V4": "1"}}),
+    **{f"moe{n}": (n, 0, {"stock": {}, "fused": {"MOE_MMVQ_BATCH": "1"}}) for n in (2, 4, 8)},
+    "mmid": (512, 0, {"device": {}, "host": {"MMID_SCHED": "0"}}),
+    "n4": (4, 0, {"two": {}, "one": {"Q4_K_ROWS_N4": "1"}}),
+    "n8": (8, 0, {"one": {}, "two": {"Q4_K_ROWS_N8": "2"}}),
+    "unshared": (8, 0, {"shared": {}, "unshared": {"Q4_K_N8_UNSHARED": "1"}}),
+    "ffn": (0, 128, {"mmvq": {}, "esimd": {"Q4_K_ESIMD_FIRST": "1"}}),
+}
+
+
+def _confirmed_dispatch(experiment: str, arm: str, depth: int, sample: dict[str, Any]) -> bool:
+    log = sample["stderr"]
+    if experiment == "graph":
+        records = sample["graph_profile_records"]
+        if len(records) != 1 or records[0].get("replay_share") is None:
+            return False
+        graph = records[0]
+        return graph["replay_calls"] > 0 if arm == "graph" else graph["graph_calls"] == graph["replay_calls"] == 0
+    if experiment == "ffn":
+        # The first call can install the reorder with ESIMD even in the MMVQ arm.
+        paths = re.findall(r"GGML_SYCL_Q4_K_GLU: path=(\w+)", log)
+        return bool(paths) and paths[-1] == arm
+    prompt = EXPERIMENTS[experiment][0]
+    if experiment.startswith("moe") or experiment == "mmid":
+        routes = re.findall(rf"MUL_MAT_ID route=([a-z-]+) type=\S+ tokens={prompt}\b", log)
+        if experiment == "mmid":
+            if arm == "host":
+                return "device-grouped" not in routes and "MUL_MAT_ID ids_readback=" in log and bool(routes)
+            return "device-grouped" in routes
+        return bool(routes) and ("mmvq" in routes) == (arm == "fused")
+    if experiment in ("n4", "n8", "unshared"):
+        rows = 2 if arm == "two" else 1
+        return bool(re.search(
+            rf"GGML_SYCL_Q4_K_ROWS: n={prompt} rows={rows} path=(?:mmvq|glu) unshared={int(arm == 'unshared')}\b", log
+        ))
+    # The prefix fill can take a different route from the timed turn.
+    routes = [r for r in sample["fa_route_records"]
+              if r["q_tokens"] == (prompt or 1) and r.get("kv_tokens", 0) >= depth + (prompt or 1)]
+    if not routes:
+        return False
+    route = routes[-1]
+    if experiment == "kv":
+        return (route["type_k"], route["type_v"]) == ("q8_0", "turbo3" if arm == "mixed" else "q8_0") and (
+            route["k_quants_first"] == route["v_quants_first"] == (arm == "quants")
+        )
+    if experiment == "turbo3":
+        marker = f"GGML_SYCL_TURBO3_V4: head_dim={route['head_dim']}"
+        return route["route"] == "VEC" and route["type_v"] == "turbo3" and (marker in log) == (arm == "packed")
+    if experiment == "wg":
+        return bool(re.search(rf"GGML_SYCL_FA_GEOMETRY: route=\w+ phase=decode .* max_wg_per_cu={arm}\b", log))
+    if experiment == "grf":
+        grf = 256 if arm == "large" else 128
+        return route["route"] == "TILE" and bool(re.search(
+            rf"GGML_SYCL_FA_GEOMETRY: route=TILE phase=prefill .* grf={grf}\b", log
+        ))
+    if arm == "tile":
+        return route["route"] == "TILE"
+    return route["route"] == "MKL" and (
+        f"GGML_SYCL_MKL_FA: parallel={int(arm == 'parallel')} accumulate={int(arm == 'accumulate')} "
+        f"combine_heads={int(arm == 'combine')} q_tokens={prompt} kv_tokens={route['kv_tokens']} "
+    ) in log
+
+
+def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, depths: tuple[int, ...]) -> int:
+    """Rotate fresh processes, discarding diagnostic rep 0 before pairing by index."""
+    prompt, gen, arms = EXPERIMENTS[ns.experiment]
+    common = {
+        "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        "SYCL_CACHE_PERSISTENT": os.environ.get("SYCL_CACHE_PERSISTENT", "1"),
+        "GGML_SYCL_ENABLE_GRAPH": "0", "GGML_SYCL_ENABLE_MKL_FA": "1",
+        "GGML_SYCL_FA_ONEDNN": "0", "GGML_SYCL_FA_LARGE_GRF": "1",
+    }
+    if ns.fit_target:
+        placement = ["-fitt", str(ns.fit_target), "-fitc", str(ns.fit_ctx), "--load-mode", "none"]
+    else:
+        placement = ["-ngl", str(ns.ngl)]
+    out = Path(ns.out_dir).resolve()
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        print("comparison requires an empty --out-dir", file=sys.stderr)
+        return 2
+    out.mkdir(parents=True, exist_ok=True)
+    driver = Path(_capture_command(["readlink", "/sys/class/drm/renderD128/device/driver"])["stdout"].strip()).name
+    if driver not in ("xe", "i915"):
+        print("cannot determine renderD128 driver", file=sys.stderr)
+        return 1
+    overrides = ("UR_L0_USE_COPY_ENGINE", "SYCL_PI_LEVEL_ZERO_USE_COPY_ENGINE",
+                 "UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD", "GGML_SYCL_XE_COPY_ENGINE_DEFAULT")
+    if any(key.startswith(overrides) for key in os.environ):
+        print("unset copy-engine overrides for the A770 comparison", file=sys.stderr)
+        return 2
+    check_sole_tenancy()
+    before = out / "dmesg.before.txt"
+    if capture_dmesg(before) < 0:
+        print("cannot read kernel log", file=sys.stderr)
+        return 1
+    provenance = collect_product_provenance(bin_dir, bin_dir, common, None)
+    for name in ("libllama-bench-impl.so", "libllama-common.so", "libllama.so", "libggml-base.so", "libggml-cpu.so"):
+        if (bin_dir / name).is_file():
+            provenance["sha256"][str(bin_dir / name)] = _sha256_file(bin_dir / name)
+    provenance.update(driver=driver, model=str(model), model_sha256=_sha256_file(model),
+                      load_average=os.getloadavg(), experiment=ns.experiment)
+    (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+    if provenance["sycl_ls"]["returncode"] or "A770" not in provenance["sycl_ls"]["stdout"]:
+        print("sycl-ls did not confirm A770 under level_zero:0", file=sys.stderr)
+        return 1
+    head = provenance["repository_commit"]["stdout"].strip()
+    if provenance["repository_commit"]["returncode"] != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+        print("cannot determine source revision", file=sys.stderr)
+        return 1
+    control = next(iter(arms))
+    cells = []
+    profile = "FA_PROFILE"
+    if ns.experiment == "graph":
+        profile = "GRAPH_PROFILE"
+    elif ns.experiment in ("n4", "n8", "unshared", "ffn"):
+        profile = "FFN_FUSION_PROFILE"
+    elif ns.experiment.startswith("moe") or ns.experiment == "mmid":
+        profile = "DEBUG"
+    for depth in depths:
+        values: dict[str, list[float]] = {arm: [] for arm in arms}
+        layout = None
+        for rep in range(ns.repetitions):
+            names = list(arms)
+            offset = rep % len(names)
+            for arm in names[offset:] + names[:offset]:
+                env = {**common, **{"GGML_SYCL_" + k: v for k, v in arms[arm].items()}}
+                if rep == 0:
+                    env[f"GGML_SYCL_{profile}"] = "1"
+                    if ns.fit_target:
+                        env.update(GGML_SYCL_MEMTRACE="1", GGML_SYCL_MEMTRACE_STEP="1")
+                v = "turbo3" if arm == "mixed" or ns.experiment == "turbo3" else "q8_0"
+                argv = [str(bin_dir / "llama-bench"), "-m", str(model), "-dev", "SYCL0", *placement,
+                        "--moe-cache", "off", "-fa", "on", "-ctk", "q8_0", "-ctv", v,
+                        "-p", str(prompt), "-n", str(gen), "-b", "2048", "-ub", "512",
+                        "-d", str(depth), "-r", "1", "-o", "json"]
+                if rep == 0:
+                    argv.append("-v")
+                tag = f"d{depth}-{arm}-rep{rep}"
+                print(tag, flush=True)
+                check_sole_tenancy()
+                sample = run(argv, env, ns.timeout)
+                sample.update(argv=argv, env=env, rep=rep, arm=arm, depth=depth,
+                              graph_profile_records=_parse_graph_profile_records(sample["stderr"]),
+                              fa_route_records=_parse_fa_route_records(sample["stderr"]))
+                if rep == 0 and ns.fit_target:
+                    peaks = re.findall(r"\[SYCL-MEMTRACE\].*? peak +(\d+) MiB", sample["stderr"])
+                    sample["sycl_tracked_peak_mib"] = max(map(int, peaks), default=None)
+                path = out / f"{tag}.json"
+                path.write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
+                after = out / "dmesg.after.txt"
+                if capture_dmesg(after) < 0 or _new_dmesg_lines(before, after):
+                    print(f"kernel fault log changed or unavailable after {tag}", file=sys.stderr)
+                    return 1
+                check_sole_tenancy()
+                rows = parse_bench(sample["stdout"])
+                row = _select_prompt_row(rows, prompt, gen)
+                if (not sample["ok"] or len(rows) != 1 or not row or not isinstance(row["build_commit"], str)
+                        or len(row["build_commit"]) < 7 or not head.startswith(row["build_commit"]) or row["n_depth"] != depth
+                        or row["type_k"] != "q8_0" or row["type_v"] != v or row["flash_attn"] != 1
+                        or row["devices"] != "SYCL0" or row["moe_cache"] != "off"
+                        or not row["n_gpu_layers"] or not row["n_threads"] or row["tensor_buft_overrides"] is None):
+                    print(f"failed launch, missing or mismatched result in {path}", file=sys.stderr)
+                    return 1
+                actual = (row["n_gpu_layers"], row["tensor_buft_overrides"], row["n_threads"])
+                if layout is not None and layout != actual:
+                    print(f"placement or thread count changed in {path}", file=sys.stderr)
+                    return 1
+                layout = actual
+                if rep == 0:
+                    if not _confirmed_dispatch(ns.experiment, arm, depth, sample):
+                        print(f"dispatch not confirmed in {path}", file=sys.stderr)
+                        return 1
+                else:
+                    values[arm].append(float(row["avg_ts"]))
+        cells.append({
+            "depth": depth, "n_prompt": prompt, "n_gen": gen, "control": control,
+            "tokens_per_second": values, "stats": {arm: _sample_stats(ts) for arm, ts in values.items()},
+            "paired": {arm: _paired_percent(ts, values[control]) for arm, ts in values.items() if arm != control},
+        })
+    summary = {"experiment": ns.experiment, "discarded_diagnostic_rep": 0, "cells": cells}
+    (out / "compare.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {out / 'compare.json'}")
+    return 0
 
 
 def run_product_campaign_main(ns: argparse.Namespace) -> int:
@@ -1071,6 +1350,16 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
         return 2
 
 
+    if getattr(ns, "campaign", None) == "compare":
+        try:
+            if len(set(depths)) != len(depths):
+                print("compare requires distinct depths", file=sys.stderr)
+                return 2
+            return run_compare_campaign(ns, bin_dir, model, depths)
+        except SoleTenancyViolation as exc:
+            print(exc, file=sys.stderr)
+            return SOLE_TENANCY_EXIT
+
     out_dir = Path(ns.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     samples_dir = out_dir / "samples"
@@ -1112,6 +1401,7 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
                     samples_dir=samples_dir,
                     cell_idx=cell_idx,
                     ngl=getattr(ns, "ngl", 99),
+                    adaptive_expansion=(repetitions == DEFAULT_PRODUCT_REPETITIONS),
                 )
                 _annotate_effective_kv_bandwidth(cell, model_shape)
                 cells.append(cell)
@@ -1125,18 +1415,20 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
     invalid_cell_ids: list[int] = []
     invalid_diagnostics: list[str] = []
     for cell in cells:
+        # An adaptively expanded cell retains more pairs than the initial design.
+        cell_expected_pairs = int(cell.get("repetitions", repetitions)) - 1
         cell_diag = list(cell["failures"])
         for metric_name, metric in cell["metrics"].items():
             n_base = len(metric["retained_baseline_ts"])
-            if n_base != expected_pairs:
-                cell_diag.append(f"{metric_name} baseline has {n_base} retained samples (expected {expected_pairs})")
+            if n_base != cell_expected_pairs:
+                cell_diag.append(f"{metric_name} baseline has {n_base} retained samples (expected {cell_expected_pairs})")
             if candidate_env is not None:
                 n_candidate = len(metric["retained_candidate_ts"])
-                if n_candidate != expected_pairs:
-                    cell_diag.append(f"{metric_name} candidate has {n_candidate} retained samples (expected {expected_pairs})")
+                if n_candidate != cell_expected_pairs:
+                    cell_diag.append(f"{metric_name} candidate has {n_candidate} retained samples (expected {cell_expected_pairs})")
                 n_pairs = metric["paired"]["n"]
-                if n_pairs != expected_pairs:
-                    cell_diag.append(f"{metric_name} paired has {n_pairs} pairs (expected {expected_pairs})")
+                if n_pairs != cell_expected_pairs:
+                    cell_diag.append(f"{metric_name} paired has {n_pairs} pairs (expected {cell_expected_pairs})")
         if cell_diag or not cell["valid"]:
             cell["valid"] = False
             invalid_cell_ids.append(cell["cell"])
@@ -1154,12 +1446,7 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
     if dmesg_after_n < 0:
         invalid_diagnostics.append("unable to capture post-run dmesg")
     else:
-        unmatched_before = dmesg_before_path.read_text(encoding="utf-8").splitlines()
-        for line in dmesg_after_path.read_text(encoding="utf-8").splitlines():
-            if line in unmatched_before:
-                unmatched_before.remove(line)
-            else:
-                dmesg_new_matches.append(line)
+        dmesg_new_matches = _new_dmesg_lines(dmesg_before_path, dmesg_after_path)
         if dmesg_new_matches:
             invalid_diagnostics.append(f"{len(dmesg_new_matches)} new i915/xe fault line(s) after campaign")
 
@@ -1217,18 +1504,21 @@ def main() -> int:
     ap.add_argument("--models", nargs="*", choices=[m[0] for m in DEFAULT_MODELS], help="Subset of models")
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument(
-        "--campaign", choices=["product"], default=None,
-        help="Use a non-default harness (currently: product = sole-tenancy product/depth sweep).",
+        "--campaign", choices=["product", "compare"], default=None,
+        help="Use the product sweep or a dispatch-checked comparison.",
     )
     ap.add_argument(
         "--candidate-bin-dir",
         help="[product] directory containing the candidate llama-bench; "
         "defaults to --bin-dir for environment-only comparisons",
     )
+    ap.add_argument("--experiment", choices=EXPERIMENTS, help="[compare] single workload to test")
+    ap.add_argument("--fit-target", type=int, help="[compare] fit margin in MiB instead of --ngl")
+    ap.add_argument("--fit-ctx", type=int, default=0, help="[compare] minimum context with --fit-target")
     # Product-campaign subcommand flags. Ignored by the legacy matrix path.
-    ap.add_argument("--bin-dir", help="[product] directory containing llama-bench (and llama-server for spec-decode legs).")
-    ap.add_argument("--model", help="[product] path to a GGUF model.")
-    ap.add_argument("--depths", help="[product] comma-separated depths (default: 0,2048,4096,8192,16384).")
+    ap.add_argument("--bin-dir", help="Build directory containing llama-bench.")
+    ap.add_argument("--model", help="Path to a GGUF model.")
+    ap.add_argument("--depths", help="Comma-separated depths (required for compare).")
     ap.add_argument("--kv-types", help="[product] comma-separated K/V pairs (default: f16/f16,q8_0/q8_0).")
     ap.add_argument("--model-layers", type=int,
                     help="[product] model layer count for requested-KV bandwidth.")
@@ -1248,8 +1538,8 @@ def main() -> int:
                     help="[product] literal label for the baseline arm.")
     ap.add_argument("--candidate-label", default="candidate",
                     help="[product] literal label for the candidate arm.")
-    ap.add_argument("--repetitions", type=int, default=DEFAULT_PRODUCT_REPETITIONS,
-                    help="[product] samples per arm per cell (default 6; sample 0 is discarded).")
+    ap.add_argument("--repetitions", type=int,
+                    help="Launches per arm including discarded rep 0 (product 6, compare 7).")
     ap.add_argument("--ngl", type=int, default=99,
                     help="[product] -ngl value passed to llama-bench (default 99, full "
                          "offload). Lower this for a model too large to fully offload on "
@@ -1258,6 +1548,20 @@ def main() -> int:
                          "-ngl 99.")
     ns = ap.parse_args()
 
+    if ns.campaign == "compare":
+        if not ns.experiment or not ns.bin_dir or not ns.model or not ns.out_dir or not ns.depths:
+            ap.error("compare requires --experiment, --bin-dir, --model, --depths, --out-dir")
+        if ns.env or ns.baseline_env or ns.candidate_bin_dir or ns.kv_types:
+            ap.error("compare selects both environments, one binary and the KV types")
+        if (ns.fit_target is not None and ns.fit_target <= 0) or ns.fit_ctx < 0 or (ns.fit_ctx and not ns.fit_target):
+            ap.error("invalid fit margin or context")
+        if ns.repetitions is None:
+            ns.repetitions = 7
+        if ns.repetitions < 3 or ns.timeout <= 0:
+            ap.error("compare requires >=3 launches and a positive timeout")
+        return run_product_campaign_main(ns)
+    if ns.experiment or ns.fit_target is not None or ns.fit_ctx:
+        ap.error("--experiment, --fit-target and --fit-ctx require --campaign compare")
     if ns.campaign == "product":
         if not ns.bin_dir or not ns.model or not ns.out_dir:
             ap.error("--campaign product requires --bin-dir, --model, --out-dir")

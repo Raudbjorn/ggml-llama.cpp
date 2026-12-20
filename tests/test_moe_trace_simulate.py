@@ -109,7 +109,7 @@ class ParseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             trace, _ = simulate.parse_traces([write(d, "t.csv", text)])
         assert trace is not None
-        self.assertEqual(simulate.prefill_steps(trace)[0], [[3, 0], [1, 2], [0, 1]])
+        self.assertEqual(simulate.prompt_steps(trace.sessions[0])[0], [[3, 0], [1, 2], [0, 1]])
 
     def test_header_without_session_counts_as_one_session(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -361,6 +361,22 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(simulate.plan(uses, 4, [1, 1], 4, 8), (2, 0))
         self.assertEqual(uses[1], 2)
 
+    def test_plan_fills_at_most_its_initial_misses(self) -> None:
+        # a full pool of 0..3 in LRU order: [4, 0] misses only 4, so both providers fill one unit.
+        # Filling 4 evicts 0 (oldest, not pinned yet), which then runs on the CPU, not filled again
+        uses: OrderedDict[Hashable, int] = OrderedDict((k, 0) for k in range(4))
+        self.assertEqual(simulate.plan(uses, 4, [4, 0], 4, 8), (0, 1))
+        self.assertEqual(list(uses), [1, 2, 3, 4])
+
+    def test_plan_promotes_fills_after_its_hits(self) -> None:
+        # the SYCL provider moves a fill to the LRU tail after the plan's hits: a fill of 2, then a
+        # hit on 0, leaves 0 before 2. The Vulkan provider (host-mapped) promotes the fill at once.
+        for fill_uses, want in ((False, [1, 0, 2]), (True, [1, 2, 0])):
+            with self.subTest(fill_uses=fill_uses):
+                uses: OrderedDict[Hashable, int] = OrderedDict([(0, 0), (1, 0)])
+                self.assertEqual(simulate.plan(uses, 4, [2, 0], 4, 8, fill_uses), (1, 1))
+                self.assertEqual(list(uses), want)
+
     def test_dynamic_scores_only_marked_steps(self) -> None:
         # a warm step fills expert 1: the scored decode step hits it and inserts nothing
         events = [[(0, [1])], [(0, [1])]]
@@ -408,6 +424,17 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("miss-ms", out)
         self.assertIn("dynamic assumes the --moe-cache provider takes every MoE layer", out)
 
+    def test_static_prefill_chooses_from_each_session_prompt(self) -> None:
+        # one slot. a: prompt on expert 1, decode on expert 0; b: prompt twice on expert 0, decode on
+        # expert 0. The pooled prompts would choose expert 0 for a too (2 of 2 hits); each session's
+        # own prompt gives a expert 1 and b expert 0 (1 of 2)
+        a = write(self.tmp.name, "a.csv", HEADER.format(sid="a") + "-1,0,1\n0,0,0\n")
+        b = write(self.tmp.name, "b.csv", HEADER.format(sid="b") + "-2,0,0\n-1,0,0\n0,0,0\n")
+        code, out, err = run([a, b, "--budgets", "0.25"])
+        self.assertEqual(code, 0, err)
+        line = next(ln for ln in out.splitlines() if "static-prefill" in ln)
+        self.assertEqual(line.split("|")[1].split()[1], "50.0%", line)
+
     def test_cost_columns_need_all_three_values(self) -> None:
         code, _, err = run([self.trace, "--slab-mb", "2"])
         self.assertEqual(code, 2)
@@ -420,12 +447,13 @@ class CliTests(unittest.TestCase):
         # layer 1 routes only at pos 0: 6 expert reads over 2 decode steps is 3 per step, not
         # one row of each layer (4). One slot per layer misses every read under lru.
         uneven = write(self.tmp.name, "u.csv", HEADER.format(sid="u") + "0,0,0,1\n1,0,2,3\n0,1,0,1\n")
-        code, out, err = run([uneven, "--budgets", "0.25", "--slab-mb", "1000", "--ram-gbs", "1", "--link-gbs", "1"])
+        code, out, err = run([uneven, "--budgets", "0.25", "--slab-mb", "1000", "--ram-gbs", "1", "--link-gbs", "2"])
         self.assertEqual(code, 0, err)
         lru = next(line for line in out.splitlines() if "| " in line and line.split("|")[1].split()[0] == "lru")
         cols = lru.split("|")[1].split()
         self.assertEqual(cols[1], "0.0%")
-        self.assertEqual(cols[3], "3000.00")
+        # Three 1000 MiB reads and uploads at 1 GB/s and 2 GB/s, respectively.
+        self.assertEqual(cols[3:], ["3145.73", "1572.86"])
 
     def test_insert_rates_follow_the_decode_events(self) -> None:
         # session a routes only layer 0, session b only layer 1: two decode events, one insert
@@ -454,7 +482,8 @@ class CliTests(unittest.TestCase):
 
     def test_invalid_arguments(self) -> None:
         for argv in (["--budgets", "0"], ["--budgets", "1.5"], ["--budgets", "x"], ["--reelect", "0"], ["--hot-uses", "-1"],
-                     ["--inserts-per-plan", "0"], ["--inserts-per-plan", "1025"], ["--max-batch", "0"],
+                     ["--inserts-per-plan", "0"], ["--inserts-per-plan", "1025"], ["--queue-mb", "0"],
+                     ["--queue-mb", "1048577"], ["--max-batch", "0"],
                      ["--max-batch", "9"]):
             with self.subTest(argv=argv):
                 code, _, _ = run([self.trace, *argv])
@@ -589,6 +618,49 @@ class CliTests(unittest.TestCase):
         hit, out = dynamic(["--provider", "vulkan"])
         self.assertEqual(hit, "75.0%")
         self.assertIn("Vulkan provider: every pool sizes itself", out)
+
+    def test_sycl_pools_follow_the_first_accepted_plan(self) -> None:
+        # two layers of distinct 100-byte types at n_expert 128, budget 0.25: 64 slabs in all, the
+        # provider's minimum, so only the first pool created gets any. The 10-token prompt plan of
+        # layer 0 exceeds max_batch; layer 1 routes only the output row, so its plan is accepted
+        # first and its pool takes the budget: decode hits layer 1 (warmed by the prompt), never
+        # layer 0. Pools in layer order would give layer 0 the budget (37.5%, 0.50 inserts/token)
+        simulate.PROVIDER_POOL_SLOTS_MIN = self.pool_min
+        text = HEADER.format(sid="o").replace("n_expert=4", "n_expert=128")
+        text += "# n_prompt=10 n_predict=4 n_ctx=64 n_batch=16 n_ubatch=16\n"
+        text += "# expert_tensors=0:q4_K/100\n# expert_tensors=1:q5_K/100\n"
+        text += "".join(f"-{p},0,0,1\n" for p in range(1, 11)) + "-10,1,0,1\n"
+        text += "".join(f"{s},{layer},0,1\n" for s in range(4) for layer in (0, 1))
+        code, out, err = run([write(self.tmp.name, "o.csv", text), "--budgets", "0.25"])
+        self.assertEqual(code, 0, err)
+        line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
+        self.assertEqual(line.split("|")[1].split()[1:3], ["50.0%", "0.00"], out)
+
+    def test_dynamic_fills_at_most_the_queue_bytes(self) -> None:
+        # both providers fill at most min(inserts_per_plan, queue bytes / expert size) per plan: with
+        # 128 MiB expert tensors the 512 MiB default queue allows 4 of the 8 misses, so the second of
+        # two identical 8-expert steps hits 4 (25.0%); a 1024 MiB queue allows all 8 (50.0%)
+        head = HEADER.format(sid="q").replace("n_expert=4", "n_expert=128")
+        text = head + f"# expert_tensors=0:q8_0/{128 << 20}\n" + "".join(
+            f"{s},0," + ",".join(str(e) for e in range(8)) + "\n" for s in range(2))
+        path = write(self.tmp.name, "q.csv", text)
+        for argv, want in (([], "25.0%"), (["--queue-mb", "1024"], "50.0%")):
+            code, out, err = run([path, "--budgets", "0.0625", *argv])
+            self.assertEqual(code, 0, err)
+            line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
+            self.assertEqual(line.split("|")[1].split()[1], want, argv)
+
+    def test_dynamic_bypasses_plans_over_64_ids(self) -> None:
+        # both providers refuse a plan of more than 64 ids before they create or touch a pool: ten
+        # decode steps routing 65 experts stay on the CPU (no hit, no insert) with or without the
+        # expert tensors lines, and their rows still count as reads
+        head = HEADER.format(sid="b").replace("n_expert=4", "n_expert=128")
+        rows = "".join(f"{s},0," + ",".join(str(e) for e in range(65)) + "\n" for s in range(10))
+        for extra in ("", "# expert_tensors=0:f32/100\n"):
+            code, out, err = run([write(self.tmp.name, "b.csv", head + extra + rows), "--budgets", "1"])
+            self.assertEqual(code, 0, err)
+            line = next(x for x in out.splitlines() if "| " in x and x.split("|")[1].split()[0] == "dynamic")
+            self.assertEqual(line.split("|")[1].split()[1:3], ["0.0%", "0.00"], extra)
 
     def test_sycl_scratch_can_disable_a_pool(self) -> None:
         # n_expert 128 at budget 0.5: 64 slabs of 1000 bytes, exactly the provider's minimum. With the

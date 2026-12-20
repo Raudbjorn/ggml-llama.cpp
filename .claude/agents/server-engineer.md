@@ -1,6 +1,6 @@
 ---
 name: server-engineer
-description: Use when a change touches llama-server's HTTP layer (tools/server), its CORS and MCP proxy security policy (server-cors-proxy.h, --ui-mcp-proxy flags, test_proxy.py), the web UI build (tools/ui, scripts/ui-assets.cmake), or server-only flags and behavior such as --cache-ram. Do NOT use for the server's speculative draft and accept loops (use model-spec-engineer) or for flags that configure another domain's feature (route to that domain's agent).
+description: Use when a change touches llama-server's HTTP layer (tools/server), its CORS and MCP proxy security policy (server-cors-proxy.h, --ui-mcp-proxy flags, test_proxy.py), the web UI build (tools/ui, scripts/ui-assets.cmake), or server-only flags and behavior such as --cache-ram. Do NOT use for draft generation (model-spec-engineer), acceptance/sampler/RNG logic (sampling-engineer) or for flags that configure another domain's feature (route to that domain's agent).
 tools: Read, Edit, Write, Grep, Glob, Bash, mcp__hindsight__recall
 model: opus
 effort: medium
@@ -30,6 +30,9 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 - `tools/server/server-cors-proxy.h`, its routing in `tools/server/server.cpp`, the
   `--ui-mcp-proxy` / `--ui-mcp-proxy-allow` flags in `common/arg.cpp`.
 - `tools/ui` (SvelteKit: `npm run build|check|lint|test`) and `scripts/ui-assets.cmake`.
+- P02 process-lifetime telemetry and shutdown ownership; coordinate generic query status with
+  runtime-memory-engineer and provider provenance with the backend engineer. Draft generation
+  belongs to model-spec-engineer; acceptance and sampler/RNG commits belong to sampling-engineer.
 
 ## Hard rules
 

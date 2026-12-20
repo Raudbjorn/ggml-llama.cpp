@@ -39,13 +39,17 @@ Source: `tools/server/server-context.cpp:1921`, `:2015`, and `:2959`.
 [Slot selection](../../tools/server/server-context.cpp) sets `ret` for an
 explicit `task.id_slot` without immediately rejecting or returning a busy
 slot. The prompt-similarity loop skips it, leaving the selected pointer and
-zero best similarity. The later cache-update path can save, load, or clear
-the selected slot's prompt. Only after this function returns does the caller
-see `is_processing()` and defer the new task.
+zero best similarity. The later cache-update path can save the selected slot's
+prompt, and can replace or clear it: `prompt_load` only changes the slot when a
+cached prompt scores better, and clears it when restoring that prompt fails
+(`tools/server/server-task.cpp:1804-1833`, `:1873-1878`). Only after this
+function returns does the caller see `is_processing()` and defer the new task.
 
 Trigger: a new completion explicitly pins an actively processing slot with a
-nonempty stored prompt, with prompt caching and similarity selection enabled. Deferral does not undo the
-earlier mutation of the ongoing task's state. Upstream
+nonempty stored prompt, with prompt caching and similarity selection enabled,
+and the cache holds a better-matching prompt or the restore of one fails. With
+no better cached prompt the load leaves the slot's prompt unchanged. Deferral
+does not undo the earlier mutation of the ongoing task's state. Upstream
 [`23b0202a1`](https://github.com/ggml-org/llama.cpp/commit/23b0202a189c44a54625aadcb37a946dd1d6278d)
 returns the busy slot before these side effects. That repair is absent here.
 The source path is confirmed; no concurrent HTTP reproducer was executed.

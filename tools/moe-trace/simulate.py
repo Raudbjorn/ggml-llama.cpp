@@ -11,14 +11,15 @@ Per-layer policies use S slots per MoE layer (S = budget x n_expert):
                    (deployable, the static expert pack)
   static-oracle    top-S from the evaluated trace itself; optimistic and not
                    deployable, shown only as a reference
-  static-prefill   top-S from the evaluated sessions' own prompt routing
+  static-prefill   top-S per session from that session's own prompt routing
   lru              per-layer least recently used
   lfu-decay        per-layer exponentially decayed frequency
   reelect-K        per-layer decayed counts, membership re-elected every K steps
 
 The dynamic policy models the --moe-cache provider: LRU order, and resident
 units with more than --hot-uses uses evicted only when every unit is hot. Each
-plan fills at most --inserts-per-plan misses and never evicts a unit it hit or
+plan fills at most --inserts-per-plan misses (and, with the '# expert_tensors='
+lines, at most --queue-mb MiB of experts) and never evicts a unit it hit or
 filled; its other misses stay on the CPU. With the trace's '# expert_tensors='
 lines, every expert tensor of a layer is its own plan on the pool of its weight
 type and expert size, so gate, up and down of one type compete for one pool;
@@ -317,12 +318,9 @@ def dynamic_events(trace: Trace, layers: set[int], max_batch: int) -> tuple[list
     return events, scored
 
 
-def prefill_steps(trace: Trace) -> dict[int, list[Step]]:
-    out: dict[int, list[Step]] = defaultdict(list)
-    for s in trace.sessions:
-        for layer, rows in s.prefill.items():
-            out[layer].extend(ids for _, ids in rows)
-    return out
+def prompt_steps(s: Session) -> dict[int, list[Step]]:
+    """Per-layer prompt steps of one session, in prompt order."""
+    return {layer: [ids for _, ids in rows] for layer, rows in s.prefill.items()}
 
 
 def top_by_freq(steps_by_layer: dict[int, list[Step]], slots: int) -> dict[int, set[int]]:
@@ -338,7 +336,7 @@ def top_by_freq(steps_by_layer: dict[int, list[Step]], slots: int) -> dict[int, 
     return resident
 
 
-def sim_static(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> Result:
+def static_counts(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> tuple[int, int]:
     hits = total = 0
     for layer, steps in decode.items():
         r = resident.get(layer, set())
@@ -346,6 +344,26 @@ def sim_static(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> 
             for e in ids:
                 hits += e in r
                 total += 1
+    return hits, total
+
+
+def sim_static(decode: dict[int, list[Step]], resident: dict[int, set[int]]) -> Result:
+    hits, total = static_counts(decode, resident)
+    return Result(hits / max(total, 1), 0.0)
+
+
+def sim_static_prefill(trace: Trace, slots: int) -> Result | None:
+    """Per session, top-S from its own prompt, scored on its own decode rows: the pooled prompts
+    would choose from later sessions. A session without prompt rows has no residents. None when
+    no session has prompt rows."""
+    if not any(s.prefill for s in trace.sessions):
+        return None
+    hits = total = 0
+    for s in trace.sessions:
+        decode = {layer: [ids for _, ids in rows] for layer, rows in s.decode.items()}
+        h, t = static_counts(decode, top_by_freq(prompt_steps(s), slots))
+        hits += h
+        total += t
     return Result(hits / max(total, 1), 0.0)
 
 
@@ -445,6 +463,7 @@ def sim_reelect(trace: Trace, slots: int, interval: int, n_steps: int, alpha: fl
 
 
 PROVIDER_INSERTS_PER_PLAN = 8  # GGML_CUDA_MOE_CACHE_INSERTS default, ggml-moe-cache-common.h
+PROVIDER_QUEUE_MB = 512        # GGML_CUDA_MOE_CACHE_QUEUE_MB default: a plan fills at most this many MiB
 PROVIDER_POOL_SLOTS_MIN = 64   # moe_cache_pool_slots_min, ggml-moe-cache-common.h: a smaller pool is not created
 PROVIDER_MAX_BATCH = 8         # moe_cache_batch_max, ggml-moe-cache-common.h: a plan of more tokens bypasses the cache
 PROVIDER_PLAN_ROWS_MAX = 64    # moe_cache_node_rows_max and the CPU's MOE_CACHE_MAX_TOPK: ids (tokens x experts) per plan
@@ -454,14 +473,22 @@ Q8_1_BLOCK = (32, 36)          # QK8_1 values in a block_q8_1 of 36 bytes: the S
 def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable], hot_uses: int,
          inserts_per_plan: int, fill_uses: bool = False) -> tuple[int, int]:
     """One provider plan on one pool (uses: LRU order, head = oldest): it fills at most
-    inserts_per_plan of its misses, and it cannot evict a unit it hit or filled (the
-    provider pins those); its other misses run on the CPU and are not inserted. A key that
-    recurs after its fill in the plan (tokens of a prompt plan routing one expert) is served
-    from the fill; the SYCL provider does not count it as a use, the Vulkan provider, whose
-    host-mapped slabs make the fill valid at once, does (fill_uses). Returns (hits, inserts)."""
+    inserts_per_plan of the misses it counted before filling, and it cannot evict a unit it
+    already hit or filled (the provider pins those); its other misses run on the CPU and are
+    not inserted, including a unit an earlier fill of the plan evicted. A key that recurs
+    after its fill in the plan (tokens of a prompt plan routing one expert) is served from
+    the fill. The SYCL provider counts no use for it and moves its fills to the LRU tail
+    after the plan's hits; the Vulkan provider, whose host-mapped slabs make the fill valid
+    at once, counts the use and promotes the fill at once (fill_uses). A plan of more than
+    PROVIDER_PLAN_ROWS_MAX ids is refused before it touches the pool: no hit, no insert.
+    Returns (hits, inserts)."""
+    keys = list(keys)
+    if len(keys) > PROVIDER_PLAN_ROWS_MAX:
+        return 0, 0
+    budget = min(inserts_per_plan, sum(key not in uses for key in keys))
     hits = inserts = fills = 0
     pinned: set[Hashable] = set()
-    filled: set[Hashable] = set()
+    filled: dict[Hashable, None] = {}  # in fill order
     for key in keys:
         if key in filled and not fill_uses:
             hits += 1
@@ -472,7 +499,7 @@ def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable],
             uses.move_to_end(key)
             pinned.add(key)
             continue
-        if units <= 0 or fills >= inserts_per_plan:
+        if units <= 0 or fills >= budget:
             continue
         fills += 1  # the provider spends the budget before it looks for a victim
         if len(uses) >= units:
@@ -484,8 +511,11 @@ def plan(uses: OrderedDict[Hashable, int], units: int, keys: Iterable[Hashable],
             del uses[victim]
         uses[key] = 0
         pinned.add(key)
-        filled.add(key)
+        filled[key] = None
         inserts += 1
+    if not fill_uses:
+        for key in filled:
+            uses.move_to_end(key)
     return hits, inserts
 
 
@@ -518,22 +548,28 @@ def sycl_scratch_bytes(n_in: int, n_out: int) -> int:
 
 def dynamic_pools(tensors: dict[int, list[tuple[str, int]]], layers: Iterable[int], slots: int,
                   n_expert: int, min_slots: int | None = None, shared: bool = True,
-                  scratch: dict[int, list[int]] | None = None) -> dict[tuple[str, int], int]:
+                  scratch: dict[int, list[int]] | None = None,
+                  events: Iterable[list[tuple[int, Step]]] | None = None) -> dict[tuple[str, int], int]:
     """Slabs of each provider pool, one per weight type and expert size; the byte budget holds S
-    experts of every expert tensor. shared (the SYCL provider, ggml-sycl/moe-cache.cpp): the pools
-    take that budget in the order the graph first meets them (layer, then tensor order), each
-    min((left - scratch) / expert size, n_expert) slabs, where scratch (bytes per layer and tensor)
-    is held back as the largest of the plans met so far, the pool's own included. Not shared (the
-    Vulkan provider, ggml-vulkan-moe-cache.cpp): every pool sizes itself from the whole budget. A
-    pool below min_slots is not created: its tensors stay on the CPU and the budget passes on."""
+    experts of every expert tensor of `layers`. shared (the SYCL provider, ggml-sycl/moe-cache.cpp):
+    the pools take that budget in the order the provider creates them, at the first plan it accepts
+    (the replayed events, prompt plans included; without them, layer order), then tensor order,
+    each min((left - scratch) / expert size, n_expert) slabs, where scratch (bytes per layer and
+    tensor) is held back as the largest of the accepted plans met so far, the pool's own included.
+    A pool no accepted plan meets is not created (0 slabs). Not shared (the Vulkan provider,
+    ggml-vulkan-moe-cache.cpp): every pool sizes itself from the whole budget. A pool below
+    min_slots is not created: its tensors stay on the CPU and the budget passes on."""
     floor = PROVIDER_POOL_SLOTS_MIN if min_slots is None else min_slots
+    layers = list(layers)
+    left = sum(slots * t[1] for layer in layers for t in tensors[layer])
+    # a plan of more than PROVIDER_PLAN_ROWS_MAX ids is refused before its pool is created
+    met = sorted(layers) if events is None else list(dict.fromkeys(
+        layer for step in events for layer, ids in step if len(ids) <= PROVIDER_PLAN_ROWS_MAX))
     order: list[tuple[str, int]] = []
     reserved: dict[tuple[str, int], int] = {}  # the scratch held back when the pool is created
     held = 0
-    left = 0
-    for layer in sorted(layers):
+    for layer in met:
         for i, t in enumerate(tensors[layer]):
-            left += slots * t[1]
             if shared and scratch:
                 held = max(held, scratch[layer][i])
             if t not in order:
@@ -544,16 +580,20 @@ def dynamic_pools(tensors: dict[int, list[tuple[str, int]]], layers: Iterable[in
         n = min(max(left - reserved[t], 0) // t[1], n_expert)
         pools[t] = n if n >= floor else 0
         left -= pools[t] * t[1] if shared else 0
+    for layer in layers:  # a pool no accepted plan meets is never created: no slabs
+        for t in tensors[layer]:
+            pools.setdefault(t, 0)
     return pools
 
 
 def sim_dynamic_tensors(events: list[list[tuple[int, Step]]], tensors: dict[int, list[tuple[str, int]]],
                         pools: dict[tuple[str, int], int], hot_uses: int,
                         inserts_per_plan: int = PROVIDER_INSERTS_PER_PLAN, scored: list[bool] | None = None,
-                        fill_uses: bool = False) -> Result:
+                        fill_uses: bool = False, queue_mb: int = PROVIDER_QUEUE_MB) -> Result:
     """The provider's keys: an entry per (expert tensor, expert), and a plan per MUL_MAT_ID,
     so each expert tensor of a layer is its own plan on the pool of its type and size, in
-    the trace's tensor order. Hits are the fraction of routed expert bytes served from the
+    the trace's tensor order. A plan fills at most min(inserts_per_plan, queue bytes / expert
+    size) experts, as both providers do. Hits are the fraction of routed expert bytes served from the
     pools; inserts are counted in (layer, expert) units of all the layer's tensors. Only the
     steps that `scored` marks (default: all) count."""
     hit_bytes = total_bytes = n_scored = 0
@@ -565,7 +605,8 @@ def sim_dynamic_tensors(events: list[list[tuple[int, Step]]], tensors: dict[int,
         for layer, ids in step:
             layer_bytes = sum(nbytes for _, nbytes in tensors[layer])
             for ti, t in enumerate(tensors[layer]):
-                h, i = plan(state[t], pools[t], [(layer, ti, e) for e in ids], hot_uses, inserts_per_plan, fill_uses)
+                fills = min(inserts_per_plan, (queue_mb << 20) // t[1])
+                h, i = plan(state[t], pools[t], [(layer, ti, e) for e in ids], hot_uses, fills, fill_uses)
                 if score:
                     hit_bytes += h * t[1]
                     total_bytes += len(ids) * t[1]
@@ -612,6 +653,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="dynamic policy: the --moe-cache provider whose pool budget to model (default: sycl)")
     ap.add_argument("--inserts-per-plan", type=int, default=PROVIDER_INSERTS_PER_PLAN,
                     help="dynamic policy fills per layer per step, 1..1024 (GGML_CUDA_MOE_CACHE_INSERTS)")
+    ap.add_argument("--queue-mb", type=int, default=PROVIDER_QUEUE_MB,
+                    help="dynamic policy: MiB of experts a plan fills at most, 1..1048576 "
+                    "(GGML_CUDA_MOE_CACHE_QUEUE_MB); needs the '# expert_tensors=' lines")
     ap.add_argument("--max-batch", type=int, default=PROVIDER_MAX_BATCH,
                     help=f"dynamic policy: tokens of the largest plan the provider takes, 1..{PROVIDER_MAX_BATCH} "
                     "(GGML_CUDA_MOE_CACHE_MAX_BATCH); prompt plans up to it warm the pools")
@@ -633,6 +677,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if not 1 <= args.inserts_per_plan <= 1024:
         print("error: --inserts-per-plan must be in 1..1024", file=sys.stderr)
+        return 2
+    if not 1 <= args.queue_mb <= 1024 * 1024:
+        print("error: --queue-mb must be in 1..1048576", file=sys.stderr)
         return 2
     if not 1 <= args.max_batch <= PROVIDER_MAX_BATCH:
         print(f"error: --max-batch must be in 1..{PROVIDER_MAX_BATCH}", file=sys.stderr)
@@ -684,7 +731,6 @@ def main(argv: list[str] | None = None) -> int:
 
     decode = decode_steps(trace)
     events = decode_events(trace)
-    prefill = prefill_steps(trace)
     if not decode:
         print("error: no decode rows (pos >= 0) in the evaluated trace", file=sys.stderr)
         return 2
@@ -702,6 +748,11 @@ def main(argv: list[str] | None = None) -> int:
     print()
 
     with_cost = args.slab_mb is not None
+    if with_cost:
+        # A decimal GB/s is one MB per millisecond; --slab-mb is in binary MiB.
+        slab_mb = args.slab_mb * (1024**2 / 1_000_000)
+        read_ms = slab_mb / args.ram_gbs
+        upload_ms = slab_mb / args.link_gbs
     # routed expert reads per decode step, from the rows themselves: a layer may route on fewer steps
     reads_per_step = sum(len(ids) for step in events for _, ids in step) / len(events)
     # the provider also plans the prompt calls of at most max_batch tokens: they warm the pools unscored
@@ -722,7 +773,7 @@ def main(argv: list[str] | None = None) -> int:
         if profile is not None:
             rows.append(("static", sim_static(decode, top_by_freq(decode_steps(profile), slots))))
         rows.append(("static-oracle", sim_static(decode, top_by_freq(decode, slots))))
-        rows.append(("static-prefill", sim_static(decode, top_by_freq(prefill, slots)) if prefill else None))
+        rows.append(("static-prefill", sim_static_prefill(trace, slots)))
         # rates per decode event: a layer may route on fewer steps than the model decodes
         rows.append(("lru", sim_lru(decode, slots, len(events))))
         rows.append(("lfu-decay", sim_lfu_decay(events, slots)))
@@ -731,9 +782,9 @@ def main(argv: list[str] | None = None) -> int:
         # it at the creating tensor's n_expert slabs (moe-cache.cpp), whatever the budget
         if trace.tensors:
             pools = dynamic_pools(trace.tensors, decode, slots, n_expert, PROVIDER_POOL_SLOTS_MIN,
-                                  shared=args.provider == "sycl", scratch=scratch)
+                                  shared=args.provider == "sycl", scratch=scratch, events=dyn_events)
             rows.append(("dynamic", sim_dynamic_tensors(dyn_events, trace.tensors, pools, args.hot_uses,
-                                                        args.inserts_per_plan, dyn_scored, fill_uses)))
+                                                        args.inserts_per_plan, dyn_scored, fill_uses, args.queue_mb)))
         else:
             units = min(slots * len(decode), n_expert)
             units = units if units >= PROVIDER_POOL_SLOTS_MIN else 0
@@ -745,9 +796,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             line = f"{frac:>7.4f} {slots:>5} | {name:>14} {res.hit:>7.1%} {res.inserts_per_step:>8.2f}"
             if with_cost:
-                miss_mb = reads_per_step * (1.0 - res.hit) * args.slab_mb
-                up_mb = res.inserts_per_step * args.slab_mb
-                line += f" {miss_mb / args.ram_gbs:>9.2f} {up_mb / args.link_gbs:>7.2f}"
+                miss_ms = reads_per_step * (1.0 - res.hit) * read_ms
+                up_ms = res.inserts_per_step * upload_ms
+                line += f" {miss_ms:>9.2f} {up_ms:>7.2f}"
             print(line)
         print()
     if with_cost:
@@ -755,8 +806,8 @@ def main(argv: list[str] | None = None) -> int:
               "activation transfers, synchronization and compilation")
     print("static-oracle selects residents from the scored trace itself and is optimistic")
     if trace.tensors:
-        budget = ("SYCL provider: the pools share one byte budget in graph order, less the largest device scratch "
-                  "met so far" if args.provider == "sycl"
+        budget = ("SYCL provider: the pools share one byte budget in the order of the first plan each accepts, "
+                  "less the largest device scratch met so far" if args.provider == "sycl"
                   else "Vulkan provider: every pool sizes itself from the whole budget")
         print("dynamic replays each expert tensor as its own plan on the pool of its weight type and size "
               f"({budget}); hit and ins/tok are weighted by bytes")

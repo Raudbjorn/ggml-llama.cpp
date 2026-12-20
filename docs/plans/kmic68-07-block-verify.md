@@ -52,7 +52,8 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
    compute `keep[k+1]` from `P[k]`, `q[k]`, and `draft[k]`. For a
    nonterminal position, compute
    `S=sum_y max(keep[k+1]*P[k+1](y)-q[k+1](y),0)` and
-   `h[k+1]=S/(S+1-keep[k+1])`; for `k=G-1`, use `h[G]=keep[G]`. Set
+   `den=S+(1-keep[k+1])`. Set `h[k+1]=S/den` when `den>0` and
+   `h[k+1]=0` when `den=0`. For `k=G-1`, use `h[G]=keep[G]`. Set
    `tau=k+1` whenever the draw passes and continue through the block.
 4. Initialize correction/bonus `y` from the target draw at `P[tau]`. If
    `tau<G`, form the residual as
@@ -104,7 +105,7 @@ Source provenance: `Kmic-68/llama.cpp` branch `p100-optimizations`,
 - `common/sampling.h:85-89` - acceptor declarations; add the pure block helper.
 - `common/sampling.cpp:509-539` - mode and P06 RNG clone/copy; diagnostics stay caller-owned.
 - `tools/server/server-context.cpp:386-400,4302-4308` - per-slot diagnostic ownership and acceptance call.
-- `tools/server/server-context.cpp:1990-1992` - request-time sampler replacement must rotate diagnostic identity.
+- `tools/server/server-context.cpp` - request-time `slot.smpl.reset(common_sampler_init(...))` must rotate diagnostic identity.
 - `tests/test-sampling.cpp` - seeded helper and end-to-end distribution corpus.
 - `scripts/perf/verify-spec-block.py` - planned mode comparison and diagnostic collector.
 - `docs/research/kmic68-a770-block-verify.md` - planned default-eligibility evidence.
@@ -134,6 +135,12 @@ probability. For `G=2`, `P[0]=P[1]=(0.25,0.75)`,
 `keep=(1,0.5,0.75)`, `h=(0,0.75)`, and `E_block=1.5`, not
 `sum(keep[1:])=1.25`. Include all-zero/all-one draws and `G=1`; the
 diagnostic calculation must consume no RNG draws.
+
+For `G=2` with `P[k]=q[k]=(0.5,0.5)` at both draft positions, require
+`keep=(1,1,1)`. The intermediate residual and denominator are both zero,
+so `h=(0,1)`. Both modes must accept the full prefix and use the same bonus.
+Each mode-2 contribution must have finite `E_block=E_token=2`. After 256
+such commits to one acceptor, require both totals to equal 512 and gain zero.
 
 ```bash
 timeout 240 ctest --test-dir build-sycl -R '^test-sampling$' --output-on-failure

@@ -100,7 +100,7 @@ Hard rules:
   `GGML_SYCL_DNNL=0` and disables the oneDNN FA/GEMM paths entirely.
 - Fork-added CMake knobs: `GGML_SYCL_DEVICE_CODE_SPLIT` (default ON),
   `GGML_SYCL_XMX_GATHER` (AUTO/ON/OFF), and build provenance are documented in
-  `docs/backend/SYCL.md`. `GGML_SYCL_FA_ALL_QUANTS` is a compile define, not a CMake option.
+  `docs/backend/SYCL.md`. `GGML_SYCL_FA_ALL_QUANTS` is a CMake option (OFF by default) that also defines the macro and compiles the full VEC instance matrix.
 - Vulkan/CPU-only builds are the quick way to smoke-test non-SYCL changes (`cmake -B build && cmake --build build -j`).
 
 ## Tests
