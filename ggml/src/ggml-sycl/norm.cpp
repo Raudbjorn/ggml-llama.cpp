@@ -322,7 +322,8 @@ static void rms_norm_gated_f32(
         const size_t nreduce = ceil_div(nwarps, WARP_SIZE);
         tmp = 0.0f;
         for (size_t i = 0; i < nreduce; ++i) {
-            tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+            const size_t idx = wi_in_sg + i * WARP_SIZE;
+            tmp += (idx < (size_t) nwarps) ? s_sum[idx] : 0.0f;
         }
         tmp = warp_reduce_sum(tmp, item_ct1);
     }

@@ -133,6 +133,62 @@ void test_rms_norm_gated(ggml_backend_t sycl, ggml_backend_t cpu, bool with_resh
                  compare_f32(ref, got), 1e-10f, 0.999999f, gpu_det);
 }
 
+// 1b. Negative case: self-gated {RMS_NORM, MUL(w), SILU(mul_w), MUL(mul_w, silu)} where
+//     gate originates inside the subgraph; must decline fusion and compute exact output.
+void test_rms_norm_self_gated_declines(ggml_backend_t sycl, ggml_backend_t cpu) {
+    const int64_t head_dim = 128;
+    const int64_t n_heads  = 32;
+    const int64_t n_elems  = head_dim * n_heads;
+    const float   eps      = 1e-6f;
+
+    const auto h_x = make_sin_vec(n_elems, 1.5f, 0.3f);
+    const auto h_w = make_sin_vec(head_dim, 0.5f, 1.1f);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * x    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_dim, n_heads, 1, 1);
+        ggml_tensor * w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor * norm = ggml_rms_norm(ctx, x, eps);
+        ggml_tensor * nw   = ggml_mul(ctx, norm, w);
+        ggml_tensor * silu = ggml_silu(ctx, nw);
+        ggml_tensor * out  = ggml_mul(ctx, nw, silu);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(w, h_w.data(), 0, ggml_nbytes(w));
+
+        std::vector<float> first(n_elems), cur(n_elems);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 5, gpu_det);
+    check_result("rms_norm_gated (self-gated declined)", compare_f32(ref, got), 1e-10f, 0.999999f, gpu_det);
+}
+
 // 2. MoE weighted expert reduction: MUL + PERMUTE(1,0,2,3) + CONT + SUM_ROWS.
 void test_moe_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu) {
     const int64_t n_embd = 2048;
@@ -391,6 +447,7 @@ int main() {
 
     test_rms_norm_gated(sycl, cpu, true);
     test_rms_norm_gated(sycl, cpu, false);
+    test_rms_norm_self_gated_declines(sycl, cpu);
     test_moe_weighted_sum(sycl, cpu);
     test_sibling_matvec(sycl, cpu, GGML_TYPE_Q6_K);
     test_sibling_matvec(sycl, cpu, GGML_TYPE_Q4_K);

@@ -6331,6 +6331,7 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
 // rejects as a non-constant external view; validate the four compute nodes with _ext and check the
 // RESHAPE's single-use link explicitly. Returns extra nodes to skip (3 or 4), or 0.
 static int ggml_sycl_match_rms_norm_gated_skip(const ggml_cgraph * cgraph, int node_idx) {
+    int skip = 0;
     if (node_idx + 4 < cgraph->n_nodes &&
         cgraph->nodes[node_idx + 2]->op == GGML_OP_RESHAPE &&
         cgraph->nodes[node_idx + 3]->src[0] == cgraph->nodes[node_idx + 2] &&
@@ -6340,15 +6341,33 @@ static int ggml_sycl_match_rms_norm_gated_skip(const ggml_cgraph * cgraph, int n
         const enum ggml_op ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
         const int outs[1] = { node_idx + 4 };
         if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, outs, 1)) {
-            return 4;
+            skip = 4;
+        }
+    } else if (ggml_can_fuse_subgraph(cgraph, node_idx,
+                                      { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL },
+                                      { node_idx + 3 })) {
+        skip = 3;
+    }
+    if (skip == 0) {
+        return 0;
+    }
+
+    // Reject gates produced inside the skipped subgraph (e.g. a = MUL(RMS_NORM(x), w);
+    // s = SILU(a); out = MUL(a, s), or a RESHAPE view of rms/mul_w), since those buffers
+    // are not materialized when fused.
+    const ggml_tensor * rms   = cgraph->nodes[node_idx + 0];
+    const ggml_tensor * mul_w = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * silu  = cgraph->nodes[node_idx + skip - 1];
+    const ggml_tensor * gate  = silu->src[0];
+    if (!gate) {
+        return 0;
+    }
+    for (const ggml_tensor * cur = gate; cur != nullptr; cur = cur->view_src) {
+        if (cur == rms || cur == mul_w || cur == silu) {
+            return 0;
         }
     }
-    if (ggml_can_fuse_subgraph(cgraph, node_idx,
-                               { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL },
-                               { node_idx + 3 })) {
-        return 3;
-    }
-    return 0;
+    return skip;
 }
 
 // Fused GDN norm_gated: {RMS_NORM, MUL(w), [RESHAPE], UNARY(SILU), MUL} collapses two

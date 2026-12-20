@@ -279,7 +279,10 @@ static void mul_mat_vec_bf16_f32_sycl(const void * vx, const float * y,
                     }
                     sycl::group_barrier(item.get_group());
                     if (wid == 0) {
-                        float total = (lid < nwarps) ? smem[lid] : 0.0f;
+                        float total = 0.0f;
+                        for (int i = lid; i < nwarps; i += WARP_SIZE) {
+                            total += smem[i];
+                        }
                         total = sycl::reduce_over_group(sg, total, sycl::plus<float>());
                         if (lid == 0) {
                             dst[row] = total;
@@ -2303,7 +2306,10 @@ static void mul_mat_vec_f32_sycl(const void * vx, const float * y, float * dst,
                     }
                     it.barrier(sycl::access::fence_space::local_space);
                     if (tid < WARP_SIZE) {
-                        float v = (tid < nwarps) ? s_sum[tid] : 0.0f;
+                        float v = 0.0f;
+                        for (int i = tid; i < nwarps; i += WARP_SIZE) {
+                            v += s_sum[i];
+                        }
                         v = sycl::reduce_over_group(sg, v, sycl::plus<float>());
                         if (tid == 0) {
                             dst[row] = v;
