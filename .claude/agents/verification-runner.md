@@ -22,7 +22,7 @@ with branch and trailer lines supplied. Ask only for inputs needed for the assig
 1. Read `docs/development/agents.md` (or `git show origin/master:docs/development/agents.md`).
 2. Read CLAUDE.md "Build" and "Tests".
 3. Check other sessions before heavy work: `uptime`, `pgrep -a 'ninja|icpx|cmake'`,
-   `fuser -v /dev/dri/renderD128`.
+   `sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients`.
 
 ## Building
 

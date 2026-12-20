@@ -210,11 +210,19 @@ Full contract, examples, exclusions, and evidence:
 
 ```bash
 sudo systemctl stop llama-sycl.cpp.service
-fuser -v /dev/dri/renderD128               # verify sole tenancy
+sudo cat /sys/kernel/debug/dri/0000:03:00.0/clients   # sole tenancy: header line only
 dmesg | grep -iE '\b(i915|xe)\b' | grep -iE 'reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|\b(page.?)?fault|device.?lost'
 # ... run benchmark wrapped in timeout ...
 sudo systemctl start llama-sycl.cpp.service
 ```
+
+The kernel's client list names every open DRM file on the A770, on `card0` and `renderD128`
+alike. Unprivileged `fuser` cannot prove sole tenancy: it cannot read `/proc/<pid>/fd` of a
+process with file capabilities (`kwin_wayland` has `cap_sys_nice=ep`), and a `renderD128` check
+misses every `card0` holder. Never use `fuser -k`: it would kill the compositor or the display
+manager's X server. The harnesses read the same list through `scripts/perf/gpu_tenancy.py`
+(`sudo -n`, fails closed when it cannot read) and mark each holder idle or active from two
+fdinfo `drm-cycles-*` samples.
 
 ### Benchmark Commands
 
@@ -321,10 +329,13 @@ Gate: `v->type == GGML_TYPE_TURBO{2,3,4}_0`. Three call sites: standard KV, K-on
 
 ### Required Stack (known-good on A770)
 
-- **Compiler**: oneAPI `icpx`/`icx` 2026.0 (NOT open-source clang++ -- produces unrunnable binaries)
-- **IGC**: 2.36.3+
-- **compute-runtime**: 26.22.x
-- **level-zero-loader**: 1.28.6+
+- **Compiler**: oneAPI `icpx`/`icx` (NOT open-source clang++ -- produces unrunnable binaries):
+  2026.0 for the i915 campaigns, 2026.2.0 live on xe
+- **IGC**: 2.36.3+ for the i915 campaigns, 2.43.9 live
+- **compute-runtime**: 26.22.x for the i915 campaigns. The xe stack runs `intel-compute-runtime-git`
+  `be85a8d685` (r13063) with the read-only userptr retry patch
+- **level-zero-loader**: 1.28.6+ for the i915 campaigns, 1.34.0 live
+- "Live" above was read from the installed packages on 2026-12-20
 - **Kernel driver**: xe since 2026-09-29; i915 before that and as the fallback. Read "Kernel Driver: xe vs i915" below before trusting a number or a log line
 - **Build**: CMake + Ninja
 - **GPU**: Arc A770 16GB (acm-g10, DG2, Xe-HPG)
@@ -350,8 +361,12 @@ on 7.3-rc. So:
   (`docs/research/software-stack/patches/`), GuC 70.53.0.
 
 **Why xe.** The maintainer's reason for the move: i915 gives DG2 exactly one compute engine
-(CCS) and has no control for more. xe lists four behind a `ccs_mode` knob. **That is not in use
-yet**: `ccs_mode` reads 1 (live), so compute still runs on one engine. See "Open" below.
+(CCS) and has no control for more. **Both drivers start the same way**: by default xe also runs
+one engine, `ccs0`, that owns all four compute slices (`ccs_mode` = 1, live). xe adds a
+`ccs_mode` knob, which i915 lacks; the move gained a knob, not an engine. Mode N splits the
+slices across N engines (mode 2: two slices each, mode 4: one each) and adds none, and Intel's
+guidance (`MULTI_CCS_MODES.md`) is that a single process does best with one CCS. The case worth
+measuring is two servers sharing the card. See "Open" below.
 
 | Aspect | i915 | xe | Evidence |
 | ------ | ------ | ------ | ------ |
@@ -405,17 +420,32 @@ yet**: `ccs_mode` reads 1 (live), so compute still runs on one engine. See "Open
 
 **Switching.** Both modules carry PCI id `56a0`; the kernel command line decides:
 `i915.force_probe=!56a0 xe.force_probe=56a0` for xe, the two values swapped for i915. Every
-switch is a reboot, because the compositor holds `card0` although the card is headless. The xe
-copy-engine hook and the tune unit do nothing under i915.
+switch is a reboot, because the command line decides which driver may bind. Until the host
+changes of 2026-10-06 (#95, `pending-reboot.md`) three processes also held `card0` for the whole
+session although the card drives no output: SDDM's greeter Xorg, logind (opening it for KWin,
+with a duplicate in PID 1's fd store) and `kwin_wayland`. The xe copy-engine hook and the tune
+unit do nothing under i915.
 
 **Open:**
 
-- Multi-CCS has never been exercised. A `ccs_mode` write returns `EBUSY` while any DRM client
-  holds the card (kernel; the compositor, logind and llama-server all do). compute-runtime
-  26.35 composed only the i915 sysfs path for `ZEX_NUMBER_OF_CCS` (local, from strings in the
-  library; not re-checked on the installed build). N engines get `num_cslices / N` compute
-  slices each (kernel), so whether two half-width engines beat one full-width engine is
-  unmeasured.
+- Multi-CCS has not been measured. N engines get `num_cslices / N` compute slices each
+  (kernel), so whether two half-width engines beat one full-width engine is unknown.
+- `ccs_mode_store()` checks, in order: the parse (`kstrtou32`, `EINVAL`), the range (1, 2 or 4
+  on the A770, `EINVAL`), any open DRM client (`EBUSY`), then the same-value shortcut. So while a
+  client is open even writing the current value fails, and the `EBUSY` is logged at debug level
+  only. In-kernel clients such as fbdev do not count (kernel).
+- Who held the card: SDDM's greeter Xorg on `card0`; logind on `card0` for KWin (plus PID 1's fd
+  store); `kwin_wayland` on `card0` and `renderD128`, with `Xwayland` by a duplicate fd; and
+  `sddm-greeter` on `renderD128`. llama-server adds itself while it runs. DRM has no revoke:
+  only the holder can close its file. Since the host changes in `pending-reboot.md` (#95) the
+  desktop no longer holds the card, and with the compute services stopped a runtime write
+  succeeds (`echo 2` read back 2, then 1 again; live 2026-10-06). No workload has run in mode 2.
+- `ZEX_NUMBER_OF_CCS` cannot set the mode on xe (#92). The installed compute-runtime does have
+  the xe sysfs path (since `c7fe7dde90`, 2025-04-09), but it reads and writes `ccs_mode` as a
+  binary `uint32_t`: the text `1\n` reads as 2609, and the write fails `kstrtou32` with `EINVAL`
+  before the client check. It also needs write access to a `root:root 0644` file, and its
+  `errno == -EBUSY` / `-EACCES` tests can never match, so every failure is silent. Set the mode
+  through sysfs as root instead.
 - No i915 number exists for the production MoE placement, so the xe decode regression is
   established for the `llama-bench` default placement only.
 - The June 2026 xe failures did not reappear in the 2026-09-29 dense A/B; their cause is unknown.
