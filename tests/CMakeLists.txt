@@ -758,6 +758,20 @@ if (GGML_SYCL AND NOT GGML_SYCL_SEPARATE_BUILD)
     add_test(NAME test-sycl-status-propagation COMMAND test-sycl-status-propagation)
     set_property(TEST test-sycl-status-propagation PROPERTY LABELS sycl)
 
+    add_executable(test-sycl-graph-update-guard test-sycl-graph-update-guard.cpp)
+    target_include_directories(test-sycl-graph-update-guard PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-sycl)
+    target_link_libraries(test-sycl-graph-update-guard PRIVATE ggml ggml-sycl)
+    add_test(NAME test-sycl-graph-update-guard COMMAND test-sycl-graph-update-guard)
+    set_property(TEST test-sycl-graph-update-guard PROPERTY LABELS sycl)
+
+    add_executable(test-sycl-persistent-cache-guard test-sycl-persistent-cache-guard.cpp)
+    target_include_directories(test-sycl-persistent-cache-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
+    target_link_libraries(test-sycl-persistent-cache-guard PRIVATE ggml ggml-sycl)
+    add_test(NAME test-sycl-persistent-cache-guard COMMAND test-sycl-persistent-cache-guard)
+    set_property(TEST test-sycl-persistent-cache-guard PROPERTY LABELS sycl)
+
     # scheduler refuses an in-place op assigned to a backend that cannot reach its destination
     add_executable(test-sycl-sched-inplace-guard test-sycl-sched-inplace-guard.cpp)
     target_link_libraries(test-sycl-sched-inplace-guard PRIVATE ggml ggml-sycl)

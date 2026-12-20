@@ -95,6 +95,7 @@ def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
         "GGML_SYCL_FA_Q8_GQA_DIRECT",
         "GGML_SYCL_FA_LARGE_GRF",
         "GGML_SYCL_FA_PROFILE",
+        "GGML_SYCL_FFN_FUSION",
         "GGML_SYCL_FFN_FUSION_PROFILE",
         "GGML_SYCL_ROPE_FUSION_PROFILE",
         "GGML_SYCL_MKL_FA_DIAG",
@@ -193,7 +194,12 @@ def _runtime_package_versions() -> dict[str, Any]:
     captured = _capture_command(["pacman", "-Q"])
     wanted = {
         name + suffix
-        for name in ("intel-compute-runtime", "intel-graphics-compiler", "level-zero-loader")
+        for name in (
+            "intel-compute-runtime",
+            "intel-graphics-compiler",
+            "intel-gmmlib",
+            "level-zero-loader",
+        )
         for suffix in ("", "-git")
     }
     return {
@@ -205,11 +211,62 @@ def _runtime_package_versions() -> dict[str, Any]:
     }
 
 
+def _detect_gpu_driver(render_node: str = "/sys/class/drm/renderD128") -> str:
+    driver_link = Path(render_node) / "device" / "driver"
+    try:
+        if driver_link.is_symlink():
+            return Path(os.readlink(driver_link)).name
+        if driver_link.exists():
+            return driver_link.resolve().name
+    except OSError:
+        pass
+    return "unknown"
+
+
+def _file_content_identity(
+    path: Path,
+    full_hash_max_bytes: int = 256 * 1024 * 1024,
+    sample_chunk_bytes: int = 4 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Return content identity for a model or corpus file.
+
+    Files up to full_hash_max_bytes get a full SHA-256. Larger multi-GB files
+    get a fast deterministic size + head/mid/tail SHA-256 fingerprint so
+    provenance stays content-addressed without stalling campaign startup.
+    """
+    if not path.is_file():
+        return {"path": str(path), "exists": False, "size_bytes": 0, "sha256": None, "mode": "missing"}
+    size = path.stat().st_size
+    if size <= full_hash_max_bytes:
+        return {
+            "path": str(path),
+            "exists": True,
+            "size_bytes": size,
+            "sha256": _sha256_file(path),
+            "mode": "full_sha256",
+        }
+    digest = hashlib.sha256()
+    digest.update(f"size:{size}\n".encode("ascii"))
+    offsets = (0, max(0, (size - sample_chunk_bytes) // 2), max(0, size - sample_chunk_bytes))
+    with path.open("rb") as handle:
+        for off in offsets:
+            handle.seek(off)
+            digest.update(handle.read(sample_chunk_bytes))
+    return {
+        "path": str(path),
+        "exists": True,
+        "size_bytes": size,
+        "sha256": digest.hexdigest(),
+        "mode": "sampled_head_mid_tail_4mib",
+    }
+
+
 def collect_product_provenance(
     bin_dir: Path,
     candidate_bin_dir: Path,
     baseline_env: dict[str, str],
     candidate_env: dict[str, str] | None,
+    model_path: Path | None = None,
 ) -> dict[str, Any]:
     repo_root = Path(__file__).resolve().parents[1]
     bench_path = bin_dir / "llama-bench"
@@ -218,7 +275,7 @@ def collect_product_provenance(
     candidate_sycl_lib = candidate_bin_dir / "libggml-sycl.so"
     baseline_effective = _effective_env(baseline_env)
     candidate_effective = _effective_env(candidate_env or {})
-    return {
+    provenance: dict[str, Any] = {
         "repository_commit": _capture_command(
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"]
         ),
@@ -247,10 +304,14 @@ def collect_product_provenance(
         ),
         "sycl_ls": _capture_command(["sycl-ls"], baseline_effective),
         "kernel": _capture_command(["uname", "-a"]),
+        "driver": _detect_gpu_driver(),
         "compute_runtime": _runtime_package_versions(),
         "baseline_effective_env": _provenance_env(baseline_effective, baseline_env),
         "candidate_effective_env": _provenance_env(candidate_effective, candidate_env or {}),
     }
+    if model_path is not None:
+        provenance["model_identity"] = _file_content_identity(model_path)
+    return provenance
 
 
 def run(argv: list[str], env_extra: dict[str, str], timeout_s: int, cwd: Path | None = None) -> dict[str, Any]:
@@ -389,29 +450,119 @@ def check_sole_tenancy(node: str = DEFAULT_NODE, **probe_options: Any) -> None:
         raise SoleTenancyViolation(describe_holders(holders))
 
 
+def _journalctl_since(since: str) -> str:
+    """Convert dmesg relative --since shorthand (e.g. -1h, -30m) for journalctl."""
+    m = re.fullmatch(r"-(\d+)([smhd])", since.strip())
+    if not m:
+        return since
+    amount = int(m.group(1))
+    unit_map = {
+        "s": ("second", "seconds"),
+        "m": ("minute", "minutes"),
+        "h": ("hour", "hours"),
+        "d": ("day", "days"),
+    }
+    singular, plural = unit_map[m.group(2)]
+    return f"{amount} {singular if amount == 1 else plural} ago"
+
+
+_JOURNALCTL_UNAVAILABLE_RE = re.compile(
+    r"no journal files were found|"
+    r"not seeing messages from other users and the system|"
+    r"permission denied|"
+    r"insufficient permissions|"
+    r"access denied|"
+    r"failed to open|"
+    r"not running",
+    re.IGNORECASE,
+)
+
+
+def _journalctl_real_lines(stdout: str) -> list[str]:
+    """Return kernel log lines excluding blank lines and journalctl status headers."""
+    lines: list[str] = []
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("-- ") and line.endswith(" --"):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _journalctl_is_usable(proc: Any, runner=subprocess.run) -> tuple[bool, str]:
+    """Verify journalctl -k actually has readable kernel log coverage.
+
+    journalctl can exit 0 with 'No journal files were found.' on stderr and
+    '-- No entries --' on stdout when no journal is accessible; accepting that
+    would silently skip kernel fault gating. Reject access diagnostics on stderr
+    and, when the requested time window has no log lines, require a current-boot
+    probe (`journalctl -k -b -n 1 --no-pager`) to return at least one real entry.
+    """
+    stderr = (proc.stderr or "").strip()
+    if stderr and _JOURNALCTL_UNAVAILABLE_RE.search(stderr):
+        return False, f"journalctl: {stderr}"
+    if _journalctl_real_lines(proc.stdout or ""):
+        return True, ""
+    try:
+        probe = runner(
+            ["journalctl", "-k", "-b", "-n", "1", "--no-pager"],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+    except Exception as exc:
+        return False, f"journalctl probe failed: {exc}"
+    probe_err = (probe.stderr or "").strip()
+    if probe.returncode != 0:
+        detail = probe_err or (probe.stdout or "").strip() or f"exited {probe.returncode}"
+        return False, f"journalctl probe: {detail}"
+    if probe_err and _JOURNALCTL_UNAVAILABLE_RE.search(probe_err):
+        return False, f"journalctl probe: {probe_err}"
+    if not _journalctl_real_lines(probe.stdout or ""):
+        return False, "journalctl: no readable kernel journal entries available"
+    return True, ""
+
+
 def capture_dmesg(
     out_path: Path,
     since: str = "-1h",
     runner=subprocess.run,
 ) -> int:
-    """Capture i915/xe reset, hang, timeout, or device-loss lines."""
+    """Capture i915/xe reset, hang, timeout, or device-loss lines.
+
+    Tries dmesg, sudo -n dmesg, and journalctl -k in order, failing closed
+    (-1) if all three sources are unavailable or lack readable kernel log coverage.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        proc = runner(
-            ["dmesg", "-T", "--since", since],
-            check=False, capture_output=True, text=True, timeout=30,
-        )
-        if proc.returncode != 0:
+    commands = (
+        ["dmesg", "-T", "--since", since],
+        ["sudo", "-n", "dmesg", "-T", "--since", since],
+        ["journalctl", "-k", "--since", _journalctl_since(since), "--no-pager"],
+    )
+    proc = None
+    last_error = "unknown dmesg error"
+    for cmd in commands:
+        try:
             proc = runner(
-                ["sudo", "-n", "dmesg", "-T", "--since", since],
+                cmd,
                 check=False, capture_output=True, text=True, timeout=30,
             )
-    except Exception as exc:  # pragma: no cover
-        out_path.write_text(f"dmesg failed: {exc}\n", encoding="utf-8")
-        return -1
-    if proc.returncode != 0:
-        error = (proc.stderr or proc.stdout or "unknown dmesg error").strip()
-        out_path.write_text(f"dmesg failed: {error}\n", encoding="utf-8")
+        except Exception as exc:
+            last_error = f"{cmd[0]}: {exc}"
+            proc = None
+            continue
+        if proc.returncode == 0:
+            if cmd[0] == "journalctl":
+                usable, reason = _journalctl_is_usable(proc, runner=runner)
+                if not usable:
+                    last_error = reason
+                    proc = None
+                    continue
+            break
+        err = (proc.stderr or proc.stdout or f"{cmd[0]} exited {proc.returncode}").strip()
+        last_error = f"{cmd[0]}: {err}"
+    if proc is None or proc.returncode != 0:
+        out_path.write_text(f"dmesg failed: {last_error}\n", encoding="utf-8")
         return -1
     matches = [
         line for line in (proc.stdout or "").splitlines() if DMESG_RE.search(line)
@@ -1303,7 +1454,18 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
             "tokens_per_second": values, "stats": {arm: _sample_stats(ts) for arm, ts in values.items()},
             "paired": {arm: _paired_percent(ts, values[control]) for arm, ts in values.items() if arm != control},
         })
-    summary = {"experiment": ns.experiment, "discarded_diagnostic_rep": 0, "cells": cells}
+    summary = {
+        "experiment": ns.experiment,
+        "discarded_diagnostic_rep": 0,
+        "provenance": {
+            "repository_commit": head,
+            "driver": driver,
+            "model": str(model),
+            "model_sha256": provenance.get("model_sha256") or provenance.get("model_identity", {}).get("sha256"),
+            "sha256": provenance.get("sha256", {}),
+        },
+        "cells": cells,
+    }
     (out / "compare.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {out / 'compare.json'}")
     return 0
@@ -1393,7 +1555,7 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
         print("unable to capture pre-run dmesg; campaign is not gateable", file=sys.stderr)
         return 1
     provenance = collect_product_provenance(
-        bin_dir, candidate_bin_dir, baseline_env, candidate_env
+        bin_dir, candidate_bin_dir, baseline_env, candidate_env, model_path=model
     )
     (out_dir / "provenance.json").write_text(json.dumps(provenance, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 

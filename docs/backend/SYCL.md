@@ -1337,12 +1337,26 @@ Defaults and workarounds:
 - The process crashes with `SYCL_CACHE_PERSISTENT=1`.
 
   Retry with `SYCL_CACHE_PERSISTENT=0` before changing any cache files. The persistent
-  cache can shorten JIT startup by reusing compiled kernels.
+  cache can shorten JIT startup by reusing compiled kernels, but unpatched Intel oneAPI
+  SYCL runtimes through `2026.2.0` (`2026.2.0.20261001`, `libsycl.so.9.0.0`) hit an
+  upstream `libsycl` crash (`intel/llvm#22853`, fixed upstream in `intel/llvm#23200`):
+  `PersistentDeviceCodeCache::getItemFromDisc()` / `putItemToDisc()` calls
+  `getSortedImages()`, which dereferences `Bin->EntriesBegin[0]` without checking
+  `EntriesBegin == EntriesEnd`.
 
-  On an A770 with xe and oneAPI 2026.2, a grouped BF16 `MUL_MAT_ID` test crashed in
-  `libsycl` while looking up a device image (`PersistentDeviceCodeCache::getItemFromDisc`).
-  A standalone SYCL kernel converting F32 to BF16 also crashed with persistence enabled.
-  Both passed with persistence disabled. See also the
+  Any SYCL build that uses `sycl::ext::oneapi::bfloat16` links Intel's BF16 devicelib
+  SPIR-V images carrying zero kernel offload entries (`__sycl_offload_entries_arr` size
+  0, regardless of `-fsycl-device-code-split=per_kernel` or `=off`), so launching any
+  BF16-dependent kernel (such as grouped BF16 `MUL_MAT_ID` or F32-to-BF16 conversion)
+  triggers a deterministic `SIGSEGV` (`rc=139`) even on a fresh empty cache directory.
+  The bug is in `libsycl`, not specific to the `xe` kernel driver or DG2.
+
+  `ggml-sycl` automatically detects affected oneAPI runtimes (`<= 2026.2.0`, checking
+  the loaded `libsycl.so` path first and falling back to `__INTEL_LLVM_COMPILER`) and
+  forces `SYCL_CACHE_PERSISTENT=0` at library load with a warning, leaving patched
+  toolkits (`>= 2026.3.0` or newer open-source `intel/llvm`) untouched. Set
+  `GGML_SYCL_PERSISTENT_CACHE_GUARD=0` to opt out and test `SYCL_CACHE_PERSISTENT=1`
+  explicitly. See also the
   [earlier server warmup report](../research/speculative/sycl-a770-spec-checkpoint-on-device-ab-2026-10-04.md#related-findings-from-the-same-session).
 
 - How to use iGPU and dGPU in same time?

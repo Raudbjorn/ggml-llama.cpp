@@ -490,6 +490,7 @@ struct ggml_sycl_grouped_gemm_tile {
 };
 
 #ifdef GGML_SYCL_GRAPH
+#include "graph-topology.hpp"
 struct ggml_sycl_graph {
     // Only the fields that affect what got recorded: comparing the raw ggml_tensor (its
     // struct padding and the tail of its fixed-size name buffer are never fully initialized)
@@ -509,6 +510,7 @@ struct ggml_sycl_graph {
     };
 
     std::unique_ptr<syclexp::command_graph<syclexp::graph_state::executable>> exec_graph = nullptr;
+    ggml_sycl_graph_topology     exec_graph_topology;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
     uint64_t uid             = 0;
