@@ -241,10 +241,11 @@ enum ggml_sycl_dev2dev_memcpy_mode {
 
 static_assert(sizeof(sycl::half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
-static void crash() {
-  int* ptr = NULL;
-  *ptr = 0;
-}
+// Guardrail A: per-device latch set once UR_RESULT_ERROR_DEVICE_LOST /
+// UR_RESULT_ERROR_DEVICE_REQUIRES_RESET is observed so subsequent teardown
+// wait() / free() calls do not block or abort on a wedged device.
+bool ggml_sycl_device_is_lost(int device);
+void ggml_sycl_device_mark_lost(int device, bool lost);
 
 [[noreturn]] static void ggml_sycl_error(
     const char* stmt,
@@ -318,8 +319,7 @@ static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
 [[noreturn]] static inline void bad_arch(const sycl::stream& stream_ct1) {
   stream_ct1 << "ERROR: ggml-sycl was compiled without support for the "
                 "current GPU architecture.\n";
-  // __trap();
-  std::exit(1);
+  GGML_ABORT("ggml-sycl: unsupported GPU architecture");
 
   (void)bad_arch; // suppress unused function warning
 }
@@ -334,25 +334,19 @@ inline int ggml_sycl_get_device() {
     return get_current_device_id();
 }
 
-inline dpct::err0 ggml_sycl_set_device(const int device) try {
+inline dpct::err0 ggml_sycl_set_device(const int device) {
   if (device == g_sycl_current_device_id) {
     return 0;
   }
-  const dpct::err0 err = CHECK_TRY_ERROR(dpct::select_device(device));
-  if (err == dpct::success) {
-    g_sycl_current_device_id = device;
-  }
-  return err;
-} catch (sycl::exception const& exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  crash();
-  std::exit(1);
+  dpct::select_device(device);
+  g_sycl_current_device_id = device;
+  return 0;
 }
 
 //////////////////////
 struct optimize_feature {
     bool reorder=false;
+    bool reorder_corrupted=false;
     bool onednn_optimized_gemm=false;
 };
 

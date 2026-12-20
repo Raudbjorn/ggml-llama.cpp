@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/collect-sbom.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "collect-sbom.py"
+SPEC = importlib.util.spec_from_file_location("collect_sbom", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+SBOM = importlib.util.module_from_spec(SPEC)
+sys.modules["collect_sbom"] = SBOM
+SPEC.loader.exec_module(SBOM)
+
+
+class CollectSbomTest(unittest.TestCase):
+    def test_filter_runtime_env_allowlist_and_secret_scrubbing(self) -> None:
+        raw = {
+            "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+            "GGML_SYCL_ENABLE_GRAPH": "1",
+            "TURBO_MOE_V_FLOOR": "1",
+            "MKL_VERBOSE": "0",
+            "DNNL_VERBOSE": "0",
+            "ZES_ENABLE_SYSMAN": "0",
+            "NEOReadDebugKeys": "1",
+            "CL_JDK": "/usr/lib/jvm/jre-jetbrains",
+            "HOME": "/home/alice",
+            "PATH": "/usr/bin",
+            "HF_TOKEN": "hf_secret",
+            "LLAMA_API_KEY": "sk-secret",
+            "GGML_AUTH_TOKEN": "tok",
+            "ONEAPI_SECRET_VALUE": "nope",
+        }
+        got = SBOM.filter_runtime_env(raw)
+        self.assertEqual(
+            got,
+            {
+                "DNNL_VERBOSE": "0",
+                "GGML_SYCL_ENABLE_GRAPH": "1",
+                "MKL_VERBOSE": "0",
+                "NEOReadDebugKeys": "1",
+                "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+                "TURBO_MOE_V_FLOOR": "1",
+                "ZES_ENABLE_SYSMAN": "0",
+            },
+        )
+
+    def test_filter_cmdline_drops_unrelated_tokens(self) -> None:
+        raw = (
+            "root=UUID=1234-5678 zfs=zroot/ROOT/arch quiet splash "
+            "i915.force_probe=!56a0 xe.force_probe=56a0 amd_iommu=on "
+            "iommu=pt mitigations=off preempt=full"
+        )
+        self.assertEqual(
+            SBOM.filter_cmdline(raw),
+            [
+                "i915.force_probe=!56a0",
+                "xe.force_probe=56a0",
+                "amd_iommu=on",
+                "iommu=pt",
+                "mitigations=off",
+                "preempt=full",
+            ],
+        )
+
+    def test_categorize_library(self) -> None:
+        cases = {
+            "/usr/lib/libigdgmm.so.12": "gmmlib",
+            "/usr/lib/libigc.so.2": "igc_spirv",
+            "/usr/lib/libigdfcl.so.2": "igc_spirv",
+            "/usr/lib/libopencl-clang.so.22.1": "igc_spirv",
+            "/usr/lib/libze_intel_gpu.so.1": "compute_runtime",
+            "/usr/lib/libze_loader.so.1": "level_zero",
+            "/usr/lib/libze_tracing_layer.so.1": "level_zero",
+            "/opt/intel/oneapi/mkl/2026.2/lib/libmkl_sycl_blas.so.6": "oneapi_math",
+            "/opt/intel/oneapi/dnnl/2026.1/lib/libdnnl.so.3": "oneapi_math",
+            "/opt/intel/oneapi/compiler/2026.2/lib/libsycl.so.9": "sycl_compiler",
+            "/opt/intel/oneapi/compiler/2026.2/lib/libur_adapter_level_zero.so.0": "sycl_compiler",
+            "/opt/intel/oneapi/tbb/2023.2/lib/libtbb.so.12": "oneapi_runtime",
+            "/opt/intel/oneapi/umf/1.2/lib/libumf.so.1": "oneapi_runtime",
+            "/tmp/build/bin/libggml-sycl.so.1": "project",
+            "/usr/lib/libc.so.6": "system_core",
+        }
+        for path, expected in cases.items():
+            self.assertEqual(SBOM.categorize_library(path), expected, path)
+
+    def test_gpu_firmware_and_fault_parsing(self) -> None:
+        sample = "\n".join([
+            "Dec 19 01:42:57 host kernel: xe 0000:03:00.0: [drm] Found dg2/g10 (device ID 56a0) discrete display version 13.00 stepping C0",
+            "Dec 19 01:42:57 host kernel: xe 0000:03:00.0: [drm] Finished loading DMC firmware i915/dg2_dmc_ver2_08.bin (v2.8)",
+            "Dec 19 01:42:57 host kernel: xe 0000:03:00.0: [drm] Tile0: GT0: Using GuC firmware from i915/dg2_guc_70.bin version 70.83.0",
+            "Dec 19 20:04:45 host kernel: xe 0000:03:00.0: [drm] Tile0: GT0: Engine memory CAT error: class=ccs, logical_mask: 0x1, guc_id=2",
+            "Dec 19 20:05:00 host kernel: xe 0000:03:00.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs",
+            "Dec 19 20:06:00 host kernel: Fence expiration time out i915-0000:03:00.0:llama-bench",
+            "Dec 19 20:07:00 host kernel: xe 0000:03:00.0: [drm] Timedout job: seqno=42",
+        ])
+        fw = SBOM.parse_gpu_firmware_from_logs(sample)
+        self.assertEqual(fw["stepping"]["stepping"], "C0")
+        self.assertEqual(fw["guc"]["version"], "70.83.0")
+        self.assertEqual(fw["dmc"]["version"], "v2.8")
+
+        faults = SBOM.count_gpu_fault_lines(sample)
+        self.assertEqual(len(faults), 4)
+        self.assertFalse(any("Using GuC firmware" in ln for ln in faults))
+
+    def test_kmsg_lines_since_handles_wrap(self) -> None:
+        before = ["a", "b", "c", "d"]
+        after = ["c", "d", "e", "f"]
+        self.assertEqual(SBOM.kmsg_lines_since(before, after), ["e", "f"])
+        self.assertEqual(SBOM.kmsg_lines_since(before, before), [])
+
+    def test_parse_cmake_cache_and_header_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mkl_h = root / "mkl_version.h"
+            mkl_h.write_text(
+                "#define __INTEL_MKL__ 2026\n"
+                "#define __INTEL_MKL_MINOR__ 0\n"
+                "#define __INTEL_MKL_UPDATE__ 2\n"
+                "#define __INTEL_MKL_BUILD_DATE 20260915\n",
+                encoding="utf-8",
+            )
+            dnnl_inc = root / "dnnl" / "include" / "oneapi" / "dnnl"
+            dnnl_inc.mkdir(parents=True)
+            (dnnl_inc / "dnnl_version.h").write_text(
+                "#define DNNL_VERSION_MAJOR 3\n"
+                "#define DNNL_VERSION_MINOR 13\n"
+                "#define DNNL_VERSION_PATCH 2\n",
+                encoding="utf-8",
+            )
+            dnnl_lib = root / "dnnl" / "lib" / "libdnnl.so.3.13"
+            dnnl_lib.parent.mkdir(parents=True)
+            dnnl_lib.write_bytes(b"")
+
+            cache = root / "CMakeCache.txt"
+            cache.write_text(
+                f"CMAKE_BUILD_TYPE:STRING=Release\n"
+                f"GGML_SYCL:BOOL=ON\n"
+                f"GGML_SYCL-ADVANCED:INTERNAL=1\n"
+                f"MKL_VERSION_H:FILEPATH={mkl_h}\n"
+                f"LEVEL_ZERO_VERSION:INTERNAL=1.34.0\n",
+                encoding="utf-8",
+            )
+            parsed = SBOM.parse_cmake_cache(cache)
+            self.assertEqual(parsed["CMAKE_BUILD_TYPE"], "Release")
+            self.assertEqual(parsed["GGML_SYCL"], "ON")
+            self.assertNotIn("GGML_SYCL-ADVANCED", parsed)
+
+            hv = SBOM.parse_header_versions(parsed, [str(dnnl_lib)])
+            self.assertEqual(hv["mkl_header"], "2026.0.2 (build 20260915)")
+            self.assertEqual(hv["dnnl_header"], "3.13.2")
+
+    def test_diff_sboms_flags_critical_driver_and_gmmlib_changes(self) -> None:
+        base = {
+            "sbom_fingerprint": "aaaa1111bbbb2222",
+            "source": {"commit": "1111111", "dirty": False},
+            "compile": {"build_mode": "JIT", "sycl_device_arch": "", "build_type": "Release", "sycl_xmx_gather_effective": "JIT"},
+            "toolchain": {"tools": {"cxx_compiler": {"version": "icpx 2026.2.0"}}},
+            "driver_and_hardware": {
+                "kernel_release": "7.3.0-rc5",
+                "firmware": {"guc": {"version": "70.83.0", "sha256": "abc"}},
+                "gpus": [{"bdf": "0000:03:00.0", "driver": "i915", "sysfs": {"tile0/gt0/ccs_mode": "1"}}],
+            },
+            "runtime_libraries": [
+                {"name": "libigdgmm.so.12", "realpath": "/usr/lib/libigdgmm.so.12.10.0", "category": "gmmlib", "package": "intel-gmmlib 22.10.1", "sha256": "111111111111"},
+            ],
+            "artifacts": {"llama-bench": {"sha256": "aaaaaaaaaaaa"}},
+            "runtime_env": {"GGML_SYCL_ENABLE_GRAPH": "0"},
+        }
+        cand = json.loads(json.dumps(base))
+        cand["sbom_fingerprint"] = "cccc3333dddd4444"
+        cand["driver_and_hardware"]["gpus"][0]["driver"] = "xe"
+        cand["runtime_libraries"][0]["sha256"] = "222222222222"
+        cand["runtime_libraries"][0]["package"] = "intel-gmmlib-git 22.10.2"
+        cand["runtime_env"]["GGML_SYCL_ENABLE_GRAPH"] = "1"
+
+        diff = SBOM.diff_sboms(base, cand)
+        self.assertFalse(diff["identical_fingerprint"])
+        self.assertEqual(diff["critical_count"], 2)
+        keys = {(c["severity"], c["section"], c["key"]) for c in diff["changes"]}
+        self.assertIn(("CRITICAL", "gpu", "0000:03:00.0.driver"), keys)
+        self.assertIn(("CRITICAL", "runtime_library", "libigdgmm.so.12"), keys)
+        self.assertIn(("WARN", "runtime_env", "GGML_SYCL_ENABLE_GRAPH"), keys)
+
+        md = SBOM.render_diff_markdown(diff)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+        self.assertIn("CRITICAL", md)
+
+    def test_render_markdown_stale_build_warning_and_home_redaction(self) -> None:
+        sbom = {
+            "sbom_fingerprint": "0123456789abcdef",
+            "collected_at_utc": "2026-12-20T00:00:00Z",
+            "source": {"commit": "bbbbbbbbbbbb", "commit_short": "bbbbbbbbbbbb", "branch": "main", "dirty": False, "repo_root": "/home/alice/repo"},
+            "compile": {
+                "build_type": "Release",
+                "build_mode": "JIT",
+                "sycl_device_arch": "",
+                "sycl_xmx_gather_effective": "JIT",
+                "build_metadata_source_sha": "aaaaaaaaaaaa",
+                "cmake_snapshot": {},
+                "header_versions": {"mkl_header": "2026.0.2"},
+                "cmake_options": {"LEVEL_ZERO_VERSION": "1.34.0"},
+            },
+            "toolchain": {"tools": {}},
+            "driver_and_hardware": {
+                "os": "Arch Linux",
+                "kernel_release": "7.3.0-rc5",
+                "gpus": [{
+                    "bdf": "0000:03:00.0",
+                    "vendor": "0x8086",
+                    "device": "0x56a0",
+                    "driver": "xe",
+                    "pcie": {"current_link_speed": "2.5 GT/s", "current_link_width": "1", "max_link_speed": "16.0 GT/s", "max_link_width": "16"},
+                    "sysfs": {"tile0/gt0/ccs_mode": "1", "tile0/gt0/num_cslices": "4"},
+                }],
+                "firmware": {},
+                "render_node": {"node": "/dev/dri/renderD128", "exists": True, "sole_tenant": True, "holder_count": 0},
+                "host": {"cpu_model": "Ryzen", "physical_cores": 12, "logical_cores": 24, "cpu0_l3_cache": "98304K", "scaling_governor": "powersave", "ram_total_mib": 60000.0},
+                "kernel_gpu_fault_count_this_boot": 0,
+            },
+            "runtime_probe": {"devices_stdout": "Available devices:\n  SYCL0: Arc A770"},
+            "runtime_libraries": [],
+            "artifacts": {},
+            "packages": {"intel-gmmlib-git": "22.10.2"},
+            "runtime_env": {"OCL_ICD_VENDORS": "/home/alice/.local/vendors"},
+            "inputs": [],
+        }
+        redacted = SBOM.redact_home_paths(sbom, home_dir="/home/alice")
+        self.assertEqual(redacted["runtime_env"]["OCL_ICD_VENDORS"], "$HOME/.local/vendors")
+        self.assertEqual(redacted["source"]["repo_root"], "$HOME/repo")
+
+        md = SBOM.render_markdown(redacted)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+        self.assertIn("WARNING (Stale Build)", md)
+        self.assertIn("max 16.0 GT/s x16", md)
+        self.assertIn("intel-gmmlib-git", md)
+
+    def test_cli_diff_fail_on_diff_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "a.json"
+            p2 = Path(td) / "b.json"
+            doc = {
+                "sbom_fingerprint": "1",
+                "source": {"commit": "aaa", "dirty": False},
+                "compile": {"build_mode": "JIT"},
+                "toolchain": {"tools": {}},
+                "driver_and_hardware": {"kernel_release": "7.3", "firmware": {}, "gpus": [{"bdf": "0000:03:00.0", "driver": "xe", "sysfs": {}}]},
+                "runtime_libraries": [],
+                "artifacts": {},
+                "runtime_env": {},
+            }
+            p1.write_text(json.dumps(doc), encoding="utf-8")
+            p2.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(SBOM.main(["--diff", str(p1), str(p2), "--fail-on-diff", "-o", str(Path(td) / "out.md")]), 0)
+
+            doc["driver_and_hardware"]["gpus"][0]["driver"] = "i915"
+            p2.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(SBOM.main(["--diff", str(p1), str(p2), "--fail-on-diff", "-o", str(Path(td) / "out2.md")]), 2)
+
+    def test_effective_compile_options_in_fingerprint_and_diff(self) -> None:
+        base = {
+            "source": {"commit": "111", "dirty": False},
+            "compile": {
+                "build_mode": "JIT",
+                "sycl_device_arch": "",
+                "build_type": "Release",
+                "sycl_xmx_gather_effective": "JIT",
+                "cmake_options": {"GGML_SYCL_F16": "OFF"},
+                "cmake_snapshot": {"sycl": {"f16": "OFF"}, "compilers": {"cxx_flags": "-O3"}},
+            },
+            "toolchain": {"tools": {"cxx_compiler": {"version": "icpx 2026.2.0"}}},
+            "driver_and_hardware": {"kernel_release": "7.3", "firmware": {}, "gpus": []},
+            "runtime_libraries": [],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand = json.loads(json.dumps(base))
+        cand["compile"]["cmake_options"]["GGML_SYCL_F16"] = "ON"
+        cand["compile"]["cmake_snapshot"]["sycl"]["f16"] = "ON"
+
+        fp_a = SBOM.compute_stack_fingerprint(base)
+        fp_b = SBOM.compute_stack_fingerprint(cand)
+        self.assertNotEqual(fp_a, fp_b)
+
+        base["sbom_fingerprint"] = fp_a
+        cand["sbom_fingerprint"] = fp_b
+        diff = SBOM.diff_sboms(base, cand)
+        self.assertFalse(diff["identical_fingerprint"])
+        self.assertEqual(diff["critical_count"], 1)
+        self.assertIn(
+            ("CRITICAL", "compile_option", "GGML_SYCL_F16"),
+            {(c["severity"], c["section"], c["key"]) for c in diff["changes"]},
+        )
+
+    def test_dpkg_query_preserves_multiarch_package_versions(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_lib = str(Path(td) / "libc.so.6")
+            Path(fake_lib).write_bytes(b"")
+
+            def fake_which(name: str) -> str | None:
+                return "/usr/bin/dpkg-query" if name == "dpkg-query" else None
+
+            def fake_run_cmd(cmd: list[str], timeout_s: int = 30) -> dict[str, object]:
+                if "-S" in cmd:
+                    return {"ok": True, "stdout": f"libc6:amd64: {fake_lib}\n", "stderr": "", "returncode": 0}
+                return {"ok": True, "stdout": "libc6:amd64\tlibc6\t2.39-0ubuntu8.7\n", "stderr": "", "returncode": 0}
+
+            with mock.patch.object(SBOM.shutil, "which", side_effect=fake_which), \
+                 mock.patch.object(SBOM, "_run_cmd", side_effect=fake_run_cmd):
+                owners = SBOM.lookup_package_owners([fake_lib])
+            self.assertEqual(owners[fake_lib], "libc6:amd64 2.39-0ubuntu8.7")
+
+    def test_wrapper_mode_honors_output_and_rejects_both_with_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "wrapped.json"
+            rc = SBOM.main([
+                "--no-runtime-probe",
+                "--format", "json",
+                "--output", str(out_json),
+                "--",
+                sys.executable, "-c", "print('hello')",
+            ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_json.is_file())
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["command"]["returncode"], 0)
+
+            rc_bad = SBOM.main([
+                "--no-runtime-probe",
+                "--format", "both",
+                "--output", str(Path(td) / "bad.out"),
+                "--",
+                sys.executable, "-c", "print('should-not-run')",
+            ])
+            self.assertEqual(rc_bad, 2)
+
+    def test_tenancy_uses_drm_clients_and_fails_closed_to_unknown(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_node = str(Path(td) / "renderD128")
+            Path(fake_node).write_bytes(b"")
+
+            class FakeMod:
+                def probe_holders(self, node: str, sample_activity: bool = False):
+                    raise RuntimeError("sudo -n failed")
+
+                def describe_holders(self, clients):
+                    return []
+
+            with mock.patch.object(SBOM, "_load_gpu_tenancy_module", return_value=FakeMod()):
+                rn = SBOM.check_render_node_tenancy(fake_node)
+            self.assertTrue(rn["exists"])
+            self.assertIsNone(rn["sole_tenant"])
+            self.assertIn("sudo -n failed", rn["probe_error"])
+
+            class IdleMod:
+                def probe_holders(self, node: str, sample_activity: bool = False):
+                    return []
+
+                def describe_holders(self, clients):
+                    return []
+
+            with mock.patch.object(SBOM, "_load_gpu_tenancy_module", return_value=IdleMod()):
+                rn_idle = SBOM.check_render_node_tenancy(fake_node)
+            self.assertTrue(rn_idle["sole_tenant"])
+            self.assertEqual(rn_idle["holder_count"], 0)
+
+    def test_redact_home_boundary_and_null_json_fields(self) -> None:
+        redacted = SBOM.redact_home_paths(
+            {"a": "/home/alice/repo", "b": "/home/alice_bob/repo", "c": "/home/alice"},
+            home_dir="/home/alice",
+        )
+        self.assertEqual(redacted["a"], "$HOME/repo")
+        self.assertEqual(redacted["b"], "/home/alice_bob/repo")
+        self.assertEqual(redacted["c"], "$HOME")
+
+        null_sbom = {
+            "source": None,
+            "compile": {"cmake_snapshot": None},
+            "toolchain": {"tools": None},
+            "driver_and_hardware": {"firmware": None, "gpus": [{"bdf": "0000:03:00.0", "sysfs": None}], "render_node": {"exists": True, "node": "/dev/dri/renderD128", "sole_tenant": None}},
+            "runtime_libraries": [],
+            "runtime_env": None,
+        }
+        fp = SBOM.compute_stack_fingerprint(null_sbom)
+        self.assertEqual(len(fp), 16)
+        diff = SBOM.diff_sboms(null_sbom, null_sbom)
+        self.assertEqual(diff["critical_count"], 0)
+        md = SBOM.render_markdown(null_sbom)
+        self.assertIn("unknown (DRM client list unreadable)", md)
+
+    def test_duplicate_soname_config_flags_and_wrapper_destination_required(self) -> None:
+        base = {
+            "source": {"commit": "111", "dirty": False},
+            "compile": {
+                "build_mode": "JIT",
+                "build_type": "Release",
+                "cmake_options": {"CMAKE_CXX_FLAGS_RELEASE": "-O3"},
+            },
+            "toolchain": {"tools": {}},
+            "driver_and_hardware": {"kernel_release": "7.3", "firmware": {}, "gpus": []},
+            "runtime_libraries": [
+                {"name": "libze_loader.so.1", "realpath": "/opt/stack/libze_loader.so.1", "category": "level_zero", "package": "custom", "sha256": "111111111111"},
+                {"name": "libze_loader.so.1", "realpath": "/usr/lib/libze_loader.so.1", "category": "level_zero", "package": "sys", "sha256": "222222222222"},
+            ],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand = json.loads(json.dumps(base))
+        cand["compile"]["cmake_options"]["CMAKE_CXX_FLAGS_RELEASE"] = "-O3 -ffast-math"
+        cand["runtime_libraries"][0]["sha256"] = "333333333333"
+        diff = SBOM.diff_sboms(base, cand)
+        keys = {(c["severity"], c["section"], c["key"]) for c in diff["changes"]}
+        self.assertIn(("CRITICAL", "compile_option", "CMAKE_CXX_FLAGS_CONFIG"), keys)
+        self.assertIn(("CRITICAL", "runtime_library", "libze_loader.so.1 [/opt/stack/libze_loader.so.1]"), keys)
+
+        rc_missing_dest = SBOM.main(["--no-runtime-probe", "--", sys.executable, "-c", "print('nope')"])
+        self.assertEqual(rc_missing_dest, 2)
+
+        # GPU hardware device ID change at same PCI BDF must be CRITICAL
+        base_gpu = {
+            "source": {"commit": "1", "dirty": False},
+            "compile": {},
+            "toolchain": {"tools": {}},
+            "driver_and_hardware": {
+                "kernel_release": "7.3",
+                "firmware": {},
+                "gpus": [{"bdf": "0000:03:00.0", "vendor": "0x8086", "device": "0x56a0", "driver": "xe", "sysfs": {}}],
+            },
+            "runtime_libraries": [],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand_gpu = json.loads(json.dumps(base_gpu))
+        cand_gpu["driver_and_hardware"]["gpus"][0]["device"] = "0x56a1"
+        gpu_diff = SBOM.diff_sboms(base_gpu, cand_gpu)
+        self.assertGreaterEqual(gpu_diff["critical_count"], 1)
+        self.assertIn(("CRITICAL", "gpu", "0000:03:00.0.device"), {(c["severity"], c["section"], c["key"]) for c in gpu_diff["changes"]})
+
+        # Missing wrapped command returns 127 cleanly instead of crashing
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "missing_cmd.json"
+            rc_127 = SBOM.main(["--no-runtime-probe", "--format", "json", "--output", str(out_json), "--", "nonexistent_cmd_xyz_12345"])
+            self.assertEqual(rc_127, 127)
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["command"]["returncode"], 127)
+
+
+if __name__ == "__main__":
+    unittest.main()

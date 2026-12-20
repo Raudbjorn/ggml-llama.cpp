@@ -431,6 +431,10 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if (Python3_Interpreter_FOUND)
     llama_test_cmd(${Python3_EXECUTABLE} NAME test-spec-distribution-oracle LABEL python
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} ARGS -m unittest scripts.test_spec_distribution_oracle)
+    if (EXISTS "${PROJECT_SOURCE_DIR}/scripts/test_collect_sbom.py")
+        llama_test_cmd(${Python3_EXECUTABLE} NAME test-collect-sbom LABEL python
+            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} ARGS -m unittest scripts.test_collect_sbom)
+    endif()
 endif()
 
 # Synthetic checks always run; absent GPU traces are explicitly skipped.

@@ -471,11 +471,9 @@ static void * sycl_moe_session_create(void * const * backends, int n_backends,
         // least lets the session engage instead of staying permanently
         // dormant while fit believes a cache is available.
         if (supplied_config && config.budget_mb == 0) {
-            // sycl_get_mem_info() rather than ggml_backend_sycl_get_device_memory():
-            // the public wrapper GGML_ABORTs when the query fails and
-            // std::exit()s on a SYCL exception, neither of which the outer
-            // catch below can intercept. An optional cache must decline, not
-            // take model startup down with it.
+            // sycl_get_mem_info() directly returns false on query failure so an
+            // optional cache can cleanly decline instead of taking model startup
+            // down with it.
             size_t free_bytes = 0, total_bytes = 0;
             bool mem_ok = false;
             try {

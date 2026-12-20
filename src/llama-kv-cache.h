@@ -26,11 +26,30 @@ struct llama_context;
 // type; the two must never diverge or the caller ends up validating (or
 // sizing) for a type the cache doesn't use.
 // Return type_k unchanged for non-turbo K, MLA, or DeepSeek4. Otherwise return
-// Q8_0 for symmetric K/V on Qwen-family models or a layer-0 GQA ratio >= 6, unless
-// TURBO_AUTO_ASYMMETRIC starts with '0'. Layer-adaptive overrides are applied separately.
+// Q8_0 for symmetric K/V on Qwen-family models or a max KV-bearing-layer GQA
+// ratio >= 6, unless TURBO_AUTO_ASYMMETRIC starts with '0'. Layer-adaptive
+// overrides are applied separately.
 ggml_type llama_kv_cache_resolve_stream_type_k(
         const llama_model & model, const llama_hparams & hparams,
         ggml_type type_k, ggml_type type_v);
+
+// MoE 4-bit V floor (B4): Mixture-of-Experts models (n_expert > 0) degrade
+// severely under 2-bit/3-bit turbo V caches. Return type_v unchanged for MLA,
+// DeepSeek4, non-MoE, non-turbo2/3 V, or when TURBO_MOE_V_FLOOR starts with '0'.
+// Otherwise upgrade TURBO2_0/TURBO3_0 V to TURBO4_0.
+// Ordering invariant: call llama_kv_cache_resolve_stream_type_k() with the
+// requested type_v first, then resolve V, then compute layer-adaptive mode.
+ggml_type llama_kv_cache_resolve_stream_type_v(
+        const llama_model & model, const llama_hparams & hparams,
+        ggml_type type_v);
+
+// Pure helper for B4 MoE 4-bit V floor (env_val is raw TURBO_MOE_V_FLOOR or nullptr).
+ggml_type llama_kv_cache_apply_moe_v_floor(
+        uint32_t n_expert, ggml_type type_v, const char * env_val);
+
+// Scans all KV-bearing layers (skipping recurrent/non-KV layers on hybrid SSM/GDN
+// models) and returns the maximum n_head(il) / n_head_kv(il) ratio (>= 1).
+uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams);
 
 // Layer-adaptive per-layer KV precision override (TURBO_LAYER_ADAPTIVE env
 // var - see llama-kv-cache.cpp for the mode legend). Exposed, like the

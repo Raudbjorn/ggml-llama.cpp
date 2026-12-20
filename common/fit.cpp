@@ -306,6 +306,32 @@ static common_moe_cache_fit_result common_moe_cache_evaluate_fit(
             config.min_devices, config.minimum_slab_bytes);
 }
 
+size_t common_moe_cache_fit_derived_budget_mib(const common_moe_cache_fit_result & fit_res) {
+    constexpr size_t MiB_bytes = 1024u * 1024u;
+    if (!fit_res.feasible || fit_res.devices.empty()) {
+        return 0;
+    }
+    size_t min_bytes = SIZE_MAX;
+    for (const common_moe_cache_fit_device & device : fit_res.devices) {
+        // A single scalar budget_mib applies uniformly at runtime (and SYCL targets device 0).
+        // If any candidate device is below the pool floor, skip automatic scalar budget
+        // propagation rather than emitting a too-small cap or over-budgeting that device.
+        if (device.cache_bytes < fit_res.minimum_device_bytes) {
+            return 0;
+        }
+        min_bytes = std::min(min_bytes, device.cache_bytes);
+    }
+    if (min_bytes == SIZE_MAX || min_bytes < MiB_bytes) {
+        return 0;
+    }
+    const size_t floored_mib = min_bytes / MiB_bytes;
+    // Never propagate a MiB-floored budget that drops below the minimum complete pool requirement.
+    if (floored_mib * MiB_bytes < fit_res.minimum_device_bytes) {
+        return 0;
+    }
+    return floored_mib;
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -1433,6 +1459,37 @@ static void common_params_fit_impl(
         }
     }
 
+    auto apply_fit_budget = [&](const common_moe_cache_fit_result & fit_res) {
+        if (!moe_cache || moe_cache->budget_mib != 0) {
+            return;
+        }
+        const size_t derived_mib = common_moe_cache_fit_derived_budget_mib(fit_res);
+        if (derived_mib == 0) {
+            return;
+        }
+        // Only promote an automatically derived budget when every device reporting an
+        // explicit memory-query status has measured free memory (not TOTAL_AS_FREE).
+        for (ggml_backend_dev_t dev : devs) {
+            if (!dev) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            auto query = reg ? reinterpret_cast<ggml_backend_dev_memory_status_t>(
+                    ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_memory_status")) : nullptr;
+            if (!query) {
+                continue;
+            }
+            size_t probe_free = 0, probe_total = 0;
+            const enum ggml_backend_memory_status st = query(dev, &probe_free, &probe_total);
+            if (st == GGML_BACKEND_MEMORY_TOTAL_AS_FREE || st == GGML_BACKEND_MEMORY_FAILURE) {
+                LOG_WRN("%s: skipping derived MoE cache budget propagation because %s reports unmeasured free memory (status=%d)\n",
+                        __func__, ggml_backend_dev_name(dev), (int) st);
+                return;
+            }
+        }
+        moe_cache->budget_mib = derived_mib;
+    };
+
     if (moe_cache && moe_cache->mode != COMMON_MOE_CACHE_MODE_OFF) {
         if (!stock_spills_experts) {
             LOG_INF("%s: MoE cache fit kept stock placement because all routed expert weights fit in VRAM\n", __func__);
@@ -1447,6 +1504,7 @@ static void common_params_fit_impl(
                     moe_cache, moe_tensors, devs, stock_memory, margins);
             if (soft_fit.feasible) {
                 moe_cache->fit_selected = true;
+                apply_fit_budget(soft_fit);
 
                 const double coverage = soft_fit.expert_bytes > 0
                     ? 100.0 * (double)std::min(soft_fit.cache_bytes, soft_fit.expert_bytes) /
@@ -1560,6 +1618,7 @@ static void common_params_fit_impl(
                     }
                     tensor_buft_overrides[n_overrides] = {nullptr, nullptr};
                     moe_cache->fit_selected = true;
+                    apply_fit_budget(best_cache_fit);
 
                     const int n_kept = total_layers - best_n_evict;
                     const double coverage = best_cache_fit.expert_bytes > 0
@@ -1596,6 +1655,7 @@ static void common_params_fit_impl(
             if (cache_fit.feasible) {
                 set_cache_layer_split(cache_layers, *mparams, tensor_split, tensor_buft_overrides);
                 moe_cache->fit_selected = true;
+                apply_fit_budget(cache_fit);
 
                 const double coverage = cache_fit.expert_bytes > 0
                     ? 100.0 * (double)std::min(cache_fit.cache_bytes, cache_fit.expert_bytes) /

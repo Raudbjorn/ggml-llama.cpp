@@ -185,6 +185,40 @@ uint32_t llama_kv_cache_gqa_width_eff(uint32_t n_embd_gqa, uint32_t head_orig, u
     return (n_embd_gqa / head_orig) * head_cache;
 }
 
+uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams) {
+    uint32_t gqa_ratio = 0;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (!hparams.has_kv(il) || hparams.is_recr(il)) {
+            continue;
+        }
+        const uint32_t nh    = hparams.n_head(il);
+        const uint32_t nh_kv = hparams.n_head_kv(il);
+        if (nh_kv > 0) {
+            const uint32_t ratio = nh / nh_kv;
+            if (ratio > gqa_ratio) {
+                gqa_ratio = ratio;
+            }
+        }
+    }
+    if (gqa_ratio == 0 && hparams.n_layer_all > 0) {
+        const uint32_t nh    = hparams.n_head(0);
+        const uint32_t nh_kv = hparams.n_head_kv(0);
+        gqa_ratio = (nh_kv > 0) ? nh / nh_kv : 1;
+    }
+    return gqa_ratio > 0 ? gqa_ratio : 1;
+}
+
+ggml_type llama_kv_cache_apply_moe_v_floor(
+        uint32_t n_expert, ggml_type type_v, const char * env_val) {
+    if (env_val != nullptr && env_val[0] == '0') {
+        return type_v;
+    }
+    if (n_expert > 0 && (type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0)) {
+        return GGML_TYPE_TURBO4_0;
+    }
+    return type_v;
+}
+
 //
 // llama_kv_cache
 //
@@ -196,9 +230,7 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
     if (!ggml_type_is_turbo(type_k) || hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4) {
         return type_k;
     }
-    const uint32_t n_head    = hparams.n_head(0);
-    const uint32_t n_head_kv = hparams.n_head_kv(0);
-    const uint32_t gqa_ratio = (n_head_kv > 0) ? n_head / n_head_kv : 1;
+    const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
     const bool     is_qwen_family = llm_arch_is_qwen(model.arch);
 
     const char * env = getenv("TURBO_AUTO_ASYMMETRIC");
@@ -208,6 +240,15 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
         return GGML_TYPE_Q8_0;
     }
     return type_k;
+}
+
+ggml_type llama_kv_cache_resolve_stream_type_v(
+        const llama_model & model, const llama_hparams & hparams,
+        ggml_type type_v) {
+    if (hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4) {
+        return type_v;
+    }
+    return llama_kv_cache_apply_moe_v_floor(hparams.n_expert, type_v, getenv("TURBO_MOE_V_FLOOR"));
 }
 
 int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer) {
@@ -293,12 +334,24 @@ llama_kv_cache::llama_kv_cache(
     const char * innerq_env = getenv("LLAMA_ENABLE_INNERQ");
     innerq_active = innerq_env && innerq_env[0] != '\0' && innerq_env[0] != '0';
 
-    // Use the same effective K type as the context's validation and streaming pre-scan.
+    // Use the same effective K and V types as the context's validation and streaming pre-scan.
+    // Ordering invariant: resolve auto-asymmetric K using the requested type_v first, then
+    // apply the B4 MoE 4-bit V floor before layer-adaptive selection (so symmetric turbo2/3
+    // on MoE upgrades K -> q8_0 first and V -> turbo4_0 second, suppressing mode-7 Boundary V).
     const ggml_type resolved_k = llama_kv_cache_resolve_stream_type_k(model, hparams, type_k, type_v);
     if (resolved_k != type_k) {
         LLAMA_LOG_WARN("%s: auto-asymmetric: upgrading K from %s to %s; disable with TURBO_AUTO_ASYMMETRIC=0\n",
                        __func__, ggml_type_name(type_k), ggml_type_name(resolved_k));
         type_k = resolved_k;
+    }
+
+    const ggml_type resolved_v = llama_kv_cache_resolve_stream_type_v(model, hparams, type_v);
+    if (resolved_v != type_v) {
+        LLAMA_LOG_WARN("%s: moe-v-floor: arch=%s n_expert=%u - upgrading V from %s to %s; "
+                       "disable with TURBO_MOE_V_FLOOR=0\n",
+                       __func__, llm_arch_name(model.arch), hparams.n_expert,
+                       ggml_type_name(type_v), ggml_type_name(resolved_v));
+        type_v = resolved_v;
     }
 
     // Include nextn-only layers even for an MTP draft with n_layer() == 0.

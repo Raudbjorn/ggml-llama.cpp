@@ -11,6 +11,7 @@
 #include "mem-query.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -25,6 +26,115 @@ const char * mem_api_int2str(int mem_api) {
 }
 
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
+static ggml_sycl_device_identity query_core_device_identity(ze_device_handle_t ze_dev) {
+    ggml_sycl_device_identity id = {};
+
+    ze_device_properties_t props = {};
+    props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+    if (zeDeviceGetProperties(ze_dev, &props) == ZE_RESULT_SUCCESS) {
+        static_assert(sizeof(props.uuid.id) == 16, "unexpected Level Zero UUID size");
+        std::memcpy(id.uuid.data(), props.uuid.id, id.uuid.size());
+        id.has_uuid = ggml_sycl_uuid_nonzero(id.uuid);
+    }
+
+    ze_pci_ext_properties_t pci = {};
+    pci.stype = ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES;
+    if (zeDevicePciGetPropertiesExt(ze_dev, &pci) == ZE_RESULT_SUCCESS) {
+        id.has_pci      = true;
+        id.pci_domain   = pci.address.domain;
+        id.pci_bus      = pci.address.bus;
+        id.pci_device   = pci.address.device;
+        id.pci_function = pci.address.function;
+    }
+
+    return id;
+}
+
+static bool query_sysman_device_identity(zes_device_handle_t zes_dev, ggml_sycl_device_identity & id) {
+    id = {};
+
+    zes_device_ext_properties_t ext = {};
+    ext.stype = ZES_STRUCTURE_TYPE_DEVICE_EXT_PROPERTIES;
+    zes_device_properties_t props = {};
+    props.stype = ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+    props.pNext = &ext;
+    if (zesDeviceGetProperties(zes_dev, &props) == ZE_RESULT_SUCCESS) {
+        static_assert(sizeof(ext.uuid.id) == 16, "unexpected Sysman ext UUID size");
+        static_assert(sizeof(props.core.uuid.id) == 16, "unexpected Sysman core UUID size");
+        std::memcpy(id.uuid.data(), ext.uuid.id, id.uuid.size());
+        if (!ggml_sycl_uuid_nonzero(id.uuid)) {
+            std::memcpy(id.uuid.data(), props.core.uuid.id, id.uuid.size());
+        }
+        id.has_uuid = ggml_sycl_uuid_nonzero(id.uuid);
+    }
+
+    zes_pci_properties_t pci = {};
+    pci.stype = ZES_STRUCTURE_TYPE_PCI_PROPERTIES;
+    if (zesDevicePciGetProperties(zes_dev, &pci) == ZE_RESULT_SUCCESS) {
+        id.has_pci      = true;
+        id.pci_domain   = pci.address.domain;
+        id.pci_bus      = pci.address.bus;
+        id.pci_device   = pci.address.device;
+        id.pci_function = pci.address.function;
+    }
+
+    return id.has_uuid || id.has_pci;
+}
+
+// Under standalone zesInit(0) (required on xe KMD), Sysman maintains its own
+// zes_device_handle_t instances separate from core ze_device_handle_t handles.
+// Resolve the matching Sysman handle via UUID (with PCI BDF fallback); fall back
+// to the core handle only when Sysman driver enumeration returns no devices
+// (preserving legacy i915 + ZES_ENABLE_SYSMAN=1 compatibility).
+static zes_device_handle_t resolve_sysman_device(ze_device_handle_t ze_dev) {
+    uint32_t driver_count = 0;
+    if (zesDriverGet(&driver_count, nullptr) != ZE_RESULT_SUCCESS || driver_count == 0) {
+        return static_cast<zes_device_handle_t>(ze_dev);
+    }
+
+    std::vector<zes_driver_handle_t> drivers(driver_count);
+    if (zesDriverGet(&driver_count, drivers.data()) != ZE_RESULT_SUCCESS || driver_count == 0) {
+        return static_cast<zes_device_handle_t>(ze_dev);
+    }
+    if (driver_count < drivers.size()) {
+        drivers.resize(driver_count);
+    }
+
+    std::vector<zes_device_handle_t> sysman_devs;
+    for (zes_driver_handle_t drv : drivers) {
+        uint32_t dev_count = 0;
+        if (zesDeviceGet(drv, &dev_count, nullptr) != ZE_RESULT_SUCCESS || dev_count == 0) {
+            continue;
+        }
+        std::vector<zes_device_handle_t> devs(dev_count);
+        if (zesDeviceGet(drv, &dev_count, devs.data()) != ZE_RESULT_SUCCESS || dev_count == 0) {
+            continue;
+        }
+        const size_t n = std::min<size_t>(dev_count, devs.size());
+        sysman_devs.insert(sysman_devs.end(), devs.begin(), devs.begin() + n);
+    }
+
+    if (sysman_devs.empty()) {
+        return static_cast<zes_device_handle_t>(ze_dev);
+    }
+
+    const ggml_sycl_device_identity target = query_core_device_identity(ze_dev);
+    const size_t idx = ggml_sycl_match_sysman_device(
+        target,
+        sysman_devs.size(),
+        [&](size_t i, ggml_sycl_device_identity & cand) {
+            return query_sysman_device_identity(sysman_devs[i], cand);
+        });
+    if (idx < sysman_devs.size()) {
+        GGML_SYCL_DEBUG("[SYCL] %s: matched Sysman device index %zu of %zu\n", __func__, idx, sysman_devs.size());
+        return sysman_devs[idx];
+    }
+
+    GGML_SYCL_DEBUG("[SYCL] %s: no Sysman UUID/PCI match among %zu devices, using core handle fallback\n",
+                    __func__, sysman_devs.size());
+    return static_cast<zes_device_handle_t>(ze_dev);
+}
+
 /*
 * Depend on to call zesInit(0) before any other Level Zero API calls, otherwise the Level Zero API calls may fail.
 */
@@ -55,14 +165,16 @@ static bool query_free_memory_by_ze(sycl::device dev, size_t & free_bytes, size_
             return false;
         }
 
-        ze_result_t r = zesDeviceEnumMemoryModules(ze_dev, &module_count, nullptr);
+        zes_device_handle_t zes_dev = resolve_sysman_device(ze_dev);
+
+        ze_result_t r = zesDeviceEnumMemoryModules(zes_dev, &module_count, nullptr);
         if (r != ZE_RESULT_SUCCESS || module_count == 0) {
             GGML_SYCL_DEBUG("Failed to enumerate Level Zero memory modules.\n");
             return false;
         }
 
         std::vector<zes_mem_handle_t> modules(module_count);
-        r = zesDeviceEnumMemoryModules(ze_dev, &module_count, modules.data());
+        r = zesDeviceEnumMemoryModules(zes_dev, &module_count, modules.data());
         if (r != ZE_RESULT_SUCCESS || module_count == 0) {
             GGML_SYCL_DEBUG("Failed to enumerate Level Zero memory modules.\n");
             return false;
