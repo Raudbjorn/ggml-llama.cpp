@@ -264,7 +264,10 @@ card for every user, including production services.
   never run `fuser -k`. The service-stop recipes in AGENTS.md and some harness messages are
   maintainer operations, not delegated permissions. Return the service blocker to the dispatcher.
 - Kill only the PIDs you started and confirm the card is released when you finish.
-- The only sudo an agent may run is `sudo -n dmesg`.
+- The only sudo an agent may run is `sudo -n dmesg` and the read-only tenancy reads that
+  `scripts/perf/gpu_tenancy.py` makes: `sudo -n cat /sys/kernel/debug/dri/<bdf>/clients` and
+  `sudo -n grep -r ^drm- /proc/<pid>/fdinfo` for a listed holder. Unprivileged `fuser` cannot
+  prove sole tenancy (#92).
 - Vulkan0 on this host is the Ryzen iGPU. Use `GGML_VK_VISIBLE_DEVICES=1` to reach the A770.
 - CPU-only binaries run under `env -u LD_LIBRARY_PATH`, because RUNPATH plus a oneAPI
   `LD_LIBRARY_PATH` loads SYCL libraries from other build dirs.

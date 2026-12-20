@@ -663,7 +663,7 @@ If compilation reports duplicate device helpers, check whether upstream moved th
 Inspect device users first. This is a correctness run, not a timing run; do not stop user services without authorization.
 
 ```bash
-fuser -v /dev/dri/renderD128 || true
+sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients || true
 
 ONEAPI_DEVICE_SELECTOR=level_zero:0 \
 SYCL_CACHE_PERSISTENT=1 \

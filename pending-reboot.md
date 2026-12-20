@@ -266,8 +266,8 @@ address, `0000:03:00.0`:
 3. **Intel's own `ccs_mode` tests can run from a desktop session.** IGT `xe_compute@ccs-mode-basic`
    and `xe_compute@ccs-mode-compute-kernel` need a device with no open clients.
 4. **Sole tenancy can actually hold.** With nothing running, the card has no holders.
-   - The tenancy gates still need the fix from #92, because unprivileged `fuser` stays blind.
-   - Until then, check with `sudo`.
+   - The tenancy gates now read this client list through `scripts/perf/gpu_tenancy.py` (#92),
+     because unprivileged `fuser` stays blind.
 5. **A hang, reset or wedge on the A770 should leave the desktop alone.** The desktop no longer
    keeps contexts or buffers on the Arc. This is expected from how DRM works, not tested.
 6. **Unbinding and rebinding `xe` (for example, to recover a wedged GPU) no longer leaves desktop
@@ -291,8 +291,8 @@ about 1 MiB of VRAM and a few thousand engine cycles.
   timeouts only.
 - At greeter start, Xorg still opens and closes `card0` once to probe it (the "Platform probe ...
   card0" line in the log). It does not keep the file.
-- The repo's tenancy gates and the `sudo fuser -k /dev/dri/renderD128` advice are unchanged; see
-  #92. That command would kill the compositor.
+- The repo's tenancy gates read the kernel client list since #92 (`scripts/perf/gpu_tenancy.py`).
+  Never run `sudo fuser -k /dev/dri/renderD128`: it would kill the compositor.
 - compute-runtime's `ZEX_NUMBER_OF_CCS` still cannot work on xe. It writes a binary `uint32_t`,
   which the kernel rejects with `EINVAL`; see #92.
 

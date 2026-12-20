@@ -53,7 +53,7 @@ conclusion is that avenues die at the boundary between narrative and hardware:
   (2) dated `docs/research/` artifacts, (3) commit messages and prior-session narrative. Source and
   live output beat prose - **including the prose in this file**, which drifts across upstream merges.
 - Prefer a five-minute probe (`grep`, `ocloc`, a compiled `aspect` query, `ldd`, `dmesg`,
-  `fuser /dev/dri/renderD128`) over an argument. Type enum numbers, block sizes, env-var names,
+  the A770's DRM client list) over an argument. Type enum numbers, block sizes, env-var names,
   driver aspects, and which oneDNN runtime is installed have all changed under this fork; re-verify
   before relying on any of them.
 - Report failures with the shortest decisive line of output, not a log dump. If a step was skipped,
@@ -150,8 +150,9 @@ Never hand-roll paired timing; use the harnesses catalogued in `scripts/README.m
 
 Before any timing run: stop competing llama services (the production unit is
 `llama-gpu@Ornith-1.5-35B-Q4_K_M.service`; stop it first and restart it in a trap), check
-`fuser /dev/dri/renderD128` (a foreign holder such as a browser or compositor makes numbers noise,
-not data), and check `sudo dmesg | grep -iE 'xe .*(reset|Timedout|CAT)'` before and after.
+that `sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients` lists no client (a foreign holder such as a browser or compositor makes numbers noise,
+not data; unprivileged `fuser` misses capability-holding processes and every `card0` holder, and
+`scripts/perf/gpu_tenancy.py` is the harnesses' fail-closed version), and check `sudo dmesg | grep -iE 'xe .*(reset|Timedout|CAT)'` before and after.
 Re-bench the baseline binary alongside any candidate - stale baselines mislead, and two internal
 baselines have disagreed by 1.75x on pp512 in the past. Two more gates learned the hard way:
 the product harness compares the binary's `build_commit` with the HEAD of the checkout it runs

@@ -50,7 +50,7 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 `pacman -Q intel-compute-runtime-git level-zero-loader-git intel-graphics-compiler intel-gmmlib-git`
 (adjust to installed names), `icpx --version`, `sycl-ls`, the bound driver
 (`readlink /sys/bus/pci/devices/<bdf>/driver`), GuC version from debugfs or `sudo -n dmesg`,
-`ccs_mode` under sysfs, `fuser -v /dev/dri/renderD128`.
+`ccs_mode` under sysfs, the DRM client list (`sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients`).
 
 ## Hard rules
 
