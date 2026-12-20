@@ -499,7 +499,7 @@ def _probe_tool(name: str, path: str | None, version_flag: str = "--version") ->
     rp = p.resolve()
     version_line = ""
     if version_flag:
-        res = _run_cmd([str(p), version_flag], timeout_s=10)
+        res = _run_cmd([str(rp), version_flag], timeout_s=10)
         combined = (res["stdout"] or res["stderr"]).strip()
         lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
         version_line = " | ".join(lines[:2])
@@ -635,7 +635,8 @@ def _probe_runtime_dlopen(
         probe_env = env.copy()
         probe_env["LD_DEBUG"] = "libs"
         probe_env["LD_DEBUG_OUTPUT"] = out_prefix
-        res = _run_cmd([str(binary), "--list-devices"], env=probe_env, timeout_s=25)
+        resolved_bin = str(binary.resolve())
+        res = _run_cmd([resolved_bin, "--list-devices"], env=probe_env, timeout_s=25)
         loaded: list[str] = []
         seen: set[str] = set()
         for trace_file in sorted(glob.glob(out_prefix + "*")):
@@ -701,7 +702,7 @@ def collect_artifacts_and_libraries(
             "runpath": _elf_runpath(rp),
         }
         if ap.name in ("llama-cli", "llama-server", "llama-perplexity", "llama-completion"):
-            vres = _run_cmd([str(ap), "--version"], env=env, timeout_s=10)
+            vres = _run_cmd([str(rp), "--version"], env=env, timeout_s=10)
             vtxt = (vres["stdout"] or vres["stderr"]).strip()
             vlines = [ln.strip() for ln in vtxt.splitlines() if ln.strip()]
             info["version"] = " | ".join(vlines[:2])
@@ -1157,7 +1158,9 @@ CRITICAL_COMPILE_OPTION_KEYS = frozenset({
     "GGML_SYCL_FA_LARGE_GRF",
     "GGML_SYCL_TURBO_QUANT",
     "CMAKE_C_FLAGS",
+    "CMAKE_C_FLAGS_CONFIG",
     "CMAKE_CXX_FLAGS",
+    "CMAKE_CXX_FLAGS_CONFIG",
 })
 
 
@@ -1183,6 +1186,10 @@ def extract_effective_compile_options(compile_section: dict[str, Any]) -> dict[s
                 effective[key] = str(val)
                 return
 
+    bt = str(compile_section.get("build_type") or (snap.get("cmake") or {}).get("build_type") or "").upper()
+    c_flags_cfg_key = f"CMAKE_C_FLAGS_{bt}" if bt else ""
+    cxx_flags_cfg_key = f"CMAKE_CXX_FLAGS_{bt}" if bt else ""
+
     put("GGML_SYCL", sycl_snap.get("enabled"), raw_opts.get("GGML_SYCL"))
     put("GGML_SYCL_TARGET", sycl_snap.get("target"), raw_opts.get("GGML_SYCL_TARGET"))
     put("GGML_SYCL_F16", sycl_snap.get("f16"), raw_opts.get("GGML_SYCL_F16"))
@@ -1193,7 +1200,9 @@ def extract_effective_compile_options(compile_section: dict[str, Any]) -> dict[s
     put("GGML_SYCL_FA_LARGE_GRF", sycl_snap.get("fa_large_grf"), raw_opts.get("GGML_SYCL_FA_LARGE_GRF"))
     put("GGML_SYCL_TURBO_QUANT", sycl_snap.get("turbo_quant"), raw_opts.get("GGML_SYCL_TURBO_QUANT"))
     put("CMAKE_C_FLAGS", comp_snap.get("c_flags"), raw_opts.get("CMAKE_C_FLAGS"))
+    put("CMAKE_C_FLAGS_CONFIG", comp_snap.get("c_flags_config"), raw_opts.get(c_flags_cfg_key) if c_flags_cfg_key else None)
     put("CMAKE_CXX_FLAGS", comp_snap.get("cxx_flags"), raw_opts.get("CMAKE_CXX_FLAGS"))
+    put("CMAKE_CXX_FLAGS_CONFIG", comp_snap.get("cxx_flags_config"), raw_opts.get(cxx_flags_cfg_key) if cxx_flags_cfg_key else None)
     put("GGML_CPU", cpu_snap.get("enabled"), raw_opts.get("GGML_CPU"))
     put("GGML_NATIVE", cpu_snap.get("native"), raw_opts.get("GGML_NATIVE"))
     put("GGML_OPENMP", cpu_snap.get("openmp"), raw_opts.get("GGML_OPENMP"))
@@ -1326,7 +1335,19 @@ def collect_sbom(
         "cmake_options": {
             k: cmake_cache[k]
             for k in sorted(cmake_cache)
-            if k.startswith(("GGML_SYCL", "GGML_CPU", "GGML_NATIVE", "GGML_OPENMP", "MKL_", "SYCL_", "LEVEL_ZERO_VERSION", "LLAMA_OPENSSL", "LLAMA_BUILD_"))
+            if k.startswith((
+                "GGML_SYCL",
+                "GGML_CPU",
+                "GGML_NATIVE",
+                "GGML_OPENMP",
+                "MKL_",
+                "SYCL_",
+                "LEVEL_ZERO_VERSION",
+                "LLAMA_OPENSSL",
+                "LLAMA_BUILD_",
+                "CMAKE_C_FLAGS",
+                "CMAKE_CXX_FLAGS",
+            ))
         },
     }
 
@@ -1619,9 +1640,26 @@ def diff_sboms(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
             (ag.get("sysfs") or {}).get("tile0/gt0/engines/ccs/preempt_timeout_us"),
             (bg.get("sysfs") or {}).get("tile0/gt0/engines/ccs/preempt_timeout_us"))
 
-    # External runtime libraries keyed by name (soname)
-    a_libs = {lib["name"]: lib for lib in (a.get("runtime_libraries") or []) if lib.get("category") != "project"}
-    b_libs = {lib["name"]: lib for lib in (b.get("runtime_libraries") or []) if lib.get("category") != "project"}
+    # External runtime libraries: preserve distinct resolved copies sharing a SONAME
+    a_ext = [lib for lib in (a.get("runtime_libraries") or []) if lib.get("category") != "project"]
+    b_ext = [lib for lib in (b.get("runtime_libraries") or []) if lib.get("category") != "project"]
+    dup_names = {
+        n
+        for n in ({lib.get("name", "") for lib in a_ext} | {lib.get("name", "") for lib in b_ext})
+        if sum(1 for lib in a_ext if lib.get("name", "") == n) > 1
+        or sum(1 for lib in b_ext if lib.get("name", "") == n) > 1
+    }
+
+    def _index_libs_consistent(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        indexed: dict[str, dict[str, Any]] = {}
+        for lib in items:
+            n = lib.get("name", "")
+            key = f"{n} [{lib.get('realpath', '')}]" if n in dup_names else n
+            indexed[key] = lib
+        return indexed
+
+    a_libs = _index_libs_consistent(a_ext)
+    b_libs = _index_libs_consistent(b_ext)
     critical_cats = {"sycl_compiler", "oneapi_math", "level_zero", "compute_runtime", "igc_spirv", "gmmlib"}
     for name in sorted(set(a_libs) | set(b_libs)):
         al = a_libs.get(name)
@@ -1772,6 +1810,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.output is not None and args.format == "both":
         sys.stderr.write("error: --output cannot be combined with --format both (use --out-dir instead)\n")
+        return 2
+
+    if wrapped_cmd and args.out_dir is None and args.output is None:
+        sys.stderr.write("error: wrapper mode (-- <cmd>) requires --out-dir or --output so SBOM telemetry is not discarded\n")
         return 2
 
     sbom = collect_sbom(

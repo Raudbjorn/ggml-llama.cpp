@@ -872,6 +872,8 @@ inline void free_aligned_mem_host(void * memblock) {
 
 // sycl buffer
 
+static ggml_backend_sycl_failure_cause ggml_backend_sycl_classify_exception(const sycl::exception & exc);
+
 struct ggml_backend_sycl_buffer_context {
     // pinned staging for uploads; the host fills one slot while the previous one transfers
     static constexpr size_t staging_slot_size = 8*1024*1024;
@@ -905,25 +907,30 @@ struct ggml_backend_sycl_buffer_context {
 
     // waits for every queued upload, then releases the pinned block
     void drop_host_staging() {
-        const bool lost = ggml_sycl_device_is_lost(device);
         for (size_t i = 0; i < staging.submitted.size(); ++i) {
             if (staging.submitted[i]) {
-                if (!lost) {
+                if (!ggml_sycl_device_is_lost(device)) {
                     try {
                         staging.events[i].wait_and_throw();
                     } catch (sycl::exception const & exc) {
                         GGML_LOG_ERROR("%s: SYCL staging wait failed: %s\n", __func__, exc.what());
+                        if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                            ggml_sycl_device_mark_lost(device, true);
+                        }
                     }
                 }
                 staging.submitted[i] = false;
             }
         }
         if (staging.data != nullptr) {
-            if (!lost) {
+            if (!ggml_sycl_device_is_lost(device)) {
                 try {
                     sycl::free(staging.data, *stream);
                 } catch (sycl::exception const & exc) {
                     GGML_LOG_ERROR("%s: SYCL staging free failed: %s\n", __func__, exc.what());
+                    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                        ggml_sycl_device_mark_lost(device, true);
+                    }
                 }
             }
             staging.data = nullptr;
@@ -931,14 +938,16 @@ struct ggml_backend_sycl_buffer_context {
     }
 
     ~ggml_backend_sycl_buffer_context() {
-        const bool lost = ggml_sycl_device_is_lost(device);
         drop_host_staging();
         if (download_staging != nullptr) {
-            if (!lost) {
+            if (!ggml_sycl_device_is_lost(device)) {
                 try {
                     sycl::free(download_staging, *stream);
                 } catch (sycl::exception const & exc) {
                     GGML_LOG_ERROR("%s: SYCL download_staging free failed: %s\n", __func__, exc.what());
+                    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                        ggml_sycl_device_mark_lost(device, true);
+                    }
                 }
             }
             download_staging = nullptr;
@@ -946,12 +955,15 @@ struct ggml_backend_sycl_buffer_context {
         if (owns_data && dev_ptr != nullptr) {
             if (is_usm_system) {
                 free_aligned_mem_host(dev_ptr);
-            } else if (!lost) {
+            } else if (!ggml_sycl_device_is_lost(device)) {
                 try {
                     ggml_sycl_set_device(device);
                     ggml_sycl_free_device(dev_ptr, *stream);
                 } catch (sycl::exception const & exc) {
                     GGML_LOG_ERROR("%s: SYCL buffer free failed: %s\n", __func__, exc.what());
+                    if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                        ggml_sycl_device_mark_lost(device, true);
+                    }
                 }
             }
         }
@@ -1083,6 +1095,8 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
 }
 catch (sycl::exception const &exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_init_tensor failed: %s\n", __func__, exc.what());
+    auto * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    ggml_backend_sycl_record_buffer_exception(buffer, ctx->device, exc);
     return GGML_STATUS_FAILED;
 }
 
@@ -1378,11 +1392,26 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         ggml_backend_sycl_buffer_context * dst_ctx = (ggml_backend_sycl_buffer_context *)dst->buffer->context;
         if (ggml_sycl_device_is_lost(src_ctx->device) || ggml_sycl_device_is_lost(dst_ctx->device)) {
             GGML_LOG_ERROR("%s: skipping cpy_tensor on lost SYCL device\n", __func__);
+            if (ggml_sycl_device_is_lost(src_ctx->device)) {
+                ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(src->buffer),
+                                                      GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+            }
+            if (ggml_sycl_device_is_lost(dst_ctx->device)) {
+                ggml_backend_sycl_record_failed_cause(ggml_backend_sycl_device_context_from_buffer(dst->buffer),
+                                                      GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST, 0);
+            }
             return false;
         }
 
-        ggml_sycl_set_device(src_ctx->device);
-        dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw();
+        try {
+            ggml_sycl_set_device(src_ctx->device);
+            dpct::dev_mgr::instance().get_device(src_ctx->device).queues_wait_and_throw();
+        } catch (const sycl::exception & exc) {
+            GGML_LOG_ERROR("%s: SYCL buffer_cpy_tensor failed draining src device %d: %s\n",
+                           __func__, src_ctx->device, exc.what());
+            ggml_backend_sycl_record_buffer_exception(src->buffer, src_ctx->device, exc);
+            return false;
+        }
         ggml_sycl_set_device(dst_ctx->device);
         dpct::dev_mgr::instance().get_device(dst_ctx->device).queues_wait_and_throw();
 
@@ -1572,6 +1601,8 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
 }
 catch (sycl::exception const &exc) {
     GGML_LOG_ERROR("%s: SYCL buffer_type_alloc_buffer failed: %s\n", __func__, exc.what());
+    auto * buft_ctx = (ggml_backend_sycl_buffer_type_context *) buft->context;
+    ggml_backend_sycl_record_buffer_exception(nullptr, buft_ctx->device, exc);
     return nullptr;
 }
 
@@ -1829,24 +1860,29 @@ ggml_backend_sycl_split_buffer_init_tensor(ggml_backend_buffer_t buffer,
             size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
         }
 
-        ggml_sycl_set_device(i);
-        const queue_ptr stream = ctx->streams[i];
-        char * buf = (char *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER);
-        if (!buf) {
-            GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device\n", __func__, size);
-            return GGML_STATUS_ALLOC_FAILED;
-        }
-        // set padding to 0 to avoid possible NaN values
-        if (size > original_size) {
-            (*stream)
-                .memset(buf + original_size, 0, size - original_size)
-                .wait();
-        }
+        try {
+            ggml_sycl_set_device(i);
+            const queue_ptr stream = ctx->streams[i];
+            char * buf = (char *)ggml_sycl_malloc_device(size, *stream, GGML_SYCL_MEM_BUFFER);
+            if (!buf) {
+                GGML_LOG_ERROR("%s: can't allocate %zu Bytes of memory on device\n", __func__, size);
+                return GGML_STATUS_ALLOC_FAILED;
+            }
+            extra->data_device[i] = buf;
+            // set padding to 0 to avoid possible NaN values
+            if (size > original_size) {
+                (*stream)
+                    .memset(buf + original_size, 0, size - original_size)
+                    .wait();
+            }
 
-        extra->data_device[i] = buf;
-
-        for (int64_t is = 0; is < GGML_SYCL_MAX_STREAMS; ++is) {
-            extra->events[i][is] = new sycl::event();
+            for (int64_t is = 0; is < GGML_SYCL_MAX_STREAMS; ++is) {
+                extra->events[i][is] = new sycl::event();
+            }
+        } catch (sycl::exception const & exc) {
+            GGML_LOG_ERROR("%s: SYCL split_buffer_init_tensor failed on device %d: %s\n", __func__, i, exc.what());
+            ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+            return GGML_STATUS_FAILED;
         }
     }
     tensor->extra = extra;
@@ -2527,15 +2563,17 @@ struct ggml_sycl_pool_host : public ggml_sycl_pool {
     explicit ggml_sycl_pool_host(queue_ptr qptr_, int device_) : qptr(qptr_), device(device_) {}
 
     ~ggml_sycl_pool_host() {
-        const bool lost = ggml_sycl_device_is_lost(device);
         for (int i = 0; i < MAX_POOL_SIZE; ++i) {
             ggml_sycl_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
-                if (!lost) {
+                if (!ggml_sycl_device_is_lost(device)) {
                     try {
                         sycl::free(b.ptr, *qptr);
                     } catch (sycl::exception const & exc) {
                         GGML_LOG_ERROR("%s: SYCL pool_host destructor free failed: %s\n", __func__, exc.what());
+                        if (ggml_backend_sycl_classify_exception(exc) == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST) {
+                            ggml_sycl_device_mark_lost(device, true);
+                        }
                     }
                 }
                 b.ptr = nullptr;
@@ -4075,6 +4113,7 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
             const bool  dst_on_device = i == ctx.device;
             const int64_t row_diff = dev[i].row_high - dev[i].row_low;
 
+            try {
             ggml_sycl_set_device(i);
             queue_ptr stream = ctx.stream(i, is);
 
@@ -4170,6 +4209,12 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                 if (split && (i != ctx.device || is != 0)) {
                     *src0_extra->events[i][is] = stream->ext_oneapi_submit_barrier();
                 }
+            }
+            } catch (sycl::exception const & exc) {
+                if (i != ctx.device) {
+                    ggml_backend_sycl_record_buffer_exception(nullptr, i, exc);
+                }
+                throw;
             }
         }
     }
@@ -8112,8 +8157,14 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
             // The nodes of a cgraph do not change while its uid does not, so the compatibility
             // scan runs again only when the uid changes. A uid of 0 means it is not set.
             if (cgraph->uid == 0 || cgraph->uid != graph->compatible_uid) {
+                try {
+                    graph->compatible = check_graph_compatibility(sycl_ctx, cgraph);
+                } catch (sycl::exception const & e) {
+                    GGML_LOG_ERROR("%s: SYCL graph compatibility check failed: %s\n", __func__, e.what());
+                    ggml_backend_sycl_record_failed_exception(dev_ctx, e);
+                    return GGML_STATUS_FAILED;
+                }
                 graph->compatible_uid = cgraph->uid;
-                graph->compatible     = check_graph_compatibility(sycl_ctx, cgraph);
 // SYCL async memory allocation extensions are available but lead to a hang when reordering
 // is needed in versions prior to this fix https://github.com/intel/llvm/pull/21170
 #if !defined(__INTEL_LLVM_COMPILER) || __INTEL_LLVM_COMPILER <= 20250303
@@ -9682,6 +9733,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
 
     if (strcmp(name, "ggml_backend_dev_memory_status") == 0) {
         return reinterpret_cast<void *>(ggml_backend_sycl_device_memory_status);
+    }
+    if (strcmp(name, "ggml_backend_sycl_device_consume_last_failure") == 0) {
+        return reinterpret_cast<void *>(ggml_backend_sycl_device_consume_last_failure);
     }
     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
         return (void *)ggml_backend_sycl_split_buffer_type;

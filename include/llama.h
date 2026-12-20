@@ -1219,10 +1219,13 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
-    // Returns 0 (GGML_STATUS_SUCCESS) if the last backend compute/sync on this
-    // context succeeded, or a non-zero backend failure status. If out_device_lost
-    // is non-NULL, sets it to true when the failure was classified as hardware
-    // or driver device_lost. Cold-path read-only query; zero hot-path overhead.
+    // Returns the context's recorded backend failure status: 0 (GGML_STATUS_SUCCESS)
+    // when clear, or a non-zero backend failure status. The record is cleared on
+    // entry to llama_encode() / llama_decode() (before batch validation), and a
+    // successful llama_synchronize() preserves a prior compute failure until the
+    // next encode/decode call. If out_device_lost is non-NULL, sets it to true
+    // when the recorded failure was classified as hardware or driver device_lost.
+    // Cold-path read-only query; zero hot-path overhead.
     LLAMA_API int32_t llama_context_last_backend_failure(
             const struct llama_context * ctx,
             bool * out_device_lost);

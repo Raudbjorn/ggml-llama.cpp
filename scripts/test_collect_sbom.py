@@ -397,6 +397,34 @@ class CollectSbomTest(unittest.TestCase):
         md = SBOM.render_markdown(null_sbom)
         self.assertIn("unknown (DRM client list unreadable)", md)
 
+    def test_duplicate_soname_config_flags_and_wrapper_destination_required(self) -> None:
+        base = {
+            "source": {"commit": "111", "dirty": False},
+            "compile": {
+                "build_mode": "JIT",
+                "build_type": "Release",
+                "cmake_options": {"CMAKE_CXX_FLAGS_RELEASE": "-O3"},
+            },
+            "toolchain": {"tools": {}},
+            "driver_and_hardware": {"kernel_release": "7.3", "firmware": {}, "gpus": []},
+            "runtime_libraries": [
+                {"name": "libze_loader.so.1", "realpath": "/opt/stack/libze_loader.so.1", "category": "level_zero", "package": "custom", "sha256": "111111111111"},
+                {"name": "libze_loader.so.1", "realpath": "/usr/lib/libze_loader.so.1", "category": "level_zero", "package": "sys", "sha256": "222222222222"},
+            ],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand = json.loads(json.dumps(base))
+        cand["compile"]["cmake_options"]["CMAKE_CXX_FLAGS_RELEASE"] = "-O3 -ffast-math"
+        cand["runtime_libraries"][0]["sha256"] = "333333333333"
+        diff = SBOM.diff_sboms(base, cand)
+        keys = {(c["severity"], c["section"], c["key"]) for c in diff["changes"]}
+        self.assertIn(("CRITICAL", "compile_option", "CMAKE_CXX_FLAGS_CONFIG"), keys)
+        self.assertIn(("CRITICAL", "runtime_library", "libze_loader.so.1 [/opt/stack/libze_loader.so.1]"), keys)
+
+        rc_missing_dest = SBOM.main(["--no-runtime-probe", "--", sys.executable, "-c", "print('nope')"])
+        self.assertEqual(rc_missing_dest, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
