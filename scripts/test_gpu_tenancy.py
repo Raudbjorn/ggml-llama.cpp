@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import stat
 import subprocess
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 MODULE_PATH = Path(__file__).with_name("perf") / "gpu_tenancy.py"
 # Reuse a copy a harness already imported: a second copy would carry its own TenancyProbeError,
@@ -225,6 +228,37 @@ class ProbeTests(SysfsCase):
                 with self.assertRaises(TENANCY.TenancyProbeError) as raised:
                     self.probe(runner)
                 self.assertIn("cannot read the DRM client list", str(raised.exception))
+
+
+class CliTests(unittest.TestCase):
+    def test_cli_idle_exits_zero_with_empty_output(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(TENANCY, "probe_holders", return_value=[]) as probe, \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = TENANCY.main(["--node", "/dev/dri/renderD128", "--no-sample-activity", "--timeout", "12"])
+        self.assertEqual(rc, 0)
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+        probe.assert_called_once_with("/dev/dri/renderD128", timeout=12.0, sample_activity=False)
+
+    def test_cli_holders_exit_70_and_print_descriptions(self) -> None:
+        holder = TENANCY.DrmClient("kwin_wayland", 4003, 0, 1000, 11, active=False)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(TENANCY, "probe_holders", return_value=[holder]), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = TENANCY.main([])
+        self.assertEqual(rc, TENANCY.EXIT_GPU_BUSY)
+        self.assertIn("pid 4003 kwin_wayland on card0", stdout.getvalue())
+        self.assertIn("idle", stdout.getvalue())
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_cli_probe_error_exits_2_on_stderr(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(TENANCY, "probe_holders", side_effect=TENANCY.TenancyProbeError("sudo refused")), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = TENANCY.main([])
+        self.assertEqual(rc, TENANCY.EXIT_PROBE_ERROR)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("Sole tenancy unproven: sudo refused", stderr.getvalue())
 
 
 if __name__ == "__main__":

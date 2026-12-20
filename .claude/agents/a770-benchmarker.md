@@ -66,8 +66,9 @@ only before committing. Ask only for inputs needed for the assigned task.
 - P03's loads-plus-hash experiment is a proxy, not a lower time bound or throughput ceiling.
   Its gap cannot reject P11. P11 needs the complete affected F16 VEC specialization matrix;
   P10 calibration must identify model, build, driver and the actual MTP/probability domain.
-- Explicitly control ambient optimization toggles for both arms. Distinguish fuser's idle exit
-  with empty output from probe errors and unreadable logs; never interpret any nonzero exit as idle.
+- Explicitly control ambient optimization toggles for both arms. Treat an unreadable DRM client
+  list or kernel log as unproven tenancy / unavailable fault gate; never interpret a probe error
+  as idle or clean.
 - `adaptive_mode` is selected per cache construction from its type, model shape and environment.
   In-process cases must construct a new cache after changing the setting; changing the environment
   does not reconfigure an existing cache. Retain the selected harness's process-isolation rules.
