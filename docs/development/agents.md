@@ -252,8 +252,10 @@ card for every user, including production services.
 
 - Run every GPU command as `flock -w <seconds> /tmp/a770.lock timeout <seconds> <command>`.
   Older sessions do not take this lock, so also check the card yourself.
-- Before and after a GPU run, check `fuser -v /dev/dri/renderD128`, `pgrep -a llama-`, and save
-  `sudo -n dmesg` to separate log files. Check the read exit status before filtering: an
+- Before and after a GPU run, read the DRM client list
+  (`sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients`; it names card and render node
+  holders alike), check `pgrep -a llama-`, and save `sudo -n dmesg` to separate log files.
+  Check each read's exit status: an unreadable client list leaves tenancy unproven and an
   unreadable log makes the fault gate unavailable, never clean. Filter each saved log with
   `grep -iE '\b(i915|xe)\b' <log> | grep -iE 'reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|\b(page.?)?fault|device.?lost'`.
   This matches either driver and a failure term in either order, as in

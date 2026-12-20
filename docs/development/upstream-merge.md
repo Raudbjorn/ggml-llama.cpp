@@ -660,11 +660,11 @@ If compilation reports duplicate device helpers, check whether upstream moved th
 
 ### 7. Safe Arc A770 correctness oracle
 
-Inspect device users first. This is a correctness run, not a timing run; do not stop user services without authorization.
+Inspect device users first and stop if the client list cannot be read. This is a correctness run, not a timing run; do not stop user services without authorization.
 
 ```bash
-sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients || true
-
+# The && stops here when the client list cannot be read (device users unknown).
+sudo -n cat /sys/kernel/debug/dri/0000:03:00.0/clients &&
 ONEAPI_DEVICE_SELECTOR=level_zero:0 \
 SYCL_CACHE_PERSISTENT=1 \
   timeout 600 "$SYCL_BUILD/bin/test-sycl-turbo-correctness"
