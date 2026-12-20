@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Offline tests for scripts/perf/gpu_tenancy.py (no GPU, no sudo)."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+MODULE_PATH = Path(__file__).with_name("perf") / "gpu_tenancy.py"
+SPEC = importlib.util.spec_from_file_location("gpu_tenancy", MODULE_PATH)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError(f"cannot load {MODULE_PATH}")
+TENANCY = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = TENANCY
+SPEC.loader.exec_module(TENANCY)
+
+HEADER = ("             command  tgid dev master a   uid      magic"
+          "                                                             name                   id\n")
+PDEV = "0000:03:00.0"
+
+
+def client_line(command: str, tgid: int, dev: int, client_id: int, uid: int = 1000) -> str:
+    return f"{command:>20} {tgid:5} {dev:3}   n    n {uid:5}          0 {'<unset>':>64} {client_id:20}\n"
+
+
+def fdinfo(pid: int, fd: int, client_id: int, cycles: dict[str, int], pdev: str = PDEV) -> str:
+    path = f"/proc/{pid}/fdinfo/{fd}"
+    lines = [f"{path}:drm-driver:\txe", f"{path}:drm-client-id:\t{client_id}", f"{path}:drm-pdev:\t{pdev}"]
+    for engine, value in cycles.items():
+        lines += [f"{path}:drm-cycles-{engine}:\t{value}", f"{path}:drm-total-cycles-{engine}:\t999999"]
+    return "\n".join(lines) + "\n"
+
+
+class FakeRunner:
+    """Answers the probe's sudo commands from canned results, in call order per command kind."""
+
+    def __init__(self, clients: dict[str, subprocess.CompletedProcess], fdinfo_outputs: list[str] | None = None):
+        self.clients = clients
+        self.fdinfo_outputs = list(fdinfo_outputs or [])
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append(command)
+        if command[:3] == ["sudo", "-n", "cat"]:
+            result = self.clients.get(command[3])
+            if result is None:
+                return subprocess.CompletedProcess(command, 1, "", f"cat: {command[3]}: No such file or directory")
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        if command[:4] == ["sudo", "-n", "grep", "-r"]:
+            return subprocess.CompletedProcess(command, 0, self.fdinfo_outputs.pop(0), "")
+        raise AssertionError(f"unexpected command {command}")
+
+
+class SysfsCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.sysfs = root / "sys"
+        drm = self.sysfs / "class" / "drm"
+        drm.mkdir(parents=True)
+        for pdev, nodes in ((PDEV, ("card0", "renderD128")), ("0000:10:00.0", ("card1", "renderD129"))):
+            device = self.sysfs / "devices" / "pci0000:00" / pdev
+            device.mkdir(parents=True)
+            for node in nodes:
+                (drm / node).mkdir()
+                os.symlink(device, drm / node / "device")
+        self.clients_path = f"{TENANCY.DEBUGFS_DRI}/{PDEV}/clients"
+
+    def probe(self, runner: FakeRunner, node: str = "/dev/dri/renderD128", **options):
+        sleeps: list[float] = []
+        result = TENANCY.probe_holders(node, runner=runner, sleep=sleeps.append, sysfs_root=self.sysfs, **options)
+        return result, sleeps
+
+
+class DeviceTests(SysfsCase):
+    def test_render_node_resolves_to_pci_address_and_card_minor(self) -> None:
+        self.assertEqual(TENANCY.device_of("/dev/dri/renderD128", self.sysfs), (PDEV, [PDEV, "0"]))
+        self.assertEqual(TENANCY.device_of("/dev/dri/card1", self.sysfs), ("0000:10:00.0", ["0000:10:00.0", "1"]))
+
+    def test_non_drm_node_fails_closed(self) -> None:
+        with self.assertRaises(TENANCY.TenancyProbeError):
+            TENANCY.device_of("/dev/null", self.sysfs)
+
+
+class ParseTests(unittest.TestCase):
+    def test_header_only_means_no_clients(self) -> None:
+        self.assertEqual(TENANCY.parse_clients(HEADER), [])
+
+    def test_card_and_render_clients_and_spaced_command(self) -> None:
+        text = HEADER + client_line("Xorg", 2840, 0, 7, uid=0) + client_line("Web Content", 4003, 128, 9)
+        clients = TENANCY.parse_clients(text)
+        self.assertEqual([(c.command, c.tgid, c.minor, c.uid, c.client_id) for c in clients],
+                         [("Xorg", 2840, 0, 0, 7), ("Web Content", 4003, 128, 1000, 9)])
+        self.assertIn("on card0", clients[0].describe())
+        self.assertIn("on renderD128", clients[1].describe())
+
+    def test_unexpected_format_fails_closed(self) -> None:
+        for text in ("", "tgid dev\n", HEADER + "kwin 12 128\n", HEADER + client_line("kwin", 1, 128, 3).replace(" 3\n", " x\n")):
+            with self.subTest(text=text), self.assertRaises(TENANCY.TenancyProbeError):
+                TENANCY.parse_clients(text)
+
+    def test_fdinfo_cycles_sum_engines_per_client_and_skip_other_devices(self) -> None:
+        text = (fdinfo(10, 3, 7, {"rcs": 5, "ccs": 10}) + fdinfo(10, 4, 8, {"ccs": 1}, pdev="0000:10:00.0")
+                + "/proc/10/fdinfo/5:pos:\t0\n")
+        self.assertEqual(TENANCY.parse_fdinfo_cycles(text, PDEV), {(10, 7): 15})
+
+
+class ProbeTests(SysfsCase):
+    def test_empty_client_list_is_idle_without_activity_sampling(self) -> None:
+        runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, HEADER, "")})
+        holders, sleeps = self.probe(runner)
+        self.assertEqual((holders, sleeps), ([], []))
+        self.assertEqual(runner.calls, [["sudo", "-n", "cat", self.clients_path]])
+
+    def test_card_node_holder_counts_when_probing_the_render_node(self) -> None:
+        text = HEADER + client_line("kwin_wayland", 4003, 0, 11)
+        runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")},
+                            [fdinfo(4003, 9, 11, {"rcs": 100}), fdinfo(4003, 9, 11, {"rcs": 100})])
+        holders, sleeps = self.probe(runner)
+        self.assertEqual(sleeps, [TENANCY.ACTIVITY_INTERVAL_S])
+        self.assertEqual([(h.tgid, h.minor, h.active) for h in holders], [(4003, 0, False)])
+        self.assertIn("idle", holders[0].describe())
+
+    def test_activity_separates_idle_from_active_and_unknown(self) -> None:
+        text = (HEADER + client_line("Xorg", 2840, 0, 7) + client_line("llama-server", 5000, 128, 8)
+                + client_line("gone", 6000, 128, 9))
+        first = fdinfo(2840, 3, 7, {"rcs": 1482}) + fdinfo(5000, 4, 8, {"ccs": 10}) + fdinfo(6000, 5, 9, {"ccs": 1})
+        second = fdinfo(2840, 3, 7, {"rcs": 1482}) + fdinfo(5000, 4, 8, {"ccs": 900})
+        runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")}, [first, second])
+        holders, _ = self.probe(runner)
+        self.assertEqual([(h.tgid, h.active) for h in holders], [(2840, False), (5000, True), (6000, None)])
+
+    def test_activity_sampling_can_be_skipped(self) -> None:
+        text = HEADER + client_line("llama-server", 5000, 128, 8)
+        runner = FakeRunner({self.clients_path: subprocess.CompletedProcess([], 0, text, "")})
+        holders, sleeps = self.probe(runner, sample_activity=False)
+        self.assertEqual(([(h.tgid, h.active) for h in holders], sleeps), ([(5000, None)], []))
+
+    def test_falls_back_to_the_card_minor_directory(self) -> None:
+        minor_path = f"{TENANCY.DEBUGFS_DRI}/0/clients"
+        runner = FakeRunner({minor_path: subprocess.CompletedProcess([], 0, HEADER, "")})
+        holders, _ = self.probe(runner)
+        self.assertEqual(holders, [])
+        self.assertEqual([call[3] for call in runner.calls], [self.clients_path, minor_path])
+
+    def test_unreadable_client_list_fails_closed(self) -> None:
+        cases = (
+            subprocess.CompletedProcess([], 1, "", "sudo: a password is required"),
+            OSError("sudo missing"),
+            subprocess.TimeoutExpired(["sudo"], 30),
+        )
+        for result in cases:
+            with self.subTest(result=repr(result)):
+                runner = FakeRunner({self.clients_path: result})
+                with self.assertRaises(TENANCY.TenancyProbeError) as raised:
+                    self.probe(runner)
+                self.assertIn("cannot read the DRM client list", str(raised.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

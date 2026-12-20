@@ -621,22 +621,16 @@ if sys.argv[1] == "start":
         self.assertIsNone(BENCH_SPEC.new_gpu_faults(before, None))
         self.assertIsNone(BENCH_SPEC.new_gpu_faults(before, ["unrelated"]))
 
-    def test_gpu_holders_only_clears_an_idle_render_node(self) -> None:
-        def fuser(returncode: int, stdout: str = "", stderr: str = "") -> mock.Mock:
-            return mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
-
-        with mock.patch.object(BENCH_SPEC.subprocess, "run", return_value=fuser(1)):
+    def test_gpu_holders_only_clears_an_empty_client_list(self) -> None:
+        import gpu_tenancy
+        with mock.patch.object(BENCH_SPEC, "probe_holders", return_value=[]):
             self.assertEqual(BENCH_SPEC.gpu_holders(), [])
-        with mock.patch.object(BENCH_SPEC.subprocess, "run",
-                               return_value=fuser(0, " 4242", "/dev/dri/renderD128:")):
-            self.assertTrue(BENCH_SPEC.gpu_holders())
-        # fuser also exits 1 for a node that does not exist; only stderr tells that apart
-        with mock.patch.object(BENCH_SPEC.subprocess, "run",
-                               return_value=fuser(1, "", "Specified filename /dev/dri/renderD129 does not exist.")):
-            self.assertTrue(BENCH_SPEC.gpu_holders())
-        with mock.patch.object(BENCH_SPEC.subprocess, "run", return_value=fuser(0)):
-            self.assertTrue(BENCH_SPEC.gpu_holders())
-        with mock.patch.object(BENCH_SPEC.subprocess, "run", side_effect=OSError("no fuser")):
+        holder = gpu_tenancy.DrmClient("Xorg", 2840, 0, 0, 7, active=False)
+        with mock.patch.object(BENCH_SPEC, "probe_holders", return_value=[holder]):
+            self.assertEqual(BENCH_SPEC.gpu_holders(), [holder.describe()])
+        # an unreadable list (no sudo, missing node, changed format) counts as held
+        with mock.patch.object(BENCH_SPEC, "probe_holders",
+                               side_effect=gpu_tenancy.TenancyProbeError("sudo: a password is required")):
             self.assertTrue(BENCH_SPEC.gpu_holders())
 
     def test_launch_problems_names_what_makes_a_launch_unusable(self) -> None:

@@ -51,23 +51,19 @@ class GeometrySweepTests(unittest.TestCase):
     # Existing: require_sole_tenancy                                     #
     # ------------------------------------------------------------------ #
 
-    def test_empty_fuser_exit_one_proves_idle(self) -> None:
-        proc = subprocess.CompletedProcess(["fuser"], 1, "", "")
-        with (
-            mock.patch.object(SWEEP, "run", return_value=proc),
-            mock.patch.object(SWEEP, "require_tool", return_value="fuser"),
-        ):
+    def test_empty_client_list_proves_idle(self) -> None:
+        with mock.patch.object(SWEEP, "probe_holders", return_value=[]):
             SWEEP.require_sole_tenancy("/dev/dri/renderD128")
 
-    def test_holder_or_fuser_error_blocks_gpu_work(self) -> None:
-        cases = ((0, "1234 llama-bench"), (1, "permission denied"))
-        for returncode, output in cases:
-            with self.subTest(returncode=returncode, output=output):
-                proc = subprocess.CompletedProcess(["fuser"], returncode, output, "")
-                with (
-                    mock.patch.object(SWEEP, "run", return_value=proc),
-                    mock.patch.object(SWEEP, "require_tool", return_value="fuser"),
-                ):
+    def test_holder_or_unreadable_client_list_blocks_gpu_work(self) -> None:
+        import gpu_tenancy
+        outcomes = (
+            {"return_value": [gpu_tenancy.DrmClient("llama-bench", 1234, 128, 1000, 5)]},
+            {"side_effect": gpu_tenancy.TenancyProbeError("sudo: a password is required")},
+        )
+        for outcome in outcomes:
+            with self.subTest(outcome=outcome):
+                with mock.patch.object(SWEEP, "probe_holders", **outcome):
                     with self.assertRaises(SWEEP.SweepError):
                         SWEEP.require_sole_tenancy("/dev/dri/renderD128")
 

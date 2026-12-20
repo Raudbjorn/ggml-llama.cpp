@@ -234,52 +234,40 @@ class DistributionTests(unittest.TestCase):
                 self.assertNotIn("LLAMA_SPEC_DRAFT_TOPP", env)
         self.assertEqual(parent, original)
 
-    def test_owned_tenancy_uses_p02_attribution(self):
+    def test_owned_tenancy_uses_the_drm_client_list(self):
         bench = SimpleNamespace(RENDER_NODE="/dev/dri/renderD128", curve_children=Mock(return_value={124}))
-        for markers in ("", "m", "e", "cerm", " m e\n"):
-            with self.subTest(markers=markers):
-                result = subprocess.CompletedProcess(["fuser", bench.RENDER_NODE], 0,
-                                                     " 123 124\n", bench.RENDER_NODE + ": " + markers)
-                probes = []
-                with patch.object(VERIFY.subprocess, "run", return_value=result) as run:
-                    self.assertEqual(VERIFY.owned_tenancy(bench, SimpleNamespace(pid=123), probes), [123, 124])
-                run.assert_called_once_with(result.args, check=False, capture_output=True, text=True, timeout=30)
-                self.assertEqual(probes, [{"command": result.args, "returncode": 0, "stdout": result.stdout,
-                                          "stderr": result.stderr, "holders": [123, 124], "owned_pids": [123, 124],
-                                          "attribution_ok": True}])
+        clients = [VERIFY.gpu_tenancy.DrmClient("llama-server", 123, 128, 1000, 7),
+                   VERIFY.gpu_tenancy.DrmClient("llama-server", 124, 0, 1000, 8)]
+        probes = []
+        with patch.object(VERIFY.gpu_tenancy, "probe_holders", return_value=clients) as probe:
+            self.assertEqual(VERIFY.owned_tenancy(bench, SimpleNamespace(pid=123), probes), [123, 124])
+        probe.assert_called_once_with(bench.RENDER_NODE, sample_activity=False)
+        self.assertEqual(probes, [{"source": "drm-clients", "node": bench.RENDER_NODE,
+                                   "clients": [client.describe() for client in clients],
+                                   "holders": [123, 124], "owned_pids": [123, 124], "attribution_ok": True}])
 
-    def test_owned_tenancy_rejects_foreign_empty_failed_and_malformed_probes(self):
+    def test_owned_tenancy_rejects_foreign_and_empty_client_lists(self):
         bench = SimpleNamespace(RENDER_NODE="/dev/dri/renderD128", curve_children=Mock(return_value={124}))
-        label = bench.RENDER_NODE + ":"
-        for rc, stdout, stderr in ((0, "123 999", label + "m"), (0, "", label), (1, "", ""),
-                                   (2, "123", label), (-15, "123", label), (0, "0", label),
-                                   (0, "123m", label), (0, "123", ""), (0, "123", label + " unexpected"),
-                                   (0, "123", label + "\nPermission denied"),
-                                   (0, "123", "/dev/dri/renderD129:m")):
-            with self.subTest(rc=rc, stdout=stdout, stderr=stderr):
+        foreign = [VERIFY.gpu_tenancy.DrmClient("llama-server", 123, 128, 1000, 7),
+                   VERIFY.gpu_tenancy.DrmClient("kwin_wayland", 999, 0, 1000, 9)]
+        for clients in (foreign, []):
+            with self.subTest(clients=clients):
                 probes = []
-                result = subprocess.CompletedProcess(["fuser", bench.RENDER_NODE], rc, stdout, stderr)
-                with patch.object(VERIFY.subprocess, "run", return_value=result), self.assertRaises(ValueError):
+                with patch.object(VERIFY.gpu_tenancy, "probe_holders", return_value=clients), \
+                        self.assertRaises(ValueError):
                     VERIFY.owned_tenancy(bench, SimpleNamespace(pid=123), probes)
-                self.assertEqual((probes[0]["returncode"], probes[0]["stdout"], probes[0]["stderr"]),
-                                 (rc, stdout, stderr))
                 self.assertFalse(probes[0]["attribution_ok"])
 
-    def test_owned_tenancy_records_probe_exceptions_and_timeout_streams(self):
+    def test_owned_tenancy_records_an_unreadable_client_list(self):
         bench = SimpleNamespace(RENDER_NODE="/dev/dri/renderD128")
-        for error in (OSError("fuser missing"), subprocess.TimeoutExpired(["fuser", bench.RENDER_NODE], 30,
-                                                                         output=b"123", stderr=b"partial")):
-            with self.subTest(error=type(error).__name__):
-                probes = []
-                with patch.object(VERIFY.subprocess, "run", side_effect=error), self.assertRaises(type(error)):
-                    VERIFY.owned_tenancy(bench, SimpleNamespace(pid=123), probes)
-                saved = json.loads(json.dumps(probes))[0]
-                self.assertEqual(saved["command"], ["fuser", bench.RENDER_NODE])
-                self.assertIsNone(saved["returncode"])
-                self.assertFalse(saved["attribution_ok"])
-                self.assertEqual(saved["exception"], {"type": type(error).__name__, "message": str(error)})
-                self.assertEqual(saved["stdout"], "123" if isinstance(error, subprocess.TimeoutExpired) else "")
-                self.assertEqual(saved["stderr"], "partial" if isinstance(error, subprocess.TimeoutExpired) else "")
+        error = VERIFY.gpu_tenancy.TenancyProbeError("cannot read the DRM client list: sudo: a password is required")
+        probes = []
+        with patch.object(VERIFY.gpu_tenancy, "probe_holders", side_effect=error), \
+                self.assertRaises(VERIFY.gpu_tenancy.TenancyProbeError):
+            VERIFY.owned_tenancy(bench, SimpleNamespace(pid=123), probes)
+        saved = json.loads(json.dumps(probes))[0]
+        self.assertFalse(saved["attribution_ok"])
+        self.assertEqual(saved["exception"], {"type": "TenancyProbeError", "message": str(error)})
 
     def test_explicit_spawn_registers_p02_ownership_without_real_process(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -489,9 +477,8 @@ class DistributionTests(unittest.TestCase):
                                         _owned_servers={}, curve_children=lambda proc: set(), new_gpu_faults=Mock(return_value=["xe fault"] if fail == "fault" else []), post_json=post,
                                         apply_chat_template=lambda messages: messages[0]["content"])
                 prompts = [{"messages": [{"content": f"prompt {n}"}]} for n in range(3)]
-                probe_result = subprocess.CompletedProcess(["fuser", bench.RENDER_NODE], 0,
-                                                           "999" if fail == "tenancy" else "123", bench.RENDER_NODE + ":m")
-                probe_error = subprocess.TimeoutExpired(probe_result.args, 30, output=b"123", stderr=b"partial")
+                holder = VERIFY.gpu_tenancy.DrmClient("llama-server", 999 if fail == "tenancy" else 123, 128, 1000, 7)
+                probe_error = VERIFY.gpu_tenancy.TenancyProbeError("cannot read the DRM client list: timed out")
                 def preflight(_bench, observations, cancelled):
                     observations.append({"load1": 12 if fail == "load" and called else 0, "load_limit": 6})
                     if fail == "load" and called:
@@ -499,7 +486,7 @@ class DistributionTests(unittest.TestCase):
                         raise ValueError(observations[-1]["error"])
                     return observations[-1]
                 with patch.object(VERIFY, "preflight", side_effect=preflight), patch.object(VERIFY, "start_server", side_effect=start), \
-                     patch.object(VERIFY.subprocess, "run", return_value=probe_result,
+                     patch.object(VERIFY.gpu_tenancy, "probe_holders", return_value=[holder],
                                   side_effect=probe_error if fail == "probe_timeout" else None), \
                      patch.object(VERIFY.time, "monotonic", side_effect=range(0, 10000, 40)), \
                      patch.object(VERIFY.time, "sleep"):
@@ -526,7 +513,10 @@ class DistributionTests(unittest.TestCase):
                 if fail in {"tenancy", "probe_timeout"}:
                     self.assertEqual(len(saved["tenancy_probes"]), 1)
                     self.assertFalse(saved["tenancy_probes"][0]["attribution_ok"])
-                    self.assertEqual(saved["tenancy_probes"][0]["stdout"], "999" if fail == "tenancy" else "123")
+                    if fail == "tenancy":
+                        self.assertEqual(saved["tenancy_probes"][0]["holders"], [999])
+                    else:
+                        self.assertEqual(saved["tenancy_probes"][0]["exception"]["type"], "TenancyProbeError")
                 bench.new_gpu_faults.assert_called_once()
                 self.assertEqual(log.with_suffix(".responses.json").exists(), fail not in {"startup", "tenancy", "probe_timeout"})
 

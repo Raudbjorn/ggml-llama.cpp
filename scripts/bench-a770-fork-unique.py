@@ -20,9 +20,11 @@ SYCL performance plan. One `llama-bench -r 1` invocation per sample with
 overridable with `--ngl` for models too large to fully offload on the
 target device. Six samples per cell,
 paired percent samples (candidate/baseline - 1)*100 with 95% t-interval.
-The runner probes `fuser /dev/dri/renderD128` immediately before each
-leg; if any holder is reported, the leg is aborted with exit 70 and the
-holder text is printed to stderr. The runner never kills a holder.
+The runner reads the A770's DRM client list (debugfs, through `sudo -n`;
+it covers the card and render nodes) immediately before each leg; if any
+client is listed, or the list cannot be read, the leg is aborted with exit
+70 and the holders, marked idle or active, are printed to stderr. The
+runner never closes or kills a holder.
 
 By default both arms use `--bin-dir`. Supplying `--candidate-bin-dir`
 routes the candidate arm through an independently built `llama-bench`,
@@ -55,6 +57,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
 from bench_submission import DMESG_RE, parse_graph_profile_records as _parse_graph_profile_records
+from gpu_tenancy import DEFAULT_NODE, TenancyProbeError, describe_holders, probe_holders
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
 
@@ -360,7 +363,7 @@ Q8_0_BLOCK_BYTES = 34
 
 
 class SoleTenancyViolation(Exception):
-    """Raised when /dev/dri/renderD128 has any holder.
+    """Raised when the A770 has any DRM client, or its client list is unreadable.
 
     The campaign reports the holder text on stderr and exits 70.
     """
@@ -368,35 +371,22 @@ class SoleTenancyViolation(Exception):
     def __init__(self, holder_lines: list[str], probe_error: str | None = None):
         self.holder_lines = holder_lines
         self.probe_error = probe_error
-        head = "Sole tenancy violated: /dev/dri/renderD128 has holders."
         if probe_error:
-            head += f" Probe error: {probe_error}"
-        head += " Aborting leg. Retry when fuser exits 1 with no output."
+            head = f"Sole tenancy unproven: {probe_error}"
+        else:
+            head = "Sole tenancy violated: the A770 has DRM clients."
+        head += " Aborting leg. Retry when the client list is empty; never kill a holder."
         super().__init__(head + "\n" + "\n".join(holder_lines))
 
 
-def check_sole_tenancy(
-    fuser_path: str = "/dev/dri/renderD128",
-    runner=subprocess.run,
-    fuser_timeout: int = 30,
-) -> None:
-    """Non-mutating probe: raise SoleTenancyViolation if any holder exists."""
+def check_sole_tenancy(node: str = DEFAULT_NODE, **probe_options: Any) -> None:
+    """Non-mutating probe: raise SoleTenancyViolation if any DRM client holds the device."""
     try:
-        proc = runner(
-            ["fuser", fuser_path],
-            check=False, capture_output=True, text=True, timeout=fuser_timeout,
-        )
-    except Exception as exc:  # pragma: no cover
+        holders = probe_holders(node, **probe_options)
+    except TenancyProbeError as exc:
         raise SoleTenancyViolation([], probe_error=str(exc)) from exc
-    output = "\n".join(
-        part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip()
-    )
-    if proc.returncode == 1 and not output:
-        return
-    holders = output.splitlines() or [
-        f"<fuser exited {proc.returncode} without holder or error details>"
-    ]
-    raise SoleTenancyViolation(holders)
+    if holders:
+        raise SoleTenancyViolation(describe_holders(holders))
 
 
 def capture_dmesg(

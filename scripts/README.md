@@ -88,9 +88,9 @@ python scripts/sweep-a770-mmvq-geometry.py \
 ```
 
 The build phase is the only concurrent phase. Correctness and benchmark legs
-are sequential on `level_zero:0` and fail closed unless
-`fuser -v /dev/dri/renderD128` proves the render node is idle. The script never
-kills a holder. Benchmarking requires a valid correctness record for every
+are sequential on `level_zero:0` and fail closed unless the device's DRM client
+list (`scripts/perf/gpu_tenancy.py`, card and render nodes) is empty. The script
+never kills a holder. Benchmarking requires a valid correctness record for every
 tested geometry under the same source identity. Default identities hash HEAD,
 tracked diffs, and untracked contents; use `--tag` only when supplying an
 equally strong external identity. Benchmark output is one
@@ -137,6 +137,7 @@ are required so discarding sample 0 leaves two values for a Student-t interval.
 | `tool_bench.py` | Python benchmark analysis and plotting tool with inline dependency metadata. |
 | `tool_bench.sh` | Shell entry point/wrapper for the benchmark tool workflow. |
 | `server-bench.py` | Measures throughput of a running OpenAI-compatible `llama-server` and writes console summaries and plots. |
+| `perf/gpu_tenancy.py` | Shared sole-tenancy probe for the A770 harnesses. Reads the kernel's DRM client list (`sudo -n cat /sys/kernel/debug/dri/<bdf>/clients`), which covers `card0` and `renderD128` and sees processes that unprivileged `fuser` cannot; fails closed when the list cannot be read; marks each holder idle or active from two fdinfo `drm-cycles-*` samples (`sudo -n grep -r`). Never closes or signals a holder. Offline tests: `scripts/test_gpu_tenancy.py`. |
 | `perf/bench_spec.py` | A770 SYCL speculative-decoding and KV-type HTTP benchmark harness. Launches `llama-server`, executes fixed prompts, and records request/server evidence. `MODE=ab` runs a paired A/B of two server builds (ABBA launches, sole-tenancy gate, paired 95% CIs). |
 | `perf/bench_spec_speed.py` | Explicit qualified stochastic experiment using the existing HTTP, tenancy, fault, and process-ownership helpers. Requires a frozen four-model manifest and independent distribution/route qualification; paired-block max-t analysis preserves within-launch correlations. Offline tests: `python3 -m unittest scripts.test_bench_spec_speed`. |
 | `perf/prompts.jsonl` | Normal prompt fixture for speculative-decoding comparisons. |

@@ -22,6 +22,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
+
 A770_MAX_WORK_ITEMS: int = 1024
 
 
@@ -257,13 +260,13 @@ def build_matrix(
     return sorted(results, key=lambda item: (item["y"], item["subgroups"]))
 
 
-def require_sole_tenancy(render_node: str) -> None:
-    proc = run([require_tool("fuser"), "-v", render_node])
-    output = proc.stdout.strip()
-    if proc.returncode == 1 and not output:
-        return
-    detail = output or f"fuser exited {proc.returncode} without holder details"
-    raise SweepError(f"cannot prove render node is idle: {render_node}\n{detail}")
+def require_sole_tenancy(render_node: str, **probe_options: Any) -> None:
+    try:
+        holders = probe_holders(render_node, **probe_options)
+    except TenancyProbeError as exc:
+        raise SweepError(f"cannot prove render node is idle: {render_node}\n{exc}") from exc
+    if holders:
+        raise SweepError(f"render node is held: {render_node}\n" + "\n".join(describe_holders(holders)))
 
 
 def dmesg_faults() -> list[str]:

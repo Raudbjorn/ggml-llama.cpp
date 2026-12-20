@@ -367,22 +367,22 @@ class ProductCampaignTests(unittest.TestCase):
         )
         self.assertEqual(partial_argv[partial_argv.index("-ngl") + 1], "40")
 
-    def test_tenancy_probe_accepts_only_empty_exit_one(self) -> None:
-        cases = (
-            (1, "", "", False),
-            (0, "1234", "", True),
-            (1, "", "permission denied", True),
-            (2, "", "", True),
-        )
-        for returncode, stdout, stderr, should_raise in cases:
-            with self.subTest(returncode=returncode, stdout=stdout, stderr=stderr):
-                proc = mock.Mock(returncode=returncode, stdout=stdout, stderr=stderr)
-                runner = mock.Mock(return_value=proc)
-                if should_raise:
-                    with self.assertRaises(HARNESS.SoleTenancyViolation):
-                        HARNESS.check_sole_tenancy(runner=runner)
-                else:
-                    HARNESS.check_sole_tenancy(runner=runner)
+    def test_tenancy_gate_passes_only_an_empty_client_list(self) -> None:
+        import gpu_tenancy
+        holder = gpu_tenancy.DrmClient("kwin_wayland", 4003, 0, 1000, 11, active=False)
+        with mock.patch.object(HARNESS, "probe_holders", return_value=[]) as probe:
+            HARNESS.check_sole_tenancy()
+        probe.assert_called_once_with("/dev/dri/renderD128")
+        with mock.patch.object(HARNESS, "probe_holders", return_value=[holder]), \
+                self.assertRaises(HARNESS.SoleTenancyViolation) as raised:
+            HARNESS.check_sole_tenancy()
+        self.assertIn("kwin_wayland on card0", str(raised.exception))
+        self.assertIn("idle", str(raised.exception))
+        with mock.patch.object(HARNESS, "probe_holders",
+                               side_effect=gpu_tenancy.TenancyProbeError("sudo: a password is required")), \
+                self.assertRaises(HARNESS.SoleTenancyViolation) as raised:
+            HARNESS.check_sole_tenancy()
+        self.assertIn("unproven", str(raised.exception))
 
     def test_candidate_binary_requires_candidate_environment(self) -> None:
         argv = [
