@@ -18,8 +18,8 @@
 #include <optional>
 #include <algorithm>
 
-#undef FILENAME
-#define FILENAME "jinja-value"
+#undef JJ_FILENAME
+#define JJ_FILENAME "jinja-value"
 
 namespace jinja {
 
