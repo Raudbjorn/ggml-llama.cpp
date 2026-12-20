@@ -97,6 +97,7 @@
 #include "ggml-sycl/conv2d-dw.hpp"
 #include "ggml-sycl/conv2d-transpose.hpp"
 #include "ggml-sycl/turbo-wht.hpp"
+#include "ggml-sycl/persistent-cache-guard.hpp"
 #include "ggml-sycl/xe-kmd.hpp"
 #include "ggml-sycl/ssm_conv.hpp"
 #include "ggml-sycl/sycl_hw.hpp"
@@ -520,6 +521,7 @@ static ze_result_t get_zes_init_res() {
 
 static void initialize_sycl_begining() {
     ggml_sycl_xe_kmd_flush_log();
+    ggml_sycl_persistent_cache_guard_flush_log();
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
     //must be called in initialization stage, before any other Level Zero API calls
     GGML_SYCL_DEBUG("[SYCL] call %s\n", __func__);
