@@ -40,6 +40,7 @@ At the same level, the most recent specific instruction overrides an older or br
 - **Reuse existing infrastructure**: No new subsystems or invasive changes that risk breaking existing behavior
 - **Read before write**: Understand existing patterns; your changes must blend in with the surrounding codebase
 - **One commit per logical change**: Atomic, revertible. No "wip" commits left on branches intended for PR
+- **Git LFS and history hygiene**: Never run `git lfs migrate` on a pushed branch (it rewrites commit IDs and can convert unrelated tracked files into pointers). Add targeted `.gitattributes` rules before committing large files, and run `git merge-base origin/master HEAD` after any history operation to confirm shared ancestry before pushing.
 
 ## Project Overview
 
