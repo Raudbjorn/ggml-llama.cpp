@@ -215,10 +215,83 @@ inline std::pair<std::string, bool> truncate_sentence_boundary(const std::string
     return { result, result.size() < clean_content.size() };
 }
 
+// Sanitize prose (strip inbound self-attribution tags and collapse whitespace)
+// while keeping markdown fenced code blocks intact.
+inline std::string sanitize_prose_preserving_code(const std::string & text, bool preserve_newlines) {
+    std::istringstream iss(text);
+    std::string line;
+    std::ostringstream out;
+    std::ostringstream prose_buf;
+    bool in_fence = false;
+    std::string fence_marker;
+    bool first_segment = true;
+
+    auto flush_prose = [&]() {
+        const std::string raw = prose_buf.str();
+        prose_buf.str("");
+        prose_buf.clear();
+        std::string s = strip_inbound_self_tags(raw);
+        s = collapse_horizontal_whitespace(s, preserve_newlines);
+        if (!s.empty()) {
+            if (!first_segment) {
+                out << "\n";
+            }
+            out << s;
+            first_segment = false;
+        }
+    };
+
+    while (std::getline(iss, line)) {
+        std::string trimmed = line;
+        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) {
+            trimmed.erase(trimmed.begin());
+        }
+        if (!in_fence) {
+            if (trimmed.rfind("```", 0) == 0) {
+                flush_prose();
+                size_t ticks = 0;
+                while (ticks < trimmed.size() && trimmed[ticks] == '`') {
+                    ++ticks;
+                }
+                fence_marker.assign(ticks, '`');
+                in_fence = true;
+                if (!first_segment) {
+                    out << "\n";
+                }
+                out << line << "\n";
+                first_segment = false;
+            } else {
+                prose_buf << line << "\n";
+            }
+        } else {
+            out << line << "\n";
+            if (trimmed.rfind(fence_marker, 0) == 0 && trimmed.size() >= fence_marker.size()) {
+                bool only_ticks_and_ws = true;
+                for (size_t i = fence_marker.size(); i < trimmed.size(); ++i) {
+                    if (trimmed[i] != '`' && !std::isspace(static_cast<unsigned char>(trimmed[i]))) {
+                        only_ticks_and_ws = false;
+                        break;
+                    }
+                }
+                if (only_ticks_and_ws) {
+                    in_fence = false;
+                }
+            }
+        }
+    }
+    flush_prose();
+    std::string result = out.str();
+    while (!result.empty() && result.back() == '\n') {
+        result.pop_back();
+    }
+    return result;
+}
+
 inline std::vector<PreparedProposer> prepare_proposers(
         const std::vector<ProposerInput> & responses,
         size_t max_chars,
-        bool preserve_newlines = true) {
+        bool preserve_newlines = true,
+        bool preserve_code = false) {
     std::vector<PreparedProposer> out;
     for (const auto & r : responses) {
         if (!r.ok) {
@@ -226,13 +299,17 @@ inline std::vector<PreparedProposer> prepare_proposers(
         }
         auto [inline_think, visible] = split_think_trace(r.content);
         (void) inline_think;
-        std::string clean = strip_zero_width_watermarks(visible);
-        clean = strip_inbound_self_tags(clean);
-        clean = collapse_horizontal_whitespace(clean, preserve_newlines);
+        std::string clean = trim_whitespace(strip_zero_width_watermarks(visible));
         if (clean.empty()) {
             continue;
         }
-        auto [prompt_content, truncated] = truncate_sentence_boundary(clean, max_chars);
+        std::string for_prompt = preserve_code
+            ? clean
+            : sanitize_prose_preserving_code(clean, preserve_newlines);
+        if (for_prompt.empty()) {
+            continue;
+        }
+        auto [prompt_content, truncated] = truncate_sentence_boundary(for_prompt, max_chars);
         PreparedProposer p;
         p.model = r.model;
         p.clean_content = std::move(clean);

@@ -86,6 +86,21 @@ inline std::vector<CodeBlock> extract_code_blocks(const std::string & text) {
 inline std::string pick_primary_code_block(const std::string & text) {
     const auto blocks = extract_code_blocks(text);
     if (!blocks.empty()) {
+        const CodeBlock * best_cpp = nullptr;
+        for (const auto & b : blocks) {
+            std::string lang = b.lang;
+            for (char & c : lang) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (lang == "cpp" || lang == "c++" || lang == "cc" || lang == "cxx" || lang == "c") {
+                if (!best_cpp || b.code.size() > best_cpp->code.size()) {
+                    best_cpp = &b;
+                }
+            }
+        }
+        if (best_cpp) {
+            return best_cpp->code;
+        }
         const CodeBlock * best = &blocks[0];
         for (const auto & b : blocks) {
             if (b.code.size() > best->code.size()) {
@@ -100,6 +115,21 @@ inline std::string pick_primary_code_block(const std::string & text) {
         return text.substr(inc);
     }
     return "";
+}
+
+inline std::string shell_single_quote(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('\'');
+    for (char c : s) {
+        if (c == '\'') {
+            out.append("'\\''");
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('\'');
+    return out;
 }
 
 inline std::string replace_all(std::string s, const std::string & from, const std::string & to) {
@@ -233,15 +263,26 @@ inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, cons
     }
 
 #if defined(__unix__) || defined(__APPLE__)
-    char tmpl[] = "/tmp/llama-fission-cand-XXXXXX";
-    const int fd = mkstemp(tmpl);
+    std::string temp_dir = "/tmp";
+    if (const char * env_tmp = std::getenv("TMPDIR")) {
+        if (env_tmp[0] != '\0') {
+            temp_dir = env_tmp;
+        }
+    }
+    while (temp_dir.size() > 1 && temp_dir.back() == '/') {
+        temp_dir.pop_back();
+    }
+    const std::string tmpl_str = (temp_dir == "/" ? "/" : temp_dir + "/") + "llama-fission-cand-XXXXXX";
+    std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
+    tmpl.push_back('\0');
+    const int fd = mkstemp(tmpl.data());
     if (fd < 0) {
         res.ran = false;
         res.output = "Failed to create temp file for verification.";
         return res;
     }
     close(fd);
-    const std::string path(tmpl);
+    const std::string path(tmpl.data());
     {
         std::ofstream ofs(path, std::ios::binary);
         ofs << res.code;
@@ -253,20 +294,15 @@ inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, cons
         }
     }
 
-    std::string cmd = replace_all(verify_cmd_template, "{file}", path);
+    const std::string quoted_path = shell_single_quote(path);
+    std::string cmd = replace_all(verify_cmd_template, "\"{file}\"", quoted_path);
+    cmd = replace_all(cmd, "'{file}'", quoted_path);
+    cmd = replace_all(cmd, "{file}", quoted_path);
     if (cmd == verify_cmd_template) {
-        cmd += " " + path;
+        cmd += " " + quoted_path;
     }
     std::ostringstream full_cmd;
-    full_cmd << "timeout --kill-after=2 " << timeout_sec << " bash -c '";
-    for (char c : cmd) {
-        if (c == '\'') {
-            full_cmd << "'\\''";
-        } else {
-            full_cmd << c;
-        }
-    }
-    full_cmd << "' 2>&1";
+    full_cmd << "timeout --kill-after=2 " << timeout_sec << " bash -c " << shell_single_quote(cmd) << " 2>&1";
 
     FILE * pipe = popen(full_cmd.str().c_str(), "r");
     if (!pipe) {
@@ -293,7 +329,7 @@ inline VerifyResult run_verify_cmd(const std::string & verify_cmd_template, cons
     std::remove(path.c_str());
 
     res.ran = true;
-    if (WIFEXITED(status)) {
+    if (status != -1 && WIFEXITED(status)) {
         res.exit_code = WEXITSTATUS(status);
     } else {
         res.exit_code = -1;

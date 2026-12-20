@@ -108,8 +108,8 @@ int run_self_tests() {
         ok = false;
     }
 
-    // 6. Code block extraction (picks largest fenced block)
-    const std::string md = "Intro\n```bash\necho hi\n```\nMain:\n```cpp\nint main() {\n    return 0;\n}\n```\n";
+    // 6. Code block extraction (prefers C/C++ block over larger non-C++ block)
+    const std::string md = "Intro\n```bash\necho hi this is a much longer shell snippet for building and running\n```\nMain:\n```cpp\nint main() {\n    return 0;\n}\n```\n";
     ok &= assert_eq(fission::pick_primary_code_block(md), "int main() {\n    return 0;\n}\n", "pick_primary_code_block");
 
     // 7. Rank parser
@@ -139,8 +139,32 @@ int run_self_tests() {
     assert_sandbox("env -S 'evil /bwrap' {file}", false);
     assert_sandbox("", false);
 
+    // 9. Preserve C++ code (array subscripts and string literal spaces) in prepare_proposers
+    fission::ProposerInput code_prop;
+    code_prop.model = "branch#1";
+    code_prop.content =
+        "Note [#1]  with   spaces.\n"
+        "```cpp\n"
+        "int a[2] = {1, 2};\n"
+        "std::string s = \"a  b\";\n"
+        "return a[0] != 1;\n"
+        "```\n";
+    code_prop.ok = true;
+    auto code_prepped = fission::prepare_proposers({ code_prop }, 1000, true, false);
+    if (code_prepped.size() != 1 ||
+        code_prepped[0].clean_content.find("int a[2] = {1, 2};") == std::string::npos ||
+        code_prepped[0].clean_content.find("return a[0] != 1;") == std::string::npos ||
+        code_prepped[0].clean_content.find("\"a  b\"") == std::string::npos ||
+        code_prepped[0].prompt_content.find("int a[2] = {1, 2};") == std::string::npos ||
+        code_prepped[0].prompt_content.find("return a[0] != 1;") == std::string::npos ||
+        code_prepped[0].prompt_content.find("\"a  b\"") == std::string::npos ||
+        code_prepped[0].prompt_content.find("[#1]") != std::string::npos) {
+        std::cerr << "FAIL prepare_proposers.preserve_code_fenced\n";
+        ok = false;
+    }
+
     if (ok) {
-        std::cout << "ALL 8 llama-fission SELF-TESTS PASSED\n";
+        std::cout << "ALL 9 llama-fission SELF-TESTS PASSED\n";
         return 0;
     }
     return 1;
@@ -224,6 +248,10 @@ int main(int argc, char ** argv) {
     if (cfg.prompt.empty()) {
         if (!cfg.prompt_file.empty()) {
             std::ifstream ifs(cfg.prompt_file);
+            if (!ifs) {
+                std::cerr << "Error: could not open prompt file: " << cfg.prompt_file << "\n";
+                return 2;
+            }
             std::ostringstream oss;
             oss << ifs.rdbuf();
             cfg.prompt = oss.str();
@@ -271,6 +299,7 @@ int main(int argc, char ** argv) {
     const std::string sys_prompt = cfg.system_prompt.empty() ? profile.system_hint : cfg.system_prompt;
 
     std::string final_answer;
+    bool verification_failed = false;
     fission::json report;
     report["mode"] = effective_mode;
     report["strategy"] = effective_strategy;
@@ -283,7 +312,8 @@ int main(int argc, char ** argv) {
         { "error", route.error }
     };
 
-    if (effective_strategy == "single" || cfg.samples == 1) {
+    const bool run_code_verify = (effective_strategy == "code-verify" && !cfg.verify_cmd.empty());
+    if (effective_strategy == "single" || (cfg.samples == 1 && !run_code_verify)) {
         auto r = client.chat_complete(
             "single", sys_prompt, cfg.prompt,
             profile.temperatures[0], profile.top_p, profile.top_k, profile.presence_penalty,
@@ -325,7 +355,8 @@ int main(int argc, char ** argv) {
         report["branch_wall_ms"] = branch_wall_s * 1000.0;
         report["aggregate_branch_tok_per_sec"] = (branch_wall_s > 0.0) ? (total_branch_tokens / branch_wall_s) : 0.0;
 
-        auto proposers = fission::prepare_proposers(branches, cfg.proposer_max_chars);
+        const bool preserve_code = (run_code_verify || effective_mode == "coding");
+        auto proposers = fission::prepare_proposers(branches, cfg.proposer_max_chars, true, preserve_code);
         if (proposers.empty()) {
             std::cerr << "Error: all proposer branches failed:\n";
             for (const auto & b : branches) {
@@ -334,7 +365,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
 
-        if (effective_strategy == "code-verify" && !cfg.verify_cmd.empty()) {
+        if (run_code_verify) {
             // Stage 3A: Execution-verified Best-of-N with Fission debate/repair loop
             std::vector<fission::PreparedProposer> passing;
             std::vector<std::string> diagnostics;
@@ -358,6 +389,7 @@ int main(int argc, char ** argv) {
 
             if (passing.size() == 1) {
                 final_answer = passing[0].clean_content;
+                report["verified"] = true;
             } else if (passing.size() > 1) {
                 // Rank passing candidates via /v1/decision if enabled
                 if (cfg.use_decision_api) {
@@ -372,6 +404,7 @@ int main(int argc, char ** argv) {
                 } else {
                     final_answer = passing[0].clean_content;
                 }
+                report["verified"] = true;
             } else {
                 // 0 passed -> run Fission code-repair rounds feeding exact verifier stderr
                 bool repaired = false;
@@ -382,15 +415,21 @@ int main(int argc, char ** argv) {
                         0.25 + 0.1 * r, profile.top_p, profile.top_k, 0.0,
                         cfg.max_tokens, cfg.enable_thinking, 7001 + r);
                     if (!rep.ok) {
+                        report["repair_round_" + std::to_string(r + 1)] = {
+                            { "passed", false },
+                            { "error", rep.error }
+                        };
                         continue;
                     }
                     auto [th, vis] = fission::split_think_trace(rep.content);
                     (void) th;
-                    const std::string clean_rep = fission::trim_whitespace(vis);
+                    const std::string clean_rep = fission::trim_whitespace(fission::strip_zero_width_watermarks(vis));
                     auto vr = fission::run_verify_cmd(cfg.verify_cmd, clean_rep, cfg.verify_timeout_sec);
                     report["repair_round_" + std::to_string(r + 1)] = {
                         { "passed", vr.passed },
                         { "exit_code", vr.exit_code },
+                        { "tokens", rep.predicted_tokens },
+                        { "tok_per_sec", rep.tok_per_sec },
                         { "output", vr.output.substr(0, 600) }
                     };
                     final_answer = clean_rep;
@@ -403,6 +442,13 @@ int main(int argc, char ** argv) {
                         rp.prompt_content = fission::escape_proposer_delimiters(clean_rep);
                         proposers.push_back(std::move(rp));
                         diagnostics.push_back(vr.output.substr(0, 1500));
+                    }
+                }
+                report["verified"] = repaired;
+                if (!repaired) {
+                    verification_failed = true;
+                    if (final_answer.empty()) {
+                        final_answer = proposers[0].clean_content;
                     }
                 }
             }
@@ -430,29 +476,51 @@ int main(int argc, char ** argv) {
         } else {
             // Stage 3C: Optional debate round(s) followed by Fission synthesis
             if (effective_strategy == "debate" && proposers.size() >= 2) {
+                const size_t max_conc = static_cast<size_t>(std::max(1, cfg.concurrency));
                 for (int r = 0; r < cfg.rounds; ++r) {
-                    std::vector<std::future<fission::ProposerInput>> dfuts;
-                    for (size_t i = 0; i < proposers.size(); ++i) {
-                        std::vector<fission::PreparedProposer> others;
-                        for (size_t j = 0; j < proposers.size(); ++j) {
-                            if (i != j) {
-                                others.push_back(proposers[j]);
+                    std::vector<fission::ProposerInput> next_branches;
+                    next_branches.reserve(proposers.size());
+                    for (size_t base = 0; base < proposers.size(); base += max_conc) {
+                        const size_t end = std::min(proposers.size(), base + max_conc);
+                        if (max_conc == 1) {
+                            const size_t i = base;
+                            std::vector<fission::PreparedProposer> others;
+                            for (size_t j = 0; j < proposers.size(); ++j) {
+                                if (i != j) {
+                                    others.push_back(proposers[j]);
+                                }
                             }
-                        }
-                        const std::string dp = fission::build_debate_prompt(cfg.prompt, proposers[i], others);
-                        const double temp = profile.temperatures[i % profile.temperatures.size()];
-                        dfuts.push_back(std::async(std::launch::async, [&, i, dp, temp]() {
-                            return client.chat_complete(
+                            const std::string dp = fission::build_debate_prompt(cfg.prompt, proposers[i], others);
+                            const double temp = profile.temperatures[i % profile.temperatures.size()];
+                            next_branches.push_back(client.chat_complete(
                                 "debate#" + std::to_string(i + 1), sys_prompt, dp,
                                 temp, profile.top_p, profile.top_k, profile.presence_penalty,
-                                cfg.max_tokens, cfg.enable_thinking, 3001 + static_cast<int>(i));
-                        }));
+                                cfg.max_tokens, cfg.enable_thinking, 3001 + static_cast<int>(i)));
+                        } else {
+                            std::vector<std::future<fission::ProposerInput>> dfuts;
+                            dfuts.reserve(end - base);
+                            for (size_t i = base; i < end; ++i) {
+                                std::vector<fission::PreparedProposer> others;
+                                for (size_t j = 0; j < proposers.size(); ++j) {
+                                    if (i != j) {
+                                        others.push_back(proposers[j]);
+                                    }
+                                }
+                                const std::string dp = fission::build_debate_prompt(cfg.prompt, proposers[i], others);
+                                const double temp = profile.temperatures[i % profile.temperatures.size()];
+                                dfuts.push_back(std::async(std::launch::async, [&, i, dp, temp]() {
+                                    return client.chat_complete(
+                                        "debate#" + std::to_string(i + 1), sys_prompt, dp,
+                                        temp, profile.top_p, profile.top_k, profile.presence_penalty,
+                                        cfg.max_tokens, cfg.enable_thinking, 3001 + static_cast<int>(i));
+                                }));
+                            }
+                            for (auto & f : dfuts) {
+                                next_branches.push_back(f.get());
+                            }
+                        }
                     }
-                    std::vector<fission::ProposerInput> next_branches;
-                    for (auto & f : dfuts) {
-                        next_branches.push_back(f.get());
-                    }
-                    auto next_proposers = fission::prepare_proposers(next_branches, cfg.proposer_max_chars);
+                    auto next_proposers = fission::prepare_proposers(next_branches, cfg.proposer_max_chars, true, preserve_code);
                     if (!next_proposers.empty()) {
                         proposers = std::move(next_proposers);
                     }
@@ -487,6 +555,10 @@ int main(int argc, char ** argv) {
         std::cout << report.dump(2) << "\n";
     } else {
         std::cout << final_answer << "\n";
+    }
+    if (verification_failed) {
+        std::cerr << "Error: verification failed after exhausting all candidates and repair rounds.\n";
+        return 1;
     }
     return 0;
 }
