@@ -183,6 +183,9 @@ LLAMA_API bool llama_model_shares_target_kv(const struct llama_model * model);
 // packed [token id, probability] pairs with llama_get_logits().
 LLAMA_API void llama_set_mtp_chain(struct llama_context * ctx, bool value);
 
+// Run any pending scheduler reservation now (no-op if already reserved).
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);

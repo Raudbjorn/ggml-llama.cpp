@@ -1078,6 +1078,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+    backend_buf_exp_size.assign(backend_ptrs.size(), 0);
 
     // Copy only the experts used by the split, including when no cache is configured.
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
@@ -1189,8 +1190,9 @@ void llama_context::sched_reserve() {
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
+        std::vector<size_t> sizes_pp(model.no_alloc() ? backend_ptrs.size() : 0);
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
-                model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
+                model.no_alloc(), model.no_alloc() ? sizes_pp.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n",
@@ -1201,11 +1203,15 @@ void llama_context::sched_reserve() {
                     /*.parallel   =*/ false,
                     /*.op_offload =*/ cparams.op_offload,
                 });
-                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+                        model.no_alloc(), model.no_alloc() ? sizes_pp.data() : nullptr);
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
             }
+        }
+        for (size_t i = 0; i < sizes_pp.size(); ++i) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_pp[i]);
         }
 
         n_splits_pp        = ggml_backend_sched_get_n_splits(sched.get());
@@ -1232,9 +1238,14 @@ void llama_context::sched_reserve() {
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
     } else {
-        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+        std::vector<size_t> sizes_tg(model.no_alloc() ? backend_ptrs.size() : 0);
+        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc(),
+                                  model.no_alloc() ? sizes_tg.data() : nullptr);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
+        }
+        for (size_t i = 0; i < sizes_tg.size(); ++i) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_tg[i]);
         }
 
         n_splits_tg        = ggml_backend_sched_get_n_splits(sched.get());
@@ -1247,7 +1258,7 @@ void llama_context::sched_reserve() {
     // that graph as a subset of the pp graph: the scheduler's copy of the output indices is empty
     // then, the two free blocks it kept apart merge, and best fit places the tensors above them
     // differently (11 MiB more for a 512-row ubatch of a Qwen4Exp head). Reserve that shape too.
-    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         std::vector<size_t> sizes_catchup(model.no_alloc() ? backend_ptrs.size() : 0);
         auto * gf = graph_reserve(n_tokens, n_seqs, 0, mctx.get(), model.no_alloc(),
                                   model.no_alloc() ? sizes_catchup.data() : nullptr);
@@ -1270,7 +1281,14 @@ void llama_context::sched_reserve() {
                 // [TAG_RESERVE_DIAG_DECAY]
                 // the `inp_diag_decay` tensor size scales with `n_seq_tokens^2` which
                 // makes `n_seqs == 1` use more memory for the compute graph compared to `n_seqs > 1`
-                gf = graph_reserve(n_tokens, 1,      n_outputs_pp, mctx.get(), model.no_alloc());
+                {
+                    std::vector<size_t> sizes_diag(model.no_alloc() ? backend_ptrs.size() : 0);
+                    gf = graph_reserve(n_tokens, 1, n_outputs_pp, mctx.get(), model.no_alloc(),
+                                       model.no_alloc() ? sizes_diag.data() : nullptr);
+                    for (size_t i = 0; i < sizes_diag.size(); ++i) {
+                        backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes_diag[i]);
+                    }
+                }
                 break;
             default:
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc());
@@ -2016,6 +2034,20 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
+    if (model.no_alloc()) {
+        buf_layer_inp_dev.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
+        if (!buf_layer_inp_dev) {
+            cparams.embeddings_layer_inp_dev = false;
+            layer_inp_dev     = nullptr;
+            layer_inp_dev_dev = nullptr;
+            ctx_layer_inp_dev.reset();
+            return;
+        }
+        layer_inp_dev->buffer = buf_layer_inp_dev.get();
+        layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
+        return;
+    }
+
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
@@ -2082,7 +2114,22 @@ bool llama_context::h_nextn_dev_alloc() {
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
-    buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(h_nextn_dev_dev);
+    if (model.no_alloc()) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(h_nextn_dev_dev, &props);
+        if (!props.caps.events) {
+            return fail("the device has no events");
+        }
+        buf_h_nextn_dev.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0));
+        if (!buf_h_nextn_dev) {
+            return fail("failed to allocate the h_nextn device buffer");
+        }
+        h_nextn_dev->buffer = buf_h_nextn_dev.get();
+        return true;
+    }
+
+    buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), buft));
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
@@ -4918,6 +4965,18 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    if (buf_layer_inp_dev) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf_layer_inp_dev.get());
+        ret[buft].context += model.no_alloc()
+            ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_layer_inp_dev.get(), buft)
+            : ggml_backend_buffer_get_size(buf_layer_inp_dev.get());
+    }
+    if (buf_h_nextn_dev) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf_h_nextn_dev.get());
+        ret[buft].context += model.no_alloc()
+            ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx_h_nextn_dev.get(), buft)
+            : ggml_backend_buffer_get_size(buf_h_nextn_dev.get());
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -5613,6 +5672,12 @@ bool llama_model_shares_target_kv(const llama_model * model) {
 
 void llama_set_mtp_chain(llama_context * ctx, bool value) {
     ctx->set_mtp_chain(value);
+}
+
+void llama_sched_reserve(llama_context * ctx) {
+    if (ctx) {
+        ctx->sched_reserve();
+    }
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
