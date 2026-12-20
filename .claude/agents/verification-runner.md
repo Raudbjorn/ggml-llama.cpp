@@ -89,7 +89,7 @@ with branch and trailer lines supplied. Ask only for inputs needed for the assig
   internal checkouts and `git bisect reset` in the contract's disposable worktree are excepted.
   Commit only when asked, with `git commit -- <paths>` and the brief's trailers.
 - Kill processes you did not start, stop or start services, or use sudo for anything but
-  `sudo -n dmesg`.
+  `sudo -n dmesg` and the read-only tenancy reads in `docs/development/agents.md`.
 - Report success without the output line that shows it.
 
 ## Report
