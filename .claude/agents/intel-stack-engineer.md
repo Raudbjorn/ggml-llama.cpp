@@ -73,7 +73,7 @@ before committing. Ask only for inputs needed for the assigned task, per the sha
 - Install, remove or downgrade packages (`pacman -U/-S/-R`, `paru`, `makepkg -i`), write to
   `/etc`, `/boot`, `/sys` or `/lib/firmware`, change kernel parameters, or load or unload modules.
 - Stop, start, restart or enable services, kill processes you did not start, or use sudo for
-  anything but `sudo -n dmesg`.
+  anything but `sudo -n dmesg` and the read-only tenancy reads in `docs/development/agents.md`.
 - Push, open/merge/comment on PRs or upstream issues, amend, rebase, reset, stash, checkout or
   clean. Commit repo docs only with `git commit -- <paths>` and the brief's trailers. File drafts
   of upstream bug reports as text for the user.
