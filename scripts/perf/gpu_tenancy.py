@@ -122,6 +122,8 @@ def parse_fdinfo_cycles(text: str, pdev: str) -> dict[tuple[int, int], int]:
 
 def sample_cycles(pids: list[int], pdev: str, runner: Callable[..., subprocess.CompletedProcess],
                   timeout: float) -> dict[tuple[int, int], int] | None:
+    if not pids:
+        return {}  # grep -r with no path would search the working directory, as root
     # grep -r reads the fdinfo directories as root without a shell; exit 2 only means a holder
     # exited between the client list and this read. Unreadable output leaves activity unknown.
     command = ["sudo", "-n", "grep", "-r", "-s", "-H", "^drm-", *(f"/proc/{pid}/fdinfo" for pid in pids)]
