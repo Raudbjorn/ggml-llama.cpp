@@ -50,6 +50,19 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// Context shift and cache reuse call common_memory::seq_add, which shifts the draft context too.
+// A draft context with memory that cannot shift (TurboQuant K) would abort on its next update.
+static bool server_memory_can_shift(llama_context * ctx_tgt, llama_context * ctx_dft) {
+    if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
+        return false;
+    }
+    if (ctx_dft == nullptr) {
+        return true;
+    }
+    llama_memory_t mem_dft = llama_get_memory(ctx_dft);
+    return mem_dft == nullptr || llama_memory_can_shift(mem_dft);
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -1684,7 +1697,7 @@ private:
         // the helper only knows about the built-in video decoder
         mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
 
-        if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
+        if (!server_memory_can_shift(ctx_tgt, ctx_dft)) {
             if (params_base.ctx_shift) {
                 params_base.ctx_shift = false;
                 SRV_WRN("%s\n", "ctx_shift is not supported by this context, it will be disabled");
@@ -4600,7 +4613,7 @@ private:
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
-                                    llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    server_memory_can_shift(ctx_tgt, slot.ctx_dft) &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
