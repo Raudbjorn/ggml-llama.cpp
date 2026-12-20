@@ -702,6 +702,7 @@ static void common_params_fit_impl(
 
     struct extra_placement_key {
         uint32_t n_ctx           = 0;
+        uint32_t parent_n_ctx    = 0;
         int32_t  n_gpu_layers    = 0;
         bool     use_extra_bufts = false;
         std::vector<float> tensor_split;
@@ -709,6 +710,7 @@ static void common_params_fit_impl(
 
         bool operator==(const extra_placement_key & o) const {
             return n_ctx == o.n_ctx &&
+                   parent_n_ctx == o.parent_n_ctx &&
                    n_gpu_layers == o.n_gpu_layers &&
                    use_extra_bufts == o.use_extra_bufts &&
                    tensor_split == o.tensor_split &&
@@ -719,9 +721,12 @@ static void common_params_fit_impl(
         }
     };
 
-    auto make_extra_key = [&](const llama_model_params * mparams_main, bool track_placement) {
+    auto make_extra_key = [&](const llama_model_params * mparams_main, bool track_placement, bool track_parent_ctx) {
         extra_placement_key k;
         k.n_ctx = extra->fixed_ctx ? extra->cparams->n_ctx : cparams->n_ctx;
+        if (track_parent_ctx) {
+            k.parent_n_ctx = cparams->n_ctx;
+        }
         if (track_placement && mparams_main != nullptr) {
             k.n_gpu_layers    = mparams_main->n_gpu_layers;
             k.use_extra_bufts = mparams_main->use_extra_bufts;
@@ -749,7 +754,7 @@ static void common_params_fit_impl(
         }
 
         const bool track_placement = extra->shares_model || extra_needs_parent;
-        extra_placement_key cur_key = make_extra_key(mparams_main, track_placement);
+        extra_placement_key cur_key = make_extra_key(mparams_main, track_placement, extra_needs_parent);
 
         if (dmds_extra.empty() || extra_key_cached != cur_key) {
             std::vector<ggml_backend_dev_t> devs_extra;
@@ -778,7 +783,7 @@ static void common_params_fit_impl(
                         LOG_INF("%s: the extra model does not measure on its own (%s), measuring it next to the main model\n",
                                 __func__, e.what());
                         extra_needs_parent = true;
-                        cur_key = make_extra_key(mparams_main, true);
+                        cur_key = make_extra_key(mparams_main, true, true);
                     }
                 }
                 if (extra_needs_parent) {
