@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "fattn-onednn.hpp"
-#include "fattn-tile.hpp"
+#include "fattn.hpp"
 #include "convert.hpp"
 
 // set minimum query length to treat as prefill (32)
@@ -256,16 +256,6 @@ catch (const std::exception & e) {
     // fallback costs one build rather than one per call.
     GGML_LOG_WARN("%s: oneDNN SDPA partition build failed (%s); falling back to TILE kernel\n", __func__, e.what());
     return {};
-}
-
-static void ggml_sycl_flash_attn_ext_onednn_fallback(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-    if (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type)) {
-        ggml_sycl_flash_attn_ext_vec(ctx, dst);
-        return;
-    }
-    ggml_sycl_flash_attn_ext_tile(ctx, dst);
 }
 
 void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {

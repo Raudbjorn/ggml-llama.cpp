@@ -1160,10 +1160,9 @@ int main() {
     // checks non-MKL dispatch on the same inputs.
     const char * mkl_env    = getenv("GGML_SYCL_ENABLE_MKL_FA");
     const char * onednn_env = getenv("GGML_SYCL_FA_ONEDNN");
-    const char * dnn_env    = getenv("GGML_SYCL_ENABLE_DNN");
+    // GGML_SYCL_ENABLE_DNN gates oneDNN GEMM only; SDPA routing ignores it.
     const bool mkl_enabled    = !mkl_env || strcmp(mkl_env, "0") != 0;
-    const bool onednn_off     = (onednn_env && strcmp(onednn_env, "0") == 0) ||
-                                (dnn_env    && strcmp(dnn_env, "0") == 0);
+    const bool onednn_off     = onednn_env && strcmp(onednn_env, "0") == 0;
     const char * prefill = !mkl_enabled ? "fallback" : (onednn_off ? "mkl" : "prefill");
     printf("\n[4c] flash attention %s prefill (d=128, n_q=64, GQA 4:1, n_kv>=1024) - GATE, f16 + q8_0\n", prefill);
     for (int64_t n_kv : {1024, 2048}) {
