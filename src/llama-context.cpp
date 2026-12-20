@@ -1331,7 +1331,8 @@ void llama_context::synchronize() {
         memory->on_graph_compute_synced(sync_failure.status);
     }
     if (sync_failure.status != GGML_STATUS_SUCCESS) {
-        last_sync_status = sync_failure.status;
+        last_sync_status      = sync_failure.status;
+        last_sync_device_lost = (sync_failure.cause == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST);
         LLAMA_LOG_ERROR("%s: backend synchronize failed, status: %d cause: %d raw_code: %d\n",
                 __func__, last_sync_status, (int) sync_failure.cause, sync_failure.raw_code);
         return;
@@ -2312,7 +2313,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
-        last_sync_status = ret;
+        last_sync_status      = ret;
+        last_sync_device_lost = false;
         return nullptr;
     }
 
@@ -2333,12 +2335,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
             ggml_backend_sched_synchronize(sched.get());
             const ggml_backend_sycl_failure sync_failure = llama_backend_sched_consume_sycl_failure(sched.get());
             const ggml_status sync_status = sync_failure.status;
-            last_sync_status = sync_status;
+            last_sync_status      = sync_status;
+            last_sync_device_lost = (sync_failure.cause == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST);
             if (memory) {
                 memory->on_graph_compute_synced(sync_status);
             }
             if (sync_status != GGML_STATUS_SUCCESS) {
-                const int abort_reason = sync_failure.cause == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST
+                const int abort_reason = last_sync_device_lost
                     ? GGML_INNERQ_ABORT_DEVICE_LOST
                     : GGML_INNERQ_ABORT_NONE;
                 if (mctx) {
@@ -2368,14 +2371,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
-            last_sync_status = ret;
+            last_sync_status      = ret;
+            last_sync_device_lost = false;
             return nullptr;
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
-            last_sync_status = ret;
+            last_sync_status      = ret;
+            last_sync_device_lost = false;
             return nullptr;
         }
 
@@ -2435,7 +2440,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         // sticky record now, or the next synchronize would report it again
         // against the graphs enqueued after this one
         const ggml_backend_sycl_failure failure = llama_backend_sched_consume_sycl_failure(sched.get());
-        const int abort_reason = failure.cause == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST
+        last_sync_device_lost = (failure.cause == GGML_SYCL_FAILURE_CAUSE_DEVICE_LOST);
+        const int abort_reason = last_sync_device_lost
             ? GGML_INNERQ_ABORT_DEVICE_LOST
             : GGML_INNERQ_ABORT_NONE;
         if (mctx) {
@@ -2446,6 +2452,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         ret = status;
         return nullptr;
     }
+    last_sync_device_lost = false;
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -2453,6 +2460,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    // Clear prior cold-path failure latches so a recoverable non-backend return
+    // cannot inherit stale backend error state.
+    last_sync_status      = GGML_STATUS_SUCCESS;
+    last_sync_device_lost = false;
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2725,6 +2737,11 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // Clear prior cold-path failure latches so a recoverable non-backend return
+    // (e.g. rc == 1 KV slot full) cannot inherit stale failure state.
+    last_sync_status      = GGML_STATUS_SUCCESS;
+    last_sync_device_lost = false;
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -5474,6 +5491,19 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+int32_t llama_context_last_backend_failure(const struct llama_context * ctx, bool * out_device_lost) {
+    if (out_device_lost != nullptr) {
+        *out_device_lost = false;
+    }
+    if (ctx == nullptr) {
+        return 0;
+    }
+    if (out_device_lost != nullptr) {
+        *out_device_lost = ctx->last_sync_device_lost;
+    }
+    return static_cast<int32_t>(ctx->last_sync_status);
 }
 
 template<typename T, typename F>

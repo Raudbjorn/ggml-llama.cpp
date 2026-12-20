@@ -103,15 +103,13 @@ static void cross_entropy_reduce_rows(
         float * dst,
         const int64_t nrows) {
     if (nrows == 1) {
-        SYCL_CHECK(CHECK_TRY_ERROR(
-            ctx.stream()->memcpy(dst, row_loss, sizeof(float))));
+        ctx.stream()->memcpy(dst, row_loss, sizeof(float));
         return;
     }
 
     ggml_sycl_pool_alloc<float> tmp_alloc(ctx.pool(), nrows);
     float * tmp = tmp_alloc.get();
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        ctx.stream()->memcpy(tmp, row_loss, nrows * sizeof(float))));
+    ctx.stream()->memcpy(tmp, row_loss, nrows * sizeof(float));
 
     int64_t cur = nrows;
     while (cur > 1) {
@@ -133,8 +131,7 @@ static void cross_entropy_reduce_rows(
         cur = out;
     }
 
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        ctx.stream()->memcpy(dst, tmp, sizeof(float))));
+    ctx.stream()->memcpy(dst, tmp, sizeof(float));
 }
 
 void ggml_sycl_cross_entropy_loss(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

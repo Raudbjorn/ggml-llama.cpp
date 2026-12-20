@@ -1774,11 +1774,9 @@ static void ggml_mul_mat_q4_0_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -1847,21 +1845,14 @@ static void ggml_mul_mat_q4_0_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q4_1_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -1930,21 +1921,14 @@ static void ggml_mul_mat_q4_1_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q5_0_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2013,21 +1997,14 @@ static void ggml_mul_mat_q5_0_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q5_1_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2096,21 +2073,14 @@ static void ggml_mul_mat_q5_1_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q8_0_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2179,21 +2149,14 @@ static void ggml_mul_mat_q8_0_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q2_K_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2265,23 +2228,16 @@ static void ggml_mul_mat_q2_K_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q3_K_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
 #if QK_K == 256
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2357,21 +2313,14 @@ static void ggml_mul_mat_q3_K_q8_1_sycl(const void *vx, const void *vy,
     }
 #endif
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q4_K_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2443,21 +2392,14 @@ static void ggml_mul_mat_q4_K_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q5_K_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2529,21 +2471,14 @@ static void ggml_mul_mat_q5_K_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 static void ggml_mul_mat_q6_K_q8_1_sycl(const void *vx, const void *vy,
                                         float *dst, const int ncols_x,
                                         const int nrows_x, const int ncols_y,
                                         const int nrows_y, const int nrows_dst,
-                                        dpct::queue_ptr stream) try {
+                                        dpct::queue_ptr stream) {
 
-    int id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const int compute_capability = ggml_sycl_info().devices[id].cc;
 
     int mmq_x, mmq_y, nwarps;
@@ -2615,11 +2550,6 @@ static void ggml_mul_mat_q6_K_q8_1_sycl(const void *vx, const void *vy,
         launch(std::true_type{});
     }
 }
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
-}
 
 void ggml_sycl_op_mul_mat_q(
     ggml_backend_sycl_context & ctx,
@@ -2627,7 +2557,7 @@ void ggml_sycl_op_mul_mat_q(
     const char *src0_dd_i, const float *src1_ddf_i, const char *src1_ddq_i,
     float *dst_dd_i, const int64_t row_low, const int64_t row_high,
     const int64_t src1_ncols, const int64_t src1_padded_row_size,
-    const dpct::queue_ptr &stream) try {
+    const dpct::queue_ptr &stream) {
 
     const int64_t ne00 = src0->ne[0];
 
@@ -2638,9 +2568,7 @@ void ggml_sycl_op_mul_mat_q(
 
     const int64_t row_diff = row_high - row_low;
 
-    int device_id;
-    SYCL_CHECK(
-        CHECK_TRY_ERROR(device_id = get_current_device_id()));
+    const int device_id = get_current_device_id();
 
     // the main device has a larger memory buffer to hold the results from all GPUs
     // nrows_dst == nrows of the matrix that the dequantize_mul_mat kernel writes into
@@ -2684,9 +2612,4 @@ void ggml_sycl_op_mul_mat_q(
     GGML_UNUSED(src1);
     GGML_UNUSED(dst);
     GGML_UNUSED(src1_ddf_i);
-}
-catch (sycl::exception const &exc) {
-  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
-            << ", line:" << __LINE__ << std::endl;
-  std::exit(1);
 }

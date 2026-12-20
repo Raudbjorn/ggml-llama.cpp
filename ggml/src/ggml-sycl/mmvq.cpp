@@ -2513,8 +2513,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     }
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 
-    int id;
-    SYCL_CHECK(CHECK_TRY_ERROR(id = get_current_device_id()));
+    const int id = get_current_device_id();
     const size_t q8_1_ts = sizeof(block_q8_1);
     const size_t q8_1_bs = QK8_1;
     // the main device has a larger memory buffer to hold the results from all GPUs

@@ -208,14 +208,14 @@ void ggml_sycl_op_conv_3d(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int ldb = k;
     const int ldc = m;
 
-    SYCL_CHECK(CHECK_TRY_ERROR(oneapi::mkl::blas::column_major::gemm(
+    oneapi::mkl::blas::column_major::gemm(
         *stream, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
         m, n_gemm, k,
         dpct::get_value(&alpha, *stream),
         (const float *) A_packed, lda,
         (const float *) B_packed, ldb,
         dpct::get_value(&beta, *stream),
-        (float *) dst_mat.data, ldc)));
+        (float *) dst_mat.data, ldc);
 
     const float * gemm_data = (const float *) dst_mat.data;
     float * dst_data = (float *) dst->data;

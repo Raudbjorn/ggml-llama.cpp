@@ -225,8 +225,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
 
     if (sparse_fa_debug() && stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
         int32_t h_cnt = 0;
-        SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(&h_cnt, d_cnt, sizeof(int32_t))));
-        SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+        stream->memcpy(&h_cnt, d_cnt, sizeof(int32_t));
+        stream->wait();
         fprintf(stderr, "[FA-SPARSE] n_kv=%lld n_kv_max=%d n_kv_g=%lld finite=%d%s\n",
                 (long long) n_kv, ggml_get_op_params_i32(dst, 4),
                 (long long) n_kv_g, (int) h_cnt,
