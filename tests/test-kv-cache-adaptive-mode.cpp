@@ -141,6 +141,41 @@ static void test_cpu_rejects_quants_first_q8() {
     ggml_free(ctx);
 }
 
+static void check_dims(ggml_type tk, ggml_type tv, uint32_t hk, uint32_t hv, bool mla, bool gpu,
+                       uint32_t want_k, uint32_t want_v, const char * msg) {
+    const llama_kv_cache_head_dims d = llama_kv_cache_turbo_head_dims(tk, tv, hk, hv, mla, gpu);
+    check((int) d.k, (int) want_k, msg);
+    check((int) d.v, (int) want_v, msg);
+}
+
+static void test_turbo_head_dims() {
+    const ggml_type Q8 = GGML_TYPE_Q8_0;
+    const ggml_type F16 = GGML_TYPE_F16;
+    const ggml_type T3 = GGML_TYPE_TURBO3_0;
+
+    // CPU flash attention takes DK != DV: only the turbo side pads (the #136 follow-up)
+    check_dims(Q8, T3,  64,  64, false, false,  64, 128, "cpu q8_0 K / turbo3 V at 64 pads V only");
+    check_dims(T3, Q8,  64,  64, false, false, 128,  64, "cpu turbo3 K / q8_0 V at 64 pads K only");
+    check_dims(Q8, T3,  96,  96, false, false,  96, 128, "cpu q8_0 K / turbo3 V at 96 pads V only");
+    // GPU flash attention needs matching dims: both sides pad
+    check_dims(Q8, T3,  64,  64, false, true,  128, 128, "gpu q8_0 K / turbo3 V at 64 pads both");
+    check_dims(T3, Q8,  96,  96, false, true,  128, 128, "gpu turbo3 K / q8_0 V at 96 pads both");
+    // symmetric turbo pads both on either device
+    check_dims(T3, T3,  64,  64, false, false, 128, 128, "cpu turbo3 K/V at 64 pads both");
+    check_dims(T3, T3,  64,  64, false, true,  128, 128, "gpu turbo3 K/V at 64 pads both");
+    // aligned heads and plain types never pad
+    check_dims(Q8, T3, 128, 128, false, true,  128, 128, "aligned 128 heads stay");
+    check_dims(T3, T3, 256, 256, false, true,  256, 256, "aligned 256 heads stay");
+    check_dims(Q8, Q8,  64,  64, false, true,   64,  64, "plain q8_0 KV never pads");
+    check_dims(F16, Q8, 96,  96, false, true,   96,  96, "plain f16/q8_0 KV never pads");
+    // unequal head dims: the plain side keeps its width even on GPU
+    check_dims(Q8, T3, 192, 128, false, true,  192, 128, "gpu unequal heads keep the plain K");
+    check_dims(Q8, T3, 192,  64, false, true,  192, 128, "gpu unequal heads pad only turbo V");
+    // MLA has no V: turbo K pads, turbo type_v is ignored
+    check_dims(T3, T3, 576, 512, true,  true,  640, 512, "mla turbo K pads 576 -> 640");
+    check_dims(Q8, T3, 576, 512, true,  true,  576, 512, "mla ignores turbo V");
+}
+
 int main() {
     test_turbo_type_predicate();
     test_adaptive_mode_matrix();
@@ -170,6 +205,7 @@ int main() {
     test_q8_kv_repack_round_trip();
     test_auto_asymmetric_turbo_k();
     test_cpu_rejects_quants_first_q8();
+    test_turbo_head_dims();
 
     if (failures == 0) {
         std::printf("test-kv-cache-adaptive-mode: all cases PASS\n");
