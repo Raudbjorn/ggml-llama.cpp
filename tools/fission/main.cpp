@@ -613,14 +613,6 @@ int main(int argc, char ** argv) {
                         total_prompt_tokens += nb.prompt_tokens;
                         total_predicted_tokens += nb.predicted_tokens;
                     }
-                    for (const auto & nb : next_branches) {
-                        total_prompt_tokens += nb.prompt_tokens;
-                        total_predicted_tokens += nb.predicted_tokens;
-                    }
-                    for (const auto & nb : next_branches) {
-                        total_prompt_tokens += nb.prompt_tokens;
-                        total_predicted_tokens += nb.predicted_tokens;
-                    }
                     auto next_proposers = fission::prepare_proposers(next_branches, cfg.proposer_max_chars, true, preserve_code);
                     if (!next_proposers.empty()) {
                         proposers = std::move(next_proposers);

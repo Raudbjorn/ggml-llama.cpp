@@ -107,15 +107,18 @@ def run_bwrap_verify(code: str, harness: str, verify_script: Path, timeout_sec: 
         harness_path.write_text(harness, encoding="utf-8")
         env = dict(os.environ)
         env["FISSION_VERIFY_APPEND_FILE"] = str(harness_path)
-        proc = subprocess.run(
-            [str(verify_script), str(cand_path)],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=timeout_sec,
-        )
-        out = (proc.stdout or "") + (proc.stderr or "")
-        return (proc.returncode == 0, proc.returncode, out[:1000])
+        try:
+            proc = subprocess.run(
+                [str(verify_script), str(cand_path)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=timeout_sec,
+            )
+            out = (proc.stdout or "") + (proc.stderr or "")
+            return (proc.returncode == 0, proc.returncode, out[:1000])
+        except subprocess.TimeoutExpired:
+            return (False, 124, "verifier subprocess timed out")
 
 
 def http_post_json(url: str, payload: dict, timeout_sec: int = 300) -> tuple[int, dict]:
@@ -129,13 +132,18 @@ def http_post_json(url: str, payload: dict, timeout_sec: int = 300) -> tuple[int
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(raw)
+            try:
+                return resp.status, json.loads(raw)
+            except Exception as e:
+                return resp.status, {"error": f"JSON decode error: {e}", "raw": raw[:500]}
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
         try:
             return e.code, json.loads(raw)
         except Exception:
             return e.code, {"error": raw[:500]}
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return 0, {"error": f"Request failed: {e}"}
 
 
 def validate_tasks(verify_script: Path, workers: int) -> int:
@@ -216,8 +224,12 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 content = body["choices"][0].get("message", {}).get("content", "") or ""
                 timings = body.get("timings") or {}
                 usage = body.get("usage") or {}
-                prompt_tok = int(timings.get("prompt_n") or usage.get("prompt_tokens") or 0)
-                pred_tok = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
+                prompt_tok = int(
+                    usage.get("prompt_tokens")
+                    or ((timings.get("prompt_n") or 0) + (timings.get("cache_n") or 0))
+                    or 0
+                )
+                pred_tok = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
                 tok_per_s = float(timings.get("predicted_per_second") or 0.0)
             code = extract_primary_cpp(content)
             v0 = time.monotonic()

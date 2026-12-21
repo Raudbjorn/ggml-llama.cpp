@@ -3,7 +3,7 @@
 **Date:** 2026-12-20
 **Issue:** #143
 **Hardware:** Intel Arc A770 16 GiB (`acm-g10`, PCI `0000:03:00.0`, `0x56a0`)
-**Kernel driver:** `xe` (Linux `7.3.0-rc5`, GuC `70.83.0`, sole GPU tenancy verified via `fuser /dev/dri/renderD128` and `llama-bench --list-devices` showing `16268 MiB free / 16288 MiB`)
+**Kernel driver:** `xe` (Linux `7.3.0-rc5`, GuC `70.83.0`; pre-run host check showed empty unprivileged `fuser /dev/dri/renderD128` and Sysman `16268 MiB free / 16288 MiB`, with steady `57.1-57.8 t/s` per-request decode in server logs; kernel `debugfs` DRM client list was not inspected, so latency/throughput numbers should be read as unverified for strict kernel-level sole tenancy across `card0`)
 **Toolchain:** Intel oneAPI `icpx 2026.2.0`, `GGML_SYCL_F16=ON`, `GGML_SYCL_ENABLE_GRAPH=1`, `SYCL_CACHE_PERSISTENT` unset (per #151)
 **Kernel fault gate:** `0` `xe`/`i915` faults (`journalctl -k --since "2026-12-20 22:04:21"` across the entire 2h26m sweep)
 
@@ -42,7 +42,7 @@
 Notes:
 - **Eff. Delivered t/s** = sum(tokens of final selected/emitted candidate) / sum(total task wall-clock seconds, including sandbox compile/execute).
 - **All-Pred Gen t/s** = sum(all predicted tokens across branches and repairs) / sum(total task wall-clock seconds).
-- **Total Tok / Solved** includes both prompt tokens (initial prompt + repair prompt with compiler/assertion stderr) and predicted tokens across all 100 tasks, divided by number of solved tasks.
+- **Total Tok / Solved** in this campaign reflects newly processed prompt tokens (`timings.prompt_n`, excluding KV-cached prefix tokens) plus predicted tokens across all 100 tasks, divided by number of solved tasks; `Pred Tok / Solved` reflects exact generated completion tokens. Both `tools/fission/fission-client.h` and `scripts/bench-fission-objective2.py` were subsequently updated to prefer `usage.prompt_tokens` (full prompt including cached prefix) for future runs.
 - The 3-task difference between `arm1_v2_single` (27/100) and `arm4_fission_1x1` Round 1 (30/100) at `T=0.4` reflects normal GPU FP16 sampling variance within overlapping 95% CIs.
 
 ### Per-Category Pass Breakdown (10 tasks per category)

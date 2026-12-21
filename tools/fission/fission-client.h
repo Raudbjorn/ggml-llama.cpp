@@ -78,7 +78,7 @@ inline bool parse_route_fallback_response(const std::string & text, RouteDecisio
     (void) th;
     const std::string s = trim_whitespace(vis);
     const size_t open = s.find('{');
-    const size_t close = (open != std::string::npos) ? s.find('}', open) : std::string::npos;
+    const size_t close = (open != std::string::npos) ? s.rfind('}') : std::string::npos;
     if (open != std::string::npos && close != std::string::npos && close > open) {
         try {
             const json j = json::parse(s.substr(open, close - open + 1));
@@ -180,19 +180,19 @@ public:
             if (msg.contains("reasoning_content") && msg["reasoning_content"].is_string()) {
                 res.reasoning = msg["reasoning_content"].get<std::string>();
             }
+            if (j.contains("usage") && j["usage"].is_object()) {
+                const auto & u = j["usage"];
+                res.prompt_tokens = u.value("prompt_tokens", 0);
+                res.predicted_tokens = u.value("completion_tokens", 0);
+            }
             if (j.contains("timings") && j["timings"].is_object()) {
                 const auto & t = j["timings"];
                 res.tok_per_sec = t.value("predicted_per_second", 0.0);
-                res.prompt_tokens = t.value("prompt_n", 0);
-                res.predicted_tokens = t.value("predicted_n", 0);
-            }
-            if (j.contains("usage") && j["usage"].is_object()) {
-                const auto & u = j["usage"];
                 if (res.prompt_tokens == 0) {
-                    res.prompt_tokens = u.value("prompt_tokens", 0);
+                    res.prompt_tokens = t.value("prompt_n", 0) + t.value("cache_n", 0);
                 }
                 if (res.predicted_tokens == 0) {
-                    res.predicted_tokens = u.value("completion_tokens", 0);
+                    res.predicted_tokens = t.value("predicted_n", 0);
                 }
             }
             res.ok = !res.content.empty();
