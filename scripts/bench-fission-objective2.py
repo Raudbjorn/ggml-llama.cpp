@@ -292,20 +292,19 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 repaired = ok and (r1_pass == 0)
                 prompt_tok = int(rep.get("total_prompt_tokens", 0))
                 pred_tok = int(rep.get("total_predicted_tokens", 0))
-                # Delivered tokens = tokens of the winning candidate (branch or repair)
+                # Delivered tokens = tokens of the emitted winning candidate (0 if unverified/empty)
                 delivered_tok = 0
-                if repaired and isinstance(rep.get("repair_round_1"), dict):
-                    delivered_tok = int(rep["repair_round_1"].get("tokens", 0))
-                elif r1_pass > 0 and isinstance(rep.get("verification_round_1"), list):
-                    branches = rep.get("branches") or []
-                    for vitem in rep["verification_round_1"]:
-                        if vitem.get("passed"):
-                            bidx = int(vitem.get("index", 1)) - 1
-                            if 0 <= bidx < len(branches):
-                                delivered_tok = int(branches[bidx].get("tokens", 0))
-                            break
-                elif isinstance(rep.get("branches"), list) and rep["branches"]:
-                    delivered_tok = int(rep["branches"][0].get("tokens", 0))
+                if ok:
+                    if repaired and isinstance(rep.get("repair_round_1"), dict):
+                        delivered_tok = int(rep["repair_round_1"].get("tokens", 0))
+                    elif r1_pass > 0 and isinstance(rep.get("verification_round_1"), list):
+                        branches = rep.get("branches") or []
+                        for vitem in rep["verification_round_1"]:
+                            if vitem.get("passed"):
+                                bidx = int(vitem.get("index", 1)) - 1
+                                if 0 <= bidx < len(branches):
+                                    delivered_tok = int(branches[bidx].get("tokens", 0))
+                                break
                 rec = {
                     "id": tid,
                     "category": task["category"],
