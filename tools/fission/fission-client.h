@@ -64,6 +64,7 @@ inline SamplingProfile profile_for_mode(const std::string & mode) {
 
 struct RouteDecision {
     bool used_decision_api = false;
+    bool used_fallback_classifier = false;
     std::string mode = "analysis";
     bool needs_multi_branch = true;
     double mode_prob = 0.0;
@@ -71,6 +72,31 @@ struct RouteDecision {
     double latency_ms = 0.0;
     std::string error;
 };
+
+inline bool parse_route_fallback_response(const std::string & text, RouteDecision & out) {
+    auto [th, vis] = split_think_trace(text);
+    (void) th;
+    const std::string s = trim_whitespace(vis);
+    const size_t open = s.find('{');
+    const size_t close = (open != std::string::npos) ? s.find('}', open) : std::string::npos;
+    if (open != std::string::npos && close != std::string::npos && close > open) {
+        try {
+            const json j = json::parse(s.substr(open, close - open + 1));
+            if (j.contains("mode") && j["mode"].is_string()) {
+                const std::string m = j["mode"].get<std::string>();
+                if (m == "coding" || m == "creative" || m == "analysis") {
+                    out.mode = m;
+                    if (j.contains("needs_multi_branch") && j["needs_multi_branch"].is_boolean()) {
+                        out.needs_multi_branch = j["needs_multi_branch"].get<bool>();
+                    }
+                    return true;
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return false;
+}
 
 struct RankDecision {
     bool used_decision_api = false;
@@ -157,7 +183,17 @@ public:
             if (j.contains("timings") && j["timings"].is_object()) {
                 const auto & t = j["timings"];
                 res.tok_per_sec = t.value("predicted_per_second", 0.0);
+                res.prompt_tokens = t.value("prompt_n", 0);
                 res.predicted_tokens = t.value("predicted_n", 0);
+            }
+            if (j.contains("usage") && j["usage"].is_object()) {
+                const auto & u = j["usage"];
+                if (res.prompt_tokens == 0) {
+                    res.prompt_tokens = u.value("prompt_tokens", 0);
+                }
+                if (res.predicted_tokens == 0) {
+                    res.predicted_tokens = u.value("completion_tokens", 0);
+                }
             }
             res.ok = !res.content.empty();
             if (!res.ok) {
@@ -201,7 +237,7 @@ public:
                     const double temp = profile.temperatures[static_cast<size_t>(i) % profile.temperatures.size()];
                     const std::string label = "branch#" + std::to_string(i + 1) + "(T=" + std::to_string(temp).substr(0, 4) + ")";
                     const int seed = 1001 + i * 97;
-                    futures.push_back(std::async(std::launch::async, [=]() {
+                    futures.push_back(std::async(std::launch::async, [this, label, &system_prompt, &user_prompt, temp, &profile, max_tokens, enable_thinking, seed]() {
                         return chat_complete(
                             label, system_prompt, user_prompt,
                             temp, profile.top_p, profile.top_k, profile.presence_penalty,
@@ -248,22 +284,95 @@ public:
 
         if (!http_res) {
             out.error = "HTTP connection failed";
-            return out;
+            return classify_route_fallback(user_prompt, out);
         }
         if (http_res->status != 200) {
             out.error = "HTTP " + std::to_string(http_res->status) + ": " + http_res->body.substr(0, 200);
-            return out;
+            return classify_route_fallback(user_prompt, out);
         }
         try {
             const json j = json::parse(http_res->body);
             const auto & r = j.at("results").at(0);
-            out.mode = r.at("decision").at("mode").get<std::string>();
+            const std::string m = r.at("decision").at("mode").get<std::string>();
+            if (m != "coding" && m != "creative" && m != "analysis") {
+                out.error = "Unexpected mode from /v1/decision: " + m;
+                return classify_route_fallback(user_prompt, out);
+            }
+            out.mode = m;
             out.needs_multi_branch = r.at("decision").at("needs_multi_branch").get<bool>();
             out.mode_prob = r.at("fields").at("mode").value("probability", 0.0);
             out.multi_prob = r.at("fields").at("needs_multi_branch").value("probability", 0.0);
             out.used_decision_api = true;
+            return out;
         } catch (...) {
             out.used_decision_api = false;
+            out.error = "Invalid /v1/decision JSON payload";
+            return classify_route_fallback(user_prompt, out);
+        }
+    }
+
+    // Lightweight native LLM fallback router when POST /v1/decision is disabled
+    // (default llama-server without --decision-seqs) or unsupported.
+    RouteDecision classify_route_fallback(const std::string & user_prompt, RouteDecision out = {}) const {
+        const auto t0 = std::chrono::steady_clock::now();
+        httplib::Client cli(base_url_);
+        cli.set_connection_timeout(10, 0);
+        cli.set_read_timeout(60, 0);
+        cli.set_write_timeout(30, 0);
+
+        const std::string sys =
+            "Classify the user prompt into JSON {\"mode\": \"coding\"|\"creative\"|\"analysis\", "
+            "\"needs_multi_branch\": true|false}. "
+            "Use coding for programming, debugging, algorithms, or code tasks; "
+            "creative for stories, poetry, fiction, or creative brainstorming; "
+            "analysis for technical explanations, factual QA, or comparisons. "
+            "Set needs_multi_branch=false only for trivial one-line lookups.";
+        const std::string snippet = truncate_sentence_boundary(user_prompt, 1500).first;
+        json body = {
+            { "messages", json::array({
+                { { "role", "system" }, { "content", sys } },
+                { { "role", "user" }, { "content", "Classify this prompt (do not answer it):\n\n" + snippet } }
+            }) },
+            { "temperature", 0.0 },
+            { "top_p", 1.0 },
+            { "top_k", 1 },
+            { "max_tokens", 48 },
+            { "seed", 42 },
+            { "stream", false },
+            { "chat_template_kwargs", { { "enable_thinking", false } } },
+            { "response_format", {
+                { "type", "json_schema" },
+                { "json_schema", {
+                    { "name", "fission_route" },
+                    { "strict", true },
+                    { "schema", {
+                        { "type", "object" },
+                        { "properties", {
+                            { "mode", { { "type", "string" }, { "enum", json::array({ "coding", "creative", "analysis" }) } } },
+                            { "needs_multi_branch", { { "type", "boolean" } } }
+                        } },
+                        { "required", json::array({ "mode", "needs_multi_branch" }) },
+                        { "additionalProperties", false }
+                    } }
+                } }
+            } }
+        };
+        const auto http_res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+        const auto t1 = std::chrono::steady_clock::now();
+        out.latency_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (http_res && http_res->status == 200) {
+            try {
+                const json j = json::parse(http_res->body);
+                if (j.contains("choices") && !j["choices"].empty()) {
+                    const auto & msg = j["choices"][0]["message"];
+                    if (msg.contains("content") && msg["content"].is_string()) {
+                        if (parse_route_fallback_response(msg["content"].get<std::string>(), out)) {
+                            out.used_fallback_classifier = true;
+                        }
+                    }
+                }
+            } catch (...) {
+            }
         }
         return out;
     }

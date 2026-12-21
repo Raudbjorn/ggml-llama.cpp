@@ -303,6 +303,32 @@ static void test_schema() {
                   "fine number mean: %s", a.ok() ? a.value.dump().c_str() : a.error.c_str());
         }
     }
+    // Jinja templates that apply |trim to message.content (e.g. Qwen3.5 / Ornith)
+    // must preserve the decision placeholder sentinel unchanged.
+    {
+        const std::string qwen_trim_tmpl =
+            "{%- for message in messages %}"
+            "{%- set content = message.content | trim %}"
+            "{{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>\\n' }}"
+            "{%- endfor %}"
+            "{%- if add_generation_prompt %}"
+            "{{- '<|im_start|>assistant\\n' }}"
+            "{%- if enable_thinking is defined and enable_thinking is false %}"
+            "{{- '<think>\\n\\n</think>\\n\\n' }}"
+            "{%- endif %}"
+            "{%- endif %}";
+        auto tmpls = common_chat_templates_init(nullptr, qwen_trim_tmpl);
+        const auto rp = render_prompt(tmpls.get(), true, "Classify the request.");
+        CHECK(rp.ok(), "render_prompt with |trim Jinja template failed: %s", rp.error.c_str());
+        if (rp.ok()) {
+            CHECK(rp.value.shared.find("Classify the request.") != std::string::npos,
+                  "render_prompt shared prefix missing system prompt");
+            CHECK(rp.value.shared.find("<|im_start|>user\n") != std::string::npos,
+                  "render_prompt shared prefix missing user header");
+            CHECK(rp.value.after.find("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{\n") != std::string::npos,
+                  "render_prompt after mismatch: %s", rp.value.after.c_str());
+        }
+    }
     if (g_failures == failures_at_start) {
         printf("ok: schema compiler and request parser\n");
     }

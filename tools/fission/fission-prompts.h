@@ -20,6 +20,7 @@ struct ProposerInput {
     std::string reasoning;
     double temperature = 0.0;
     double tok_per_sec = 0.0;
+    int prompt_tokens = 0;
     int predicted_tokens = 0;
     bool ok = false;
     std::string error;

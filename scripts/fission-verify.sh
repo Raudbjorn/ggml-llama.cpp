@@ -10,12 +10,14 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/fission-verify.sh <candidate.cpp> [program-args...]
 
-Environment overrides (positive integers):
+Environment overrides (positive integers unless noted):
   FISSION_VERIFY_COMPILE_TIMEOUT  Compile timeout in seconds (default: 60)
   FISSION_VERIFY_RUN_TIMEOUT      Execution timeout in seconds (default: 10)
   FISSION_VERIFY_MEM_BYTES        RLIMIT_AS cap in bytes (default: 2147483648)
   FISSION_VERIFY_TMPFS_BYTES      Sandbox /tmp tmpfs size in bytes (default: 67108864)
   FISSION_VERIFY_FSIZE_BYTES      RLIMIT_FSIZE cap in bytes (default: 67108864)
+  FISSION_VERIFY_APPEND_FILE      Optional host test-harness .cpp file appended
+                                  to the candidate before sandboxed compile
 EOF
 }
 
@@ -77,6 +79,17 @@ cleanup() {
 trap cleanup EXIT
 
 cp -- "$src" "$work/cand.cpp"
+
+if [[ -n "${FISSION_VERIFY_APPEND_FILE:-}" ]]; then
+    if [[ ! -f "$FISSION_VERIFY_APPEND_FILE" || ! -r "$FISSION_VERIFY_APPEND_FILE" ]]; then
+        echo "fission-verify: append file not readable: $FISSION_VERIFY_APPEND_FILE" >&2
+        exit 2
+    fi
+    {
+        printf '\n#line 1 "test_harness.cpp"\n'
+        cat -- "$FISSION_VERIFY_APPEND_FILE"
+    } >> "$work/cand.cpp"
+fi
 
 bwrap_args=(
     --unshare-all
