@@ -80,6 +80,12 @@ inline std::vector<CodeBlock> extract_code_blocks(const std::string & text) {
             current_code << line << "\n";
         }
     }
+    if (in_fence) {
+        const std::string trailing = current_code.str();
+        if (!trailing.empty()) {
+            blocks.push_back({ current_lang, trailing });
+        }
+    }
     return blocks;
 }
 

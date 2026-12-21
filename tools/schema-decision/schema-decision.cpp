@@ -1436,7 +1436,9 @@ outcome<rendered_prompt> render_prompt(const common_chat_templates * tmpls, bool
         out.value = { system_text + "\nContext:\n", "\nOutput:\n{\n" };
         return out;
     }
-    static const std::string sentinel = "\x1f<<decision-context>>\x1f";
+    // Use a printable non-whitespace sentinel so chat templates that apply
+    // Jinja |trim (e.g. Qwen3.5) do not strip leading/trailing characters.
+    static const std::string sentinel = "__LLAMA_SCHEMA_DECISION_CONTEXT_9f7c3a1e__";
     if (system_text.find(sentinel) != std::string::npos) {
         out.error = "the instructions contain the decision placeholder";
         return out;

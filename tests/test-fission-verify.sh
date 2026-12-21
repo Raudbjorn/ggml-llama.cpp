@@ -274,4 +274,19 @@ leftover="$(find "$sandbox_tmpdir" -mindepth 1 -maxdepth 1 | wc -l)"
 [[ "$leftover" -eq 0 ]] || fail "case 6 left $leftover work directories behind in $sandbox_tmpdir"
 pass "6. concurrent invocations and chmod-000 directory cleaned up all work dirs"
 
+# 7. FISSION_VERIFY_APPEND_FILE appends host test harness safely inside sandbox.
+cat > "$tmp_dir/lib_only.cpp" <<'EOF'
+int add_pair(int a, int b) { return a + b; }
+EOF
+cat > "$tmp_dir/harness.cpp" <<'EOF'
+#include <cassert>
+int main() {
+    assert(add_pair(2, 3) == 5);
+    return 0;
+}
+EOF
+FISSION_VERIFY_APPEND_FILE="$tmp_dir/harness.cpp" "$verify_script" "$tmp_dir/lib_only.cpp" >/dev/null || \
+    fail "case 7 (FISSION_VERIFY_APPEND_FILE) failed"
+pass "7. FISSION_VERIFY_APPEND_FILE appends test harness cleanly"
+
 echo "ALL FISSION-VERIFY SANDBOX TESTS PASSED"

@@ -123,6 +123,7 @@ int run_self_tests() {
     const std::string md = "Intro\n```bash\necho hi this is a much longer shell snippet for building and running\n```\nMain:\n```cpp\nint main() {\n    return 0;\n}\n```\n";
     ok &= assert_eq(fission::pick_primary_code_block(md), "int main() {\n    return 0;\n}\n", "pick_primary_code_block");
     ok &= assert_eq(fission::pick_primary_code_block("  int main() { return 0; }\n"), "int main() { return 0; }", "pick_primary_code_block.raw");
+    ok &= assert_eq(fission::pick_primary_code_block("```cpp\nint main() { return 0; }"), "int main() { return 0; }\n", "pick_primary_code_block.unclosed_fence");
 
     // 7. Rank parser (including overflow resilience)
     if (fission::parse_rank_choice("Candidate 3 is best", 4) != 2) {
@@ -185,8 +186,29 @@ int run_self_tests() {
         ok = false;
     }
 
+    // 10. Route fallback JSON parser
+    {
+        fission::RouteDecision rd;
+        if (!fission::parse_route_fallback_response("```json\n{\"mode\":\"coding\",\"needs_multi_branch\":true}\n```", rd) ||
+            rd.mode != "coding" || !rd.needs_multi_branch) {
+            std::cerr << "FAIL parse_route_fallback_response.coding\n";
+            ok = false;
+        }
+        fission::RouteDecision rd2;
+        if (!fission::parse_route_fallback_response("<think>hmm</think>{\"mode\":\"creative\",\"needs_multi_branch\":false}", rd2) ||
+            rd2.mode != "creative" || rd2.needs_multi_branch) {
+            std::cerr << "FAIL parse_route_fallback_response.creative\n";
+            ok = false;
+        }
+        fission::RouteDecision rd3;
+        if (fission::parse_route_fallback_response("{\"mode\":\"unknown\"}", rd3)) {
+            std::cerr << "FAIL parse_route_fallback_response.invalid\n";
+            ok = false;
+        }
+    }
+
     if (ok) {
-        std::cout << "ALL 9 llama-fission SELF-TESTS PASSED\n";
+        std::cout << "ALL 10 llama-fission SELF-TESTS PASSED\n";
         return 0;
     }
     return 1;
@@ -322,7 +344,7 @@ int main(int argc, char ** argv) {
     const auto wall_t0 = std::chrono::steady_clock::now();
     fission::LlamaServerClient client(cfg.url);
 
-    // Stage 1: Route via POST /v1/decision when --mode auto
+    // Stage 1: Route via POST /v1/decision (with native chat fallback) when --mode auto
     fission::RouteDecision route;
     std::string effective_mode = cfg.mode;
     if (effective_mode == "auto") {
@@ -330,7 +352,7 @@ int main(int argc, char ** argv) {
             effective_mode = "coding";
         } else if (cfg.use_decision_api) {
             route = client.decide_route(cfg.prompt);
-            effective_mode = route.used_decision_api ? route.mode : "analysis";
+            effective_mode = (route.used_decision_api || route.used_fallback_classifier) ? route.mode : "analysis";
         } else {
             effective_mode = "analysis";
         }
@@ -340,7 +362,7 @@ int main(int argc, char ** argv) {
     if (effective_strategy == "auto") {
         if (!cfg.verify_cmd.empty()) {
             effective_strategy = "code-verify";
-        } else if (route.used_decision_api && !route.needs_multi_branch) {
+        } else if ((route.used_decision_api || route.used_fallback_classifier) && !route.needs_multi_branch) {
             effective_strategy = "single";
         } else {
             effective_strategy = "self-fusion";
@@ -352,11 +374,14 @@ int main(int argc, char ** argv) {
 
     std::string final_answer;
     bool verification_failed = false;
+    int total_prompt_tokens = 0;
+    int total_predicted_tokens = 0;
     fission::json report;
     report["mode"] = effective_mode;
     report["strategy"] = effective_strategy;
     report["route_decision"] = {
         { "used_decision_api", route.used_decision_api },
+        { "used_fallback_classifier", route.used_fallback_classifier },
         { "mode_prob", route.mode_prob },
         { "needs_multi_branch", route.needs_multi_branch },
         { "multi_prob", route.multi_prob },
@@ -381,8 +406,11 @@ int main(int argc, char ** argv) {
             std::cerr << "Error: model produced no visible answer (empty or unterminated think block).\n";
             return 1;
         }
+        total_prompt_tokens += r.prompt_tokens;
+        total_predicted_tokens += r.predicted_tokens;
         report["branches"] = fission::json::array({ {
             { "model", r.model },
+            { "prompt_tokens", r.prompt_tokens },
             { "tokens", r.predicted_tokens },
             { "tok_per_sec", r.tok_per_sec }
         } });
@@ -397,11 +425,14 @@ int main(int argc, char ** argv) {
         int total_branch_tokens = 0;
         fission::json branch_arr = fission::json::array();
         for (const auto & b : branches) {
+            total_prompt_tokens += b.prompt_tokens;
+            total_predicted_tokens += b.predicted_tokens;
             total_branch_tokens += b.predicted_tokens;
             branch_arr.push_back({
                 { "model", b.model },
                 { "ok", b.ok },
                 { "temperature", b.temperature },
+                { "prompt_tokens", b.prompt_tokens },
                 { "tokens", b.predicted_tokens },
                 { "tok_per_sec", b.tok_per_sec },
                 { "error", b.error }
@@ -477,6 +508,8 @@ int main(int argc, char ** argv) {
                         };
                         continue;
                     }
+                    total_prompt_tokens += rep.prompt_tokens;
+                    total_predicted_tokens += rep.predicted_tokens;
                     auto [th, vis] = fission::split_think_trace(rep.content);
                     (void) th;
                     const std::string clean_rep = fission::trim_whitespace(fission::strip_zero_width_watermarks(vis));
@@ -484,6 +517,7 @@ int main(int argc, char ** argv) {
                     report["repair_round_" + std::to_string(r + 1)] = {
                         { "passed", vr.passed },
                         { "exit_code", vr.exit_code },
+                        { "prompt_tokens", rep.prompt_tokens },
                         { "tokens", rep.predicted_tokens },
                         { "tok_per_sec", rep.tok_per_sec },
                         { "output", vr.output.substr(0, 600) }
@@ -523,6 +557,8 @@ int main(int argc, char ** argv) {
                 const std::string rp = fission::build_rank_prompt(cfg.prompt, proposers);
                 auto jg = client.chat_complete(
                     "judge", "", rp, 0.0, 1.0, 1, 0.0, 32, false, 42);
+                total_prompt_tokens += jg.prompt_tokens;
+                total_predicted_tokens += jg.predicted_tokens;
                 const int idx = jg.ok ? fission::parse_rank_choice(jg.content, static_cast<int>(proposers.size())) : 0;
                 final_answer = proposers[static_cast<size_t>(idx)].clean_content;
             }
@@ -573,6 +609,10 @@ int main(int argc, char ** argv) {
                             }
                         }
                     }
+                    for (const auto & nb : next_branches) {
+                        total_prompt_tokens += nb.prompt_tokens;
+                        total_predicted_tokens += nb.predicted_tokens;
+                    }
                     auto next_proposers = fission::prepare_proposers(next_branches, cfg.proposer_max_chars, true, preserve_code);
                     if (!next_proposers.empty()) {
                         proposers = std::move(next_proposers);
@@ -587,6 +627,8 @@ int main(int argc, char ** argv) {
                 profile.agg_temperature, profile.top_p, profile.top_k,
                 (effective_mode == "creative") ? 1.1 : 0.0,
                 cfg.max_tokens, cfg.enable_thinking, 9001);
+            total_prompt_tokens += agg.prompt_tokens;
+            total_predicted_tokens += agg.predicted_tokens;
             if (!agg.ok) {
                 final_answer = proposers[0].clean_content;
                 report["synthesizer_error"] = agg.error;
@@ -602,6 +644,9 @@ int main(int argc, char ** argv) {
 
     const auto wall_t1 = std::chrono::steady_clock::now();
     report["total_wall_ms"] = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
+    report["total_prompt_tokens"] = total_prompt_tokens;
+    report["total_predicted_tokens"] = total_predicted_tokens;
+    report["total_tokens"] = total_prompt_tokens + total_predicted_tokens;
     report["answer"] = final_answer;
 
     if (cfg.json_output) {
