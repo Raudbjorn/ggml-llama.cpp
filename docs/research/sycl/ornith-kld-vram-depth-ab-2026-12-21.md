@@ -10,9 +10,9 @@ Binary build: `master` commit `010629453` (`GGML_SYCL_F16=ON`, `GGML_SYCL_DNNL=O
 ## Conclusions
 
 1. **Zero-overlap held-out KLD confirms `Q3K_EXPS_Q6K_SENS_v2` dominates stock `Q4_K_M` without calibration leakage.** On strictly disjoint held-out C++ (8,192 scored tokens) and held-out prose (`wiki.valid.raw`, 8,192 scored tokens) against `Q8_0` reference logits, `v2` (15.58 GiB) beats stock `Q4_K_M` (20.23 GiB) by `-20.6%` Mean KLD on C++ (`0.03264 +/- 0.00108` vs `0.04112 +/- 0.00130`, `5.0 SE`) and `-12.6%` Mean KLD on prose (`0.07893 +/- 0.00196` vs `0.09033 +/- 0.00218`, `3.8 SE`), with higher Top-1 agreement on both corpora. All five GGUF artifacts share bit-identical F32 norm tensors with `Ornith-1.5-35B-A3B-BF16.gguf`.
-2. **Matched depth curve (`d0..d32768`, `q8_0` KV) favors `v2` (`-ncmoe 0`) at every depth, while `Q4_K_M` (`-ncmoe 10`) OOMs at `d=32768`.** Across `d0..d16384`, `v2` is `+23.1%` to `+30.4%` faster on `tg128` and `+53.4%` to `+66.8%` faster on `pp512`. At `d=32768`, `v2` runs cleanly (`980.89 t/s` pp512, `41.37 t/s` tg128) while `Q4_K_M` fails at `-ncmoe 10` (`ffn_moe_gate-0` OOM) and requires `-ncmoe 11` (`653.44 t/s` pp512, `35.93 t/s` tg128; `v2` is `+50.1%` pp512 and `+15.1%` tg128 faster).
-3. **Exact VRAM accounting reconciles the 16 GiB fit and uncovers a cold-start `opt_for_reorder` hazard.** On `v2` (`-ncmoe 0`), `token_embd.weight` (`515.31 MiB`) stays on `CPU_Mapped` and unused `blk.40` MTP tensors (`~373 MiB`) are skipped, leaving `15,061.31 MiB` on `SYCL0`. Because Qwen3.5-35B-A3B has only 10 KV-bearing full-attention layers, `q8_0` KV at `c=33280` is only `345.31 MiB` (`q4_0` at `c=66048` is `362.81 MiB`), plus `62.81 MiB` GDN recurrent state. However, with default `-b 2048 -ub 512`, `sched_reserve` takes `533.52 MiB` (`c=33280`) / `565.52 MiB` (`c=66048`), pushing static+driver VRAM to `16,227+ MiB` of `16,288 MiB` and causing cold-start lazy `opt_for_reorder` (`155.35 MiB` / `32 MiB` device temp alloc) to OOM and fail `output.weight` reorder (`UR_RESULT_ERROR_OUT_OF_RESOURCES`, triggering a `ccs` CAT error in `xe`). Passing `-b 512 -ub 256` cuts `SYCL0` compute buffer in half (`266.76 MiB` / `282.76 MiB`), leaving `327 MiB` (`d32768 q8_0`) and `293 MiB` (`d65536 q4_0`) free with zero OOM or fallback. Alternatively, `-ncmoe 1` frees `364 MiB` (`455 MiB` free at `-b 2048 -ub 512`).
-4. **Remove `GGML_SYCL_MAX_WG_PER_CU=24` from recommended Ornith launch flags.** Across 5 interleaved AB/BA pairs at `d=0` and `d=16384`, `GGML_SYCL_MAX_WG_PER_CU=24` showed no statistically significant gain on any metric (`|t| <= 1.84 < t_0.975,4 = 2.776`; all 95% CIs span `0`).
+2. **Matched depth curve (`d0..d32768`, `q8_0` KV; provisional timing) favors `v2` (`-ncmoe 0`) at every depth, while `Q4_K_M` (`-ncmoe 10`) OOMs at `d=32768`.** Across `d0..d16384`, `v2` is `+23.1%` to `+30.4%` faster on `tg128` and `+53.4%` to `+66.8%` faster on `pp512`. At `d=32768`, `v2` runs cleanly (`980.89 t/s` pp512, `41.37 t/s` tg128) while `Q4_K_M` fails at `-ncmoe 10` (`ffn_moe_gate-0` OOM) and requires `-ncmoe 11` (`653.44 t/s` pp512, `35.93 t/s` tg128; `v2` is `+50.1%` pp512 and `+15.1%` tg128 faster). Timing numbers in Sections 3 and 5 are provisional until re-verified under privileged kernel DRM sole-tenancy checks (see Tenancy Qualification below); the OOM/allocation thresholds are deterministic.
+3. **Exact VRAM accounting reconciles the 16 GiB fit and uncovers a cold-start `opt_for_reorder` hazard.** On `v2` (`-ncmoe 0`, single sequence `-np 1`), `token_embd.weight` (`515.31 MiB`) stays on `CPU_Mapped` and unused `blk.40` MTP tensors (`~373 MiB`) are skipped, leaving `15,061.31 MiB` on `SYCL0`. Because Qwen3.5-35B-A3B has only 10 KV-bearing full-attention layers, `q8_0` KV at `c=33280` is only `345.31 MiB` (`q4_0` at `c=66048` is `362.81 MiB`), plus `62.81 MiB` GDN recurrent state (per slot; scales linearly with `n_seq_max`). However, with default `-b 2048 -ub 512`, `sched_reserve` takes `533.52 MiB` (`c=33280`) / `565.52 MiB` (`c=66048`), pushing static+driver VRAM to `16,227+ MiB` of `16,288 MiB` and causing cold-start lazy `opt_for_reorder` (`155.35 MiB` / `32 MiB` device temp alloc) to OOM and fail `output.weight` reorder (`UR_RESULT_ERROR_OUT_OF_RESOURCES`, triggering a `ccs` CAT error in `xe`). Passing `-b 512 -ub 256` with single-sequence (`-np 1`) cuts `SYCL0` compute buffer in half (`266.76 MiB` / `282.76 MiB`), leaving `327 MiB` (`d32768 q8_0`) and `293 MiB` (`d65536 q4_0`) free with zero OOM or fallback. Alternatively, `-ncmoe 1` frees `364 MiB` (`455 MiB` free at `-b 2048 -ub 512`, `-np 1`).
+4. **Provisional launch recommendation: omit `GGML_SYCL_MAX_WG_PER_CU=24` from recommended Ornith launch flags.** Across 5 interleaved AB/BA pairs at `d=0` and `d=16384`, `GGML_SYCL_MAX_WG_PER_CU=24` showed no statistically significant gain on any metric (`|t| <= 1.84 < t_0.975,4 = 2.776`; all 95% CIs span `0`). Pending privileged sole-tenancy confirmation, there is no evidence justifying a non-default override over `16` (unset).
 
 ## Environment, Provenance, and Tenancy Checks
 
@@ -29,18 +29,18 @@ Note on throughput baseline: These binaries were compiled from `master` commit `
 
 ### Tenancy and Kernel Fault Qualification
 
-- Pre-run and post-run unprivileged checks: `fuser -v /dev/dri/renderD128 /dev/dri/card0` showed no active compute clients; Sysman (`llama-bench --list-devices`) reported `16288 MiB total, 16268 MiB free` both before (`00:53:47 UTC`) and after (`01:50:07 UTC`) the campaign. Because `/sys/kernel/debug/dri/*/clients` was not readable without root (`No such file or directory`), tenancy is verified by unprivileged `fuser` + Sysman free VRAM rather than kernel debugfs client enumeration.
+- Pre-run and post-run unprivileged checks: `fuser -v /dev/dri/renderD128 /dev/dri/card0` showed no active compute clients; Sysman (`llama-bench --list-devices`) reported `16288 MiB total, 16268 MiB free` both before (`00:53:47 UTC`) and after (`01:50:07 UTC`) the campaign. Because `/sys/kernel/debug/dri/*/clients` was not accessible without root (`No such file or directory`), **strict sole tenancy per `AGENTS.md` was NOT verified** (unprivileged `fuser` can miss capability-bearing processes, and before/after free VRAM cannot rule out transient contention during a run). Accordingly, all **timing conclusions (Section 3 depth throughput and Section 5 `MAX_WG_PER_CU=24` paired A/B) are marked provisional** and must be re-run under privileged DRM client enumeration or the fail-closed tenancy harness before treating them as sole-tenancy-qualified baselines. Deterministic results (Section 1 provenance, Section 2 KLD logits, Section 3/4 OOM boundaries and static buffer sizes) are unaffected by timing contention.
 - Kernel `xe` fault gate (`journalctl -k --since "2026-12-21 00:53:47"`):
   - **Zero** `xe` faults occurred across Part 1 (provenance), Part 2 (all 8 `llama-perplexity` KLD runs), Part 3 (`v2` `d0..d32768`, `Q4_K_M` `d0..d16384` and `-ncmoe 11` `d32768`), Part 4B (mitigated cold-start VRAM runs with `-b 512 -ub 256` and `-ncmoe 1`), and Part 5 (all 10 `MAX_WG_PER_CU` A/B runs).
   - **Two identical lines** occurred at `Dec 21 01:27:48`: `xe 0000:03:00.0: [drm] Tile0: GT0: Engine memory CAT error: class=ccs, logical_mask: 0x1, guc_id=2`, directly coinciding with the unmitigated cold-start `d32768` `-b 2048 -ub 512` `opt_for_reorder` OOM (`UR_RESULT_ERROR_OUT_OF_RESOURCES` on `output.weight` in Part 4).
 
 ## 1. GGUF Provenance and v1-vs-v2 Tensor Diff
 
-All five GGUF files report `gguf_version = 3`, `n_tensors = 753`, `general.architecture = qwen35moe`, `general.name = Ornith`, and descend from the single `Ornith-1.5-35B-A3B-BF16.gguf` export:
+All five GGUF files report `gguf_version = 3`, `n_tensors = 753`, `general.architecture = qwen35moe`, `general.name = Ornith`, and descend from the single `Ornith-1.5-35B-A3B-BF16.gguf` export (historical build log locations on `/mnt/mrgr/models/gguf/ornith/` as recorded 2026-10-25):
 
-- `convert-text.log`: exported `/mnt/mrgr/models/gguf/ornith/Ornith-1.5-35B-A3B-BF16.gguf` (`n_tensors = 753`, `67764.29 MiB`, `16.01 BPW`).
-- `quantize-q8.log:68`: `llama_quantize: quantizing 'Ornith-1.5-35B-A3B-BF16.gguf' to '/mnt/mrgr/models/gguf/Ornith-1.5-35B-A3B-uncensored-Q8_0.gguf' as Q8_0 using 12 threads` (`36043.97 MiB`, `8.52 BPW`).
-- `quantize.log:68`: `llama_quantize: quantizing 'Ornith-1.5-35B-A3B-BF16.gguf' to 'Ornith-1.5-35B-A3B-Q4_K_M.gguf' as Q4_K_M using 12 threads` (`20702.48 MiB`, `4.89 BPW`; hardlinked `inode = 7960668981303254000`, `nlink = 2` to `/mnt/mrgr/models/gguf/Ornith-1.5-35B-A3B-uncensored-Q4_K_M.gguf`).
+- `convert-text.log` (historical conversion log): exported `/mnt/mrgr/models/gguf/ornith/Ornith-1.5-35B-A3B-BF16.gguf` (`n_tensors = 753`, `67764.29 MiB`, `16.01 BPW`).
+- `quantize-q8.log:68` (historical quantization log line): `llama_quantize: quantizing 'Ornith-1.5-35B-A3B-BF16.gguf' to '/mnt/mrgr/models/gguf/Ornith-1.5-35B-A3B-uncensored-Q8_0.gguf' as Q8_0 using 12 threads` (`36043.97 MiB`, `8.52 BPW`).
+- `quantize.log:68` (historical quantization log line): `llama_quantize: quantizing 'Ornith-1.5-35B-A3B-BF16.gguf' to 'Ornith-1.5-35B-A3B-Q4_K_M.gguf' as Q4_K_M using 12 threads` (`20702.48 MiB`, `4.89 BPW`; hardlinked `inode = 7960668981303254000`, `nlink = 2` to `/mnt/mrgr/models/gguf/Ornith-1.5-35B-A3B-uncensored-Q4_K_M.gguf`).
 
 Direct binary SHA-256 verification of six untouched `F32` norm tensors across all five GGUF files returned **`all_f32_norm_probes_identical_to_bf16 = true`**:
 
@@ -107,7 +107,9 @@ All KLD evaluations ran `llama-perplexity -ngl 99 --moe-cache off -fa 1 -ctk q8_
 - **`v1` already beats `Q4_K_M`** (`-12.0%` C++ KLD, `-9.9%` prose KLD), confirming that protecting attention/GDN/shared-expert tensors at `Q6_K` while compressing routed experts to `Q3_K` provides the primary quality-per-byte gain.
 - **`v1 -> v2` joint delta:** `-9.8%` Mean KLD on held-out C++ (`0.03620 -> 0.03264`, `~2.2 SE`) and `-3.0%` on held-out prose (`0.08141 -> 0.07893`, `~0.9 SE`, with Top-1 `+0.52 pp` and RMS `dp` `-0.33 pp`), while `99.9%` KLD improved on C++ (`1.3678 -> 1.0244`) and slightly regressed on prose (`2.0861 -> 2.4232`, though Max KLD improved `4.5805 -> 4.1577`).
 
-## 3. Matched Depth Sweep (`Q4_K_M` vs `v2`, `q8_0` KV, `-r 3`)
+## 3. Matched Depth Sweep (`Q4_K_M` vs `v2`, `q8_0` KV, `-r 3`, Provisional Timing)
+
+*Note: Timing rows below are provisional pending privileged DRM sole-tenancy confirmation; the `Q4_K_M -ncmoe 10` OOM boundary at `d=32768` is a deterministic allocation limit.*
 
 Command: `llama-bench -ngl 99 --moe-cache off -fa 1 -ctk q8_0 -ctv q8_0 -p 512 -n 128 -d 0,4096,8192,16384,32768 -r 3 -o json`
 
@@ -151,7 +153,9 @@ For `Ornith-1.5-35B-A3B-Q3K_EXPS_Q6K_SENS_v2.gguf`:
    - **Keep `-ncmoe 0` with `-b 512 -ub 256`:** cuts `SYCL0` compute buffer in half (`533.52 -> 266.76 MiB` at `c=33280`; `565.52 -> 282.76 MiB` at `c=66048`), providing `327 MiB` and `293 MiB` of free VRAM headroom so `opt_for_reorder` completes on-device with zero fallback and zero `xe` faults.
    - **Or use `-ncmoe 1` with `-b 2048 -ub 512`:** moves one routed MoE layer (`364.00 MiB`) to `CPU_Mapped`, leaving `455 MiB` free at `c=33280`.
 
-## 5. Paired Interleaved A/B: `GGML_SYCL_MAX_WG_PER_CU=24` vs Unset (Default 16)
+## 5. Paired Interleaved A/B: `GGML_SYCL_MAX_WG_PER_CU=24` vs Unset (Default 16, Provisional Timing)
+
+*Note: Timing rows below are provisional pending privileged DRM sole-tenancy confirmation.*
 
 Five interleaved pairs (`r=1..5`, alternating order: `unset -> 24`, `24 -> unset`, `unset -> 24`, `24 -> unset`, `unset -> 24`) on `v2` (`-ngl 99 -ncmoe 0 --moe-cache off -fa 1 -ctk q8_0 -ctv q8_0 -p 512 -n 128 -d 0,16384 -r 1`). Two-sided 95% paired t-CI uses `t_0.975,df=4 = 2.7764`.
 
@@ -168,19 +172,22 @@ Raw paired samples (`r1..r5`):
 - `pp512 @ d=16384`: unset `[1154.15, 1155.55, 1141.18, 1155.25, 1093.47]` (one dip in `r5`; median `1154.15`), wg24 `[1154.16, 1156.10, 1152.89, 1153.67, 1151.42]` (median `1153.67`)
 - `tg128 @ d=16384`: unset `[47.72, 47.32, 47.57, 47.88, 46.57]`, wg24 `[47.83, 46.98, 47.82, 48.27, 48.13]`
 
-**Decision:** `GGML_SYCL_MAX_WG_PER_CU=24` produces no statistically significant throughput improvement on `Ornith-1.5-35B-A3B` at either `d=0` or `d=16384` (and trends slightly negative at `d=0`). **Remove `GGML_SYCL_MAX_WG_PER_CU=24` from recommended Ornith launch recipes** and leave it unset (default `16`).
+**Provisional decision:** `GGML_SYCL_MAX_WG_PER_CU=24` produces no statistically significant throughput improvement on `Ornith-1.5-35B-A3B` at either `d=0` or `d=16384` (and trends slightly negative at `d=0`). **Omit `GGML_SYCL_MAX_WG_PER_CU=24` from recommended Ornith launch recipes** and leave it unset (default `16`), subject to re-verification if re-tested under privileged sole-tenancy checks.
 
-## Recommended Launch Baseline for `Ornith-1.5-35B-A3B-Q3K_EXPS_Q6K_SENS_v2.gguf` on A770 (`xe`)
+## Recommended Single-Sequence Launch Baseline for `Ornith-1.5-35B-A3B-Q3K_EXPS_Q6K_SENS_v2.gguf` on A770 (`xe`)
+
+Pin `--parallel 1` (`-np 1`) to match the measured single-sequence memory budget: `llama-server` defaults to `--parallel -1` (auto = 4 slots), which scales Qwen3.5 hybrid GDN recurrent state from `62.81 MiB` to `~251.24 MiB` (`+188 MiB`) and would consume most of the `~300 MiB` cold-start `opt_for_reorder` headroom. Multi-slot serving at `c=32768` requires `-ncmoe 1` (or smaller context) and separate validation.
 
 ```bash
 unset SYCL_CACHE_PERSISTENT
 export ONEAPI_DEVICE_SELECTOR=level_zero:0
 export GGML_SYCL_ENABLE_GRAPH=1
 # Omit GGML_SYCL_MAX_WG_PER_CU (no paired A/B win over default 16).
+# Pin -np 1 (--parallel 1) so GDN recurrent state stays 62.81 MiB (not ~251 MiB at default 4 slots).
 # For cold 32k (q8_0) or 64k (q4_0) context at -ncmoe 0, use -b 512 -ub 256
 # so lazy opt_for_reorder retains ~300 MiB VRAM headroom (or use -ncmoe 1 with -b 2048 -ub 512).
 llama-server \
   -m /mnt/mrgr/models/gguf/ornith/Ornith-1.5-35B-A3B-Q3K_EXPS_Q6K_SENS_v2.gguf \
   -ngl 99 -ncmoe 0 --moe-cache off -fa 1 \
-  -ctk q8_0 -ctv q8_0 -c 32768 -b 512 -ub 256 --jinja
+  -ctk q8_0 -ctv q8_0 -c 32768 -b 512 -ub 256 -np 1 --jinja
 ```
