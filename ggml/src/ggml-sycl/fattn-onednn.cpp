@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <string>
 #include <optional>
 #include <unordered_map>
@@ -15,15 +16,10 @@
 // set minimum query length to treat as prefill (32)
 #define GGML_SYCL_FA_ONEDNN_MIN_Q 32
 
-bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
-    if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
-        return false;
-    }
-    auto bindable = [](const ggml_tensor * t) {
-        return t->nb[0] == sizeof(sycl::half) && t->nb[1] % sizeof(sycl::half) == 0 &&
-               t->nb[2] % sizeof(sycl::half) == 0 && t->nb[3] % sizeof(sycl::half) == 0;
-    };
-    return bindable(K) && bindable(V);
+bool ggml_sycl_fattn_onednn_can_bind(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(sycl::half) &&
+           t->nb[1] % sizeof(sycl::half) == 0 && t->nb[2] % sizeof(sycl::half) == 0 &&
+           t->nb[3] % sizeof(sycl::half) == 0;
 }
 
 #if GGML_SYCL_DNNL
@@ -280,29 +276,24 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
 
     const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
 
+    ggml_sycl_pool_alloc<sycl::half> Qf_pool, Kf_pool, Vf_pool, scbuf, outf_pool;
+    auto scratch = [&](uintptr_t reserved, ggml_sycl_pool_alloc<sycl::half> & buf, size_t n) {
+        sycl::half * ptr = reserved ? (sycl::half *) reserved : buf.alloc(ctx.pool(), n);
+        if (!ptr) {
+            throw std::bad_alloc(); // The legacy pool returns null on OOM. Fall back before device access.
+        }
+        return ptr;
+    };
+
     // Q: always f32 -- copy to dense f16.
-    std::optional<ggml_sycl_pool_alloc<sycl::half>> Qf_pool;
-    sycl::half * Qf_ptr = (sycl::half *) extra.Q_buffer_ptr;
-    if (!Qf_ptr) {
-        Qf_pool.emplace(ctx.pool(), (size_t) H * q * d);
-        Qf_ptr = Qf_pool->get();
-    }
+    sycl::half * Qf_ptr = scratch(extra.Q_buffer_ptr, Qf_pool, (size_t) H * q * d);
     cont_to_f16_sycl<float>((const char *) Q->data, Qf_ptr, d, q, H, mb, Q->nb[1], Q->nb[2], Q->nb[3], stream);
 
     // K/V: bind the f16 cache in place. llama.cpp permutes it to [token][head][dim], so its head
     // plane is strided rather than dense, which is what an explicit stride vector expresses.
     // Quantized and f32 KV still stage a dense copy -- the layout the k_str/v_str defaults describe.
-    sycl::half * K_ptr = nullptr;
-    sycl::half * V_ptr = nullptr;
     std::array<int64_t, 5> k_str{ Hkv * seq * d, seq * d, seq * d, d, 1 };
     std::array<int64_t, 5> v_str = k_str;
-    std::optional<ggml_sycl_pool_alloc<sycl::half>> Kf_pool;
-    std::optional<ggml_sycl_pool_alloc<sycl::half>> Vf_pool;
-    // Helper: hand out reserved space, or fall back to the pool.
-    auto stage_k = [&](size_t n) { if (extra.K_buffer_ptr) { return (sycl::half *) extra.K_buffer_ptr; }
-                                  Kf_pool.emplace(ctx.pool(), n); return Kf_pool->get(); };
-    auto stage_v = [&](size_t n) { if (extra.V_buffer_ptr) { return (sycl::half *) extra.V_buffer_ptr; }
-                                  Vf_pool.emplace(ctx.pool(), n); return Vf_pool->get(); };
 
     auto elem_strides = [](const ggml_tensor * t) {
         const int64_t s1 = (int64_t) (t->nb[1] / t->nb[0]);
@@ -312,18 +303,13 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         return std::array<int64_t, 5>{ s3, s2, s2, s1, 1 };
     };
 
-    auto bindable_f16 = [](const ggml_tensor * t) {
-        return t->type == GGML_TYPE_F16 &&
-               t->nb[0] == sizeof(sycl::half) && t->nb[1] % sizeof(sycl::half) == 0 &&
-               t->nb[2] % sizeof(sycl::half) == 0 && t->nb[3] % sizeof(sycl::half) == 0;
-    };
-
-    auto stage_kv_tensor = [&](const ggml_tensor * t, auto & stage_fn, std::array<int64_t, 5> & str) -> sycl::half * {
-        if (bindable_f16(t)) {
+    auto stage_kv_tensor = [&](const ggml_tensor * t, uintptr_t reserved, ggml_sycl_pool_alloc<sycl::half> & buf,
+                               std::array<int64_t, 5> & str) -> sycl::half * {
+        if (ggml_sycl_fattn_onednn_can_bind(t)) {
             str = elem_strides(t);
             return (sycl::half *) t->data;
         }
-        sycl::half * ptr = stage_fn((size_t) ggml_nelements(t));
+        sycl::half * ptr = scratch(reserved, buf, (size_t) ggml_nelements(t));
         if (t->type == GGML_TYPE_F16) {
             cont_to_f16_sycl<sycl::half>((const char *) t->data, ptr, t->ne[0], t->ne[1], t->ne[2], t->ne[3],
                                          t->nb[1], t->nb[2], t->nb[3], stream);
@@ -350,8 +336,8 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
 
     // Stage K and V independently so asymmetric KV pairs (e.g. f16/turbo3, q8_0/turbo3)
     // bind F16 in-place and dequantize only non-F16 operands.
-    K_ptr = stage_kv_tensor(K, stage_k, k_str);
-    V_ptr = stage_kv_tensor(V, stage_v, v_str);
+    sycl::half * K_ptr = stage_kv_tensor(K, extra.K_buffer_ptr, Kf_pool, k_str);
+    sycl::half * V_ptr = stage_kv_tensor(V, extra.V_buffer_ptr, Vf_pool, v_str);
 
     // divide-by-(1/scale) reproduces ggml's score *= kq_scale on the proven probe graph.
     //
@@ -362,21 +348,11 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // instead -- the value is captured into the command, so no host memory has to outlive the
     // call, and the enqueue stays async.
     const sycl::half scale_h = (sycl::half) (1.0f / kq_scale);
-    std::optional<ggml_sycl_pool_alloc<sycl::half>> scbuf;
-    sycl::half * scale_dev = (sycl::half *) extra.scale_buffer_ptr;
-    if (!scale_dev) {
-        scbuf.emplace(ctx.pool(), 1);
-        scale_dev = scbuf->get();
-    }
+    sycl::half * scale_dev = scratch(extra.scale_buffer_ptr, scbuf, 1);
     stream->single_task([=]() { *scale_dev = scale_h; });
 
     // f16 contiguous SDPA out [mb,H,q,d]
-    std::optional<ggml_sycl_pool_alloc<sycl::half>> outf_pool;
-    sycl::half * outf_ptr = (sycl::half *) extra.out_buffer_ptr;
-    if (!outf_ptr) {
-        outf_pool.emplace(ctx.pool(), (size_t) H * q * d);
-        outf_ptr = outf_pool->get();
-    }
+    sycl::half * outf_ptr = scratch(extra.out_buffer_ptr, outf_pool, (size_t) H * q * d);
 
     // compile once per (shape, mask presence, KV strides) in this device's context, reuse across layers/calls.
     // Stride 2 always repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.

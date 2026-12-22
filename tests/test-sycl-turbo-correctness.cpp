@@ -33,6 +33,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
+#include "../ggml/src/ggml-sycl/ggml-sycl-test.h"
 #include "ggml-innerq.h"   // P3.2.2: minimal host state machine (see header for surface)
 
 
@@ -673,10 +674,17 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
     auto build = [=](ggml_context * ctx, ggml_type kvt) -> ggml_tensor * {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, nh_q, 1);
         ggml_set_name(q, "q");
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, kvt, d, n_kv, nh_kv, 1);
-        ggml_set_name(k, "k");
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, kvt, d, n_kv, nh_kv, 1);
-        ggml_set_name(v, "v");
+        auto kv = [&](const char * tensor_name) {
+            if (nh_kv == 1) {
+                return ggml_set_name(ggml_new_tensor_4d(ctx, kvt, d, n_kv, 1, 1), tensor_name);
+            }
+            // Interleave heads per token as in llama-graph so multiple heads exercise strided staging.
+            ggml_tensor * t = ggml_new_tensor_4d(ctx, kvt, d, nh_kv, n_kv, 1);
+            ggml_set_name(t, tensor_name);
+            return ggml_permute(ctx, t, 0, 2, 1, 3);
+        };
+        ggml_tensor * k = kv("k");
+        ggml_tensor * v = kv("v");
         if (q8_quants_first && kvt == GGML_TYPE_Q8_0) {
             k->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
             v->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
@@ -699,6 +707,18 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * qq = turbo ? ggml_turbo_wht(ctx, q, 0, 0, innerq_scale) : q;  // forward, auto group
         ggml_tensor * o  = ggml_flash_attn_ext(ctx, qq, k, v, m, scale, 0.0f, 0.0f);
         if (turbo) {
+            // Check the FA node before inverse WHT. VEC also passes the numerical gate.
+            if (strcmp(path, "prefill") == 0) {
+                const bool expected = ggml_backend_sycl_test_onednn_enabled(0, n_kv);
+                const bool selected = ggml_backend_sycl_test_uses_onednn(0, o);
+                const size_t scratch = ggml_backend_buft_get_alloc_size(ggml_backend_sycl_buffer_type(0), o) - ggml_nbytes(o);
+                const size_t halves = 2 * ggml_nelements(qq) + ggml_nelements(k) + ggml_nelements(v) + 1;
+                if (selected != expected || (expected ? scratch < halves * sizeof(ggml_fp16_t) : scratch != 0)) {
+                    printf("  [FAIL] %s d=%lld oneDNN expected=%d selected=%d scratch=%zu\n",
+                           name, (long long) d, expected, selected, scratch);
+                    g_failures++;
+                }
+            }
             const int group = (d % 128 == 0) ? 128 : 64;
             o = ggml_turbo_wht(ctx, o, 1, group, innerq_scale);  // inverse
         }
@@ -1212,11 +1232,12 @@ int main() {
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", 256, n_q, path, Exp::GATE, /*force=*/false);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 256, n_q, path, Exp::GATE, /*force=*/false);
         }
-        // [5c] Turbo prefill (n_q=64, n_kv=512, GQA 4:1): oneDNN SDPA at d=128 and d=256 (FP32 BMM1 accumulation).
+        // [5c] Turbo prefill: check oneDNN selection and scratch for dense and interleaved KV.
         for (int64_t d : {128, 256}) {
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
         }
+        probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 256, 64, "prefill", Exp::GATE, /*force=*/false, 8, 2, 512);
     } else {
         printf("\n[5] flash attention turbo KV - SKIPPED (set LLAMA_TEST_TURBO_FA=1 to run; gated so a regressed kernel cannot wedge the A770)\n");
     }
