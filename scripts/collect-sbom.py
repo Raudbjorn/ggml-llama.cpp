@@ -662,6 +662,11 @@ def parse_sycl_device_probe_banner(text: str) -> tuple[dict[str, str], dict[str,
     return macros, effective_env
 
 
+def _binary_probe_env(env: dict[str, str]) -> dict[str, str]:
+    # CLI options can truncate the caller's log or initialize SYCL before verbosity is set.
+    return {k: v for k, v in env.items() if not k.startswith("LLAMA_ARG_") and k != "MTMD_BACKEND_DEVICE"}
+
+
 def _probe_runtime_dlopen(
     binary: Path,
     env: dict[str, str],
@@ -669,8 +674,7 @@ def _probe_runtime_dlopen(
     """Run `<binary> --list-devices` with LD_DEBUG=libs to capture all dlopen'd DSOs."""
     with tempfile.TemporaryDirectory(prefix="llama-sbom-lddbg-") as td:
         out_prefix = os.path.join(td, "ld")
-        # Model placement options can initialize SYCL before the logger options take effect.
-        probe_env = {k: v for k, v in env.items() if not k.startswith("LLAMA_ARG_") and k != "MTMD_BACKEND_DEVICE"}
+        probe_env = _binary_probe_env(env)
         probe_env.update({
             "LD_DEBUG": "libs",
             "LD_DEBUG_OUTPUT": out_prefix,
@@ -750,7 +754,7 @@ def collect_artifacts_and_libraries(
             "runpath": _elf_runpath(rp),
         }
         if ap.name in ("llama-cli", "llama-server", "llama-perplexity", "llama-completion"):
-            vres = _run_cmd([str(rp), "--version"], env=env, timeout_s=10)
+            vres = _run_cmd([str(rp), "--version"], env=_binary_probe_env(env), timeout_s=10)
             vtxt = (vres["stdout"] or vres["stderr"]).strip()
             vlines = [ln.strip() for ln in vtxt.splitlines() if ln.strip()]
             info["version"] = " | ".join(vlines[:2])

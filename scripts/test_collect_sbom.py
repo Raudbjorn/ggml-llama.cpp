@@ -509,12 +509,18 @@ class CollectSbomTest(unittest.TestCase):
             "LLAMA_ARG_LOG_VERBOSITY": "1",
             "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
         }
-        binary = Path("llama-cli")
         result = {"ok": True, "returncode": 0, "stdout": "", "stderr": "Build with Macros:\n  GGML_SYCL_F16: yes\n"}
-        with mock.patch.object(SBOM, "_run_cmd", return_value=result) as run:
-            probe = SBOM._probe_runtime_dlopen(binary, env)
-        self.assertEqual(run.call_args.args[0], [str(binary.resolve()), "--list-devices"])
-        child = run.call_args.kwargs["env"]
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(SBOM, "_run_cmd", return_value=result) as run:
+            binary = Path(td) / "llama-cli"
+            binary.touch()
+            _, _, probe = SBOM.collect_artifacts_and_libraries(None, binary, [binary], env, True)
+            children = {
+                call.args[0][1]: call.kwargs["env"] for call in run.call_args_list
+                if call.args[0][0] == str(binary.resolve())
+            }
+        # Both probes parse --log-file, which truncates the caller's log on open.
+        self.assertNotIn("LLAMA_ARG_LOG_FILE", children["--version"])
+        child = children["--list-devices"]
         self.assertEqual(child["LLAMA_ARG_LOG_VERBOSITY"], "4")
         for key in ("PREFIX", "TIMESTAMPS", "COLORS", "JSONL"):
             self.assertEqual(child["LLAMA_ARG_LOG_" + key], "0")
