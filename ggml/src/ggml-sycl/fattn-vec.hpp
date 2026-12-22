@@ -69,7 +69,7 @@ template <int D,
           bool q8_quants_first,
           bool use_logit_softcap,
           int warp_size,
-          int nthreads, bool turbo_v4 = false>  // D == head size
+          int nthreads, bool turbo_v4 = false, int sparse_v_mode = 0>  // D == head size
 static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const char* __restrict__ K,
                         const char* __restrict__ V,
@@ -516,6 +516,14 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 
         sycl::group_barrier(sycl::ext::oneapi::this_work_item::get_sub_group());
 
+        // Opt-in sparse V dequant (ported from release/cuda-optimized a5efe54d5 / 8e27f54bc):
+        // skip turbo V centroid dequantization for KV positions whose attention weights
+        // are all at or below sparse_v_threshold. Default sparse_v_mode == 0 disables this.
+        constexpr float sparse_v_threshold =
+            (!V_is_turbo || sparse_v_mode <= 0) ? 0.0f :
+            (sparse_v_mode == 1 ? 1e-6f :
+             (type_V == GGML_TYPE_TURBO2_0 ? 1e-2f : (sparse_v_mode == 2 ? 1e-3f : 5e-3f)));
+
 #pragma unroll
         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
             const int k = item_ct1.get_local_id(1) * warp_size + k0 +
@@ -526,6 +534,19 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 KQ_k[j] = sycl::half2(KQ[j * nthreads + k]);
+            }
+            if constexpr (V_is_turbo && sparse_v_mode > 0) {
+                bool dominated = true;
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    if (float(KQ_k[j].x()) > sparse_v_threshold) {
+                        dominated = false;
+                        break;
+                    }
+                }
+                if (dominated) {
+                    continue;
+                }
             }
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
@@ -547,6 +568,19 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 KQ_k[j] = KQ[j*nthreads + k];
+            }
+            if constexpr (V_is_turbo && sparse_v_mode > 0) {
+                bool dominated = true;
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    if (KQ_k[j] > sparse_v_threshold) {
+                        dominated = false;
+                        break;
+                    }
+                }
+                if (dominated) {
+                    continue;
+                }
             }
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
@@ -799,34 +833,63 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
 
     constexpr int nthreads_hw = 128;
     constexpr int nwarps = nthreads_hw / warp_size;
+    constexpr bool V_is_turbo_launch =
+        (type_V == GGML_TYPE_TURBO2_0 || type_V == GGML_TYPE_TURBO3_0 || type_V == GGML_TYPE_TURBO4_0);
+    // Opt-in sparse V dequant skipping for decode turbo V (0=off, 1=1e-6, 2=1e-3/1e-2, 3=5e-3/1e-2).
+    const int sparse_v_mode = [&]() -> int {
+        if constexpr (V_is_turbo_launch && cols_per_block == 1) {
+            static const int mode = ggml_sycl_get_env("GGML_SYCL_TURBO_SPARSE_V", 0);
+            return (mode >= 1 && mode <= 3) ? mode : 0;
+        } else {
+            return 0;
+        }
+    }();
+    auto launch_with_sparse_v = [&](auto turbo_v4_tag) {
+        constexpr bool tv4 = decltype(turbo_v4_tag)::value;
+        if constexpr (V_is_turbo_launch && cols_per_block == 1) {
+            if (sparse_v_mode == 1) {
+                return launch_fattn<D, cols_per_block, 1,
+                    flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                                       warp_size, nthreads_hw, tv4, 1>, warp_size, false, use_large_grf>(
+                        ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            }
+            if (sparse_v_mode == 2) {
+                return launch_fattn<D, cols_per_block, 1,
+                    flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                                       warp_size, nthreads_hw, tv4, 2>, warp_size, false, use_large_grf>(
+                        ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            }
+            if (sparse_v_mode == 3) {
+                return launch_fattn<D, cols_per_block, 1,
+                    flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                                       warp_size, nthreads_hw, tv4, 3>, warp_size, false, use_large_grf>(
+                        ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            }
+        }
+        return launch_fattn<D, cols_per_block, 1,
+            flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                               warp_size, nthreads_hw, tv4, 0>, warp_size, false, use_large_grf>(
+                ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+    };
     if constexpr (type_V == GGML_TYPE_TURBO3_0 && cols_per_block == 1) {
         static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO3_V4", D >= 256 ? 1 : 0) == 1;
         if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
             if (ggml_sycl_fattn_profile_enabled()) {
-                fprintf(stderr, "GGML_SYCL_TURBO3_V4: head_dim=%d\n", D);
+                fprintf(stderr, "GGML_SYCL_TURBO3_V4: head_dim=%d sparse_v=%d\n", D, sparse_v_mode);
             }
-            return launch_fattn<D, cols_per_block, 1,
-                flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
-                                   warp_size, nthreads_hw, true>, warp_size, false, use_large_grf>(
-                    ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            return launch_with_sparse_v(std::true_type{});
         }
     }
     if constexpr (type_V == GGML_TYPE_TURBO4_0 && cols_per_block == 1) {
         static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO4_V4", D >= 256 ? 1 : 0) == 1;
         if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
             if (ggml_sycl_fattn_profile_enabled()) {
-                fprintf(stderr, "GGML_SYCL_TURBO4_V4: head_dim=%d\n", D);
+                fprintf(stderr, "GGML_SYCL_TURBO4_V4: head_dim=%d sparse_v=%d\n", D, sparse_v_mode);
             }
-            return launch_fattn<D, cols_per_block, 1,
-                flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
-                                   warp_size, nthreads_hw, true>, warp_size, false, use_large_grf>(
-                    ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            return launch_with_sparse_v(std::true_type{});
         }
     }
-    launch_fattn<D, cols_per_block, 1,
-                 flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                    q8_quants_first, use_logit_softcap, warp_size, nthreads_hw>, warp_size, false, use_large_grf>(
-        ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+    launch_with_sparse_v(std::false_type{});
 }
 
 template <int D, int type_K, int type_V, bool q8_quants_first>
