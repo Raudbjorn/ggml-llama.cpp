@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "collect-sbom.py"
 SPEC = importlib.util.spec_from_file_location("collect_sbom", SCRIPT_PATH)
@@ -298,8 +300,6 @@ class CollectSbomTest(unittest.TestCase):
         )
 
     def test_dpkg_query_preserves_multiarch_package_versions(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             fake_lib = str(Path(td) / "libc.so.6")
             Path(fake_lib).write_bytes(b"")
@@ -320,10 +320,12 @@ class CollectSbomTest(unittest.TestCase):
     def test_wrapper_mode_honors_output_and_rejects_both_with_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_json = Path(td) / "wrapped.json"
+            sidecar = Path(td) / "wrapped.cdx.json"
             rc = SBOM.main([
                 "--no-runtime-probe",
                 "--format", "json",
                 "--output", str(out_json),
+                "--cyclonedx", str(sidecar),
                 "--",
                 sys.executable, "-c", "print('hello')",
             ])
@@ -331,6 +333,7 @@ class CollectSbomTest(unittest.TestCase):
             self.assertTrue(out_json.is_file())
             data = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(data["command"]["returncode"], 0)
+            self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8"))["bomFormat"], "CycloneDX")
 
             rc_bad = SBOM.main([
                 "--no-runtime-probe",
@@ -342,8 +345,6 @@ class CollectSbomTest(unittest.TestCase):
             self.assertEqual(rc_bad, 2)
 
     def test_tenancy_uses_drm_clients_and_fails_closed_to_unknown(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             fake_node = str(Path(td) / "renderD128")
             Path(fake_node).write_bytes(b"")
@@ -501,8 +502,6 @@ class CollectSbomTest(unittest.TestCase):
         self.assertIn("GGML_SYCL_DNNL=yes", md)
 
     def test_device_probe_isolates_logging_from_caller(self) -> None:
-        from unittest import mock
-
         env = {
             "LLAMA_ARG_LOG_FILE": "run.log",
             "LLAMA_ARG_LOG_JSONL": "1",
@@ -526,8 +525,6 @@ class CollectSbomTest(unittest.TestCase):
         self.assertEqual(probe["sycl_compiled_macros"], {"GGML_SYCL_F16": "yes"})
 
     def test_toolchain_relocates_cached_compilers_and_bundled_spirv(self) -> None:
-        from unittest import mock
-
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "compiler").mkdir()
@@ -710,7 +707,7 @@ class CollectSbomTest(unittest.TestCase):
         sparse_cdx = SBOM.to_cyclonedx({"source": None, "compile": None, "packages": None, "runtime_libraries": None})
         self.assertEqual(sparse_cdx["bomFormat"], "CycloneDX")
 
-        # CLI format checks (--format all, --format cyclonedx, --cyclonedx, error cases)
+        # CLI format checks (--format all, --format cyclonedx, error cases)
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "all_out"
             rc_all = SBOM.main(["--no-runtime-probe", "--format", "all", "--out-dir", str(out_dir)])
@@ -736,6 +733,37 @@ class CollectSbomTest(unittest.TestCase):
                 SBOM.main(["--diff", str(out_dir / "sbom.json"), str(out_dir / "sbom.json"), "--format", "cyclonedx"]),
                 2,
             )
+
+    def test_cyclonedx_sidecar_preserves_stdout(self) -> None:
+        sample = {"sbom_fingerprint": "0123456789abcdef"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(SBOM, "collect_sbom", return_value=sample):
+            for fmt in ("json", "markdown"):
+                sidecar = Path(td) / f"{fmt}.cdx.json"
+                with mock.patch.object(sys, "stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(SBOM.main(["--format", fmt, "--cyclonedx", str(sidecar)]), 0)
+                if fmt == "json":
+                    self.assertEqual(json.loads(out.getvalue()), sample)
+                else:
+                    self.assertEqual(out.getvalue(), SBOM.render_markdown(sample))
+                self.assertEqual(json.loads(sidecar.read_text(encoding="utf-8"))["bomFormat"], "CycloneDX")
+
+    def test_invalid_outputs_rejected_before_collection_or_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(SBOM, "collect_sbom", return_value={}) as collect, \
+             mock.patch.object(SBOM, "_run_wrapped_command", return_value=0) as run:
+            path = str(Path(td) / "run.cdx.json")
+            for args in (
+                ["--format", "both"],
+                ["--format", "all"],
+                ["--format", "all", "--cyclonedx", path],
+                ["--cyclonedx", path, "--", "cmd"],
+                ["--format", "cyclonedx", "--output", path, "--", "cmd"],
+                ["--format", "json", "--output", path, "--cyclonedx", path, "--", "cmd"],
+            ):
+                with self.subTest(args=args), mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(SBOM.main(args), 2)
+                    self.assertIn("error:", err.getvalue())
+            collect.assert_not_called()
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

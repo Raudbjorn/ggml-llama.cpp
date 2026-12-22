@@ -2140,7 +2140,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-input-hash", action="store_true", help="Record input file sizes without computing SHA-256")
     parser.add_argument("--no-runtime-probe", action="store_true", help="Skip live LD_DEBUG=libs --list-devices probe")
     parser.add_argument("--render-node", default="/dev/dri/renderD128", help="DRI render node for tenancy check")
-    parser.add_argument("--format", choices=("markdown", "json", "cyclonedx", "both", "all"), default="markdown")
+    parser.add_argument("--format", choices=("markdown", "json", "cyclonedx", "both", "all"), default="markdown",
+                        help="both (JSON and Markdown) and all (also CycloneDX) require --out-dir")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Write single-format output to this file")
     parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write sbom.json, sbom.md, and/or sbom.cdx.json")
     parser.add_argument("--cyclonedx", type=Path, default=None, help="Also write CycloneDX 1.5 JSON SBOM to this path")
@@ -2166,12 +2167,30 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0
 
-    if args.output is not None and args.format in ("both", "all"):
-        sys.stderr.write(f"error: --output cannot be combined with --format {args.format} (use --out-dir instead)\n")
+    if args.format in ("both", "all") and (args.out_dir is None or args.output is not None):
+        sys.stderr.write(f"error: --format {args.format} requires --out-dir and cannot be combined with --output\n")
         return 2
 
-    if wrapped_cmd and args.out_dir is None and args.output is None and args.cyclonedx is None:
-        sys.stderr.write("error: wrapper mode (-- <cmd>) requires --out-dir, --output, or --cyclonedx so SBOM telemetry is not discarded\n")
+    outputs: list[tuple[Path, str]] = []
+    if args.out_dir is not None:
+        if wrapped_cmd or args.format in ("json", "both", "all"):
+            outputs.append((args.out_dir / "sbom.json", "json"))
+        if wrapped_cmd or args.format in ("markdown", "both", "all"):
+            outputs.append((args.out_dir / "sbom.md", "markdown"))
+        if args.format in ("cyclonedx", "all"):
+            outputs.append((args.out_dir / "sbom.cdx.json", "cyclonedx"))
+    if args.output is not None:
+        outputs.append((args.output, args.format))
+    if args.cyclonedx is not None:
+        outputs.append((args.cyclonedx, "cyclonedx"))
+
+    formats: dict[Path, str] = {}
+    for path, fmt in outputs:
+        if formats.setdefault(path.resolve(), fmt) != fmt:
+            sys.stderr.write(f"error: multiple output formats would overwrite {path}\n")
+            return 2
+    if wrapped_cmd and not any(fmt in ("json", "markdown") for fmt in formats.values()):
+        sys.stderr.write("error: wrapper mode requires --out-dir or a JSON or Markdown --output to save run telemetry\n")
         return 2
 
     sbom = collect_sbom(
@@ -2199,28 +2218,10 @@ def main(argv: list[str] | None = None) -> int:
             return json.dumps(to_cyclonedx(sbom), indent=2, sort_keys=False) + "\n"
         return render_markdown(sbom)
 
-    wrote_file = False
-    if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        if wrapped_cmd or args.format in ("json", "both", "all"):
-            (args.out_dir / "sbom.json").write_text(json.dumps(sbom, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-        if wrapped_cmd or args.format in ("markdown", "both", "all"):
-            (args.out_dir / "sbom.md").write_text(render_markdown(sbom), encoding="utf-8")
-        if args.format in ("cyclonedx", "all"):
-            (args.out_dir / "sbom.cdx.json").write_text(json.dumps(to_cyclonedx(sbom), indent=2, sort_keys=False) + "\n", encoding="utf-8")
-        wrote_file = True
-
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(_render_single(args.format), encoding="utf-8")
-        wrote_file = True
-
-    if args.cyclonedx is not None:
-        args.cyclonedx.parent.mkdir(parents=True, exist_ok=True)
-        args.cyclonedx.write_text(json.dumps(to_cyclonedx(sbom), indent=2, sort_keys=False) + "\n", encoding="utf-8")
-        wrote_file = True
-
-    if not wrote_file and not wrapped_cmd:
+    for path, fmt in outputs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_render_single(fmt), encoding="utf-8")
+    if args.out_dir is None and args.output is None:
         sys.stdout.write(_render_single(args.format))
 
     return exit_code
