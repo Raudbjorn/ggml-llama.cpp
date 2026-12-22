@@ -419,6 +419,7 @@ private:
     // reset_innerq=false keeps the published scale alive across chunk clears.
     void do_clear(bool data, bool reset_innerq);
     void restore_turbo_tensors(bool restore_rotation);
+    const ggml_tensor * first_turbo_k() const;
 
     const llama_model & model;
     const llama_hparams & hparams;

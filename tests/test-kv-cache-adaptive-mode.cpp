@@ -1,7 +1,10 @@
 #include "../src/llama-hparams.h"
 #include "../src/llama-kv-cache.h"
+#include "../src/llama-model.h"
+#include "common.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "gguf.h"
 
 #include <cstdio>
 #include <cstdint>
@@ -432,6 +435,52 @@ static void test_hybrid_kv_layer_ordinals() {
           llama_kv_cache_kv_layer_count(LLM_ARCH_QWEN35MOE, shallow_hybrid)), 0, "hybrid with < 8 KV layers stays uniform");
 }
 
+static void test_extreme_gqa_warning() {
+    gguf_context_ptr meta(gguf_init_empty());
+    gguf_set_val_str(meta.get(), "general.architecture", "llama");
+    gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+    gguf_set_val_u32(meta.get(), "llama.vocab_size", 256);
+    gguf_set_val_u32(meta.get(), "llama.context_length", 256);
+    gguf_set_val_u32(meta.get(), "llama.embedding_length", 512);
+    gguf_set_val_u32(meta.get(), "llama.feed_forward_length", 512);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count", 16);
+    gguf_set_val_u32(meta.get(), "llama.attention.head_count_kv", 1);
+    gguf_set_val_f32(meta.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    auto params = llama_model_default_params();
+    ggml_backend_dev_t devices[] = { nullptr };
+    params.devices = devices;
+    params.no_alloc = true;
+
+    const auto old_auto = common_get_env("TURBO_AUTO_ASYMMETRIC");
+    const auto old_mode = common_get_env("TURBO_LAYER_ADAPTIVE");
+    common_set_env("TURBO_AUTO_ASYMMETRIC", "0");
+    int warnings = 0;
+    llama_log_set([](ggml_log_level level, const char * text, void * data) {
+        if (level == GGML_LOG_LEVEL_WARN && std::strstr(text, "extreme GQA ratio")) {
+            ++*static_cast<int *>(data);
+        } else if (level == GGML_LOG_LEVEL_ERROR) {
+            std::fputs(text, stderr);
+        }
+    }, &warnings);
+    // Both modes replace eight keys. Mode 1 leaves surviving turbo keys in the middle.
+    for (uint32_t n : { 8u, 9u, 10u }) {
+        gguf_set_val_u32(meta.get(), "llama.block_count", n);
+        llama_model_ptr model(llama_model_init_from_user(meta.get(), [](ggml_tensor *, void *) {}, nullptr, params));
+        GGML_ASSERT(model);
+        for (const char * mode : { "1", "2" }) {
+            common_set_env("TURBO_LAYER_ADAPTIVE", mode);
+            warnings = 0;
+            llama_kv_cache kv(*model, true, model->hparams, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0,
+                    false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+            check(warnings, n > 8, "extreme GQA warning follows constructed K types");
+        }
+    }
+    llama_log_set(nullptr, nullptr);
+    common_set_env("TURBO_LAYER_ADAPTIVE", old_mode);
+    common_set_env("TURBO_AUTO_ASYMMETRIC", old_auto);
+}
+
 int main() {
     test_turbo_type_predicate();
     test_adaptive_mode_matrix();
@@ -466,6 +515,7 @@ int main() {
     test_turbo_head_dims();
     test_gqa_width_eff();
     test_hybrid_kv_layer_ordinals();
+    test_extreme_gqa_warning();
 
     if (failures == 0) {
         std::printf("test-kv-cache-adaptive-mode: all cases PASS\n");

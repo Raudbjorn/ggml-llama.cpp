@@ -395,18 +395,6 @@ llama_kv_cache::llama_kv_cache(
         type_v = resolved_v;
     }
 
-    // Warn when turbo K remains active under extreme GQA (> 8:1), e.g. when
-    // TURBO_AUTO_ASYMMETRIC=0 or explicit asymmetric turbo K bypassed the upgrade.
-    if (ggml_type_is_turbo(type_k) && !hparams.is_mla() &&
-            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41) {
-        const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
-        if (gqa_ratio > 8) {
-            LLAMA_LOG_WARN("%s: extreme GQA ratio (%u:1) with turbo K=%s may degrade quality; "
-                           "consider -ctk q8_0 -ctv %s\n",
-                           __func__, gqa_ratio, ggml_type_name(type_k), ggml_type_name(type_v));
-        }
-    }
-
     // Include nextn-only layers even for an MTP draft with n_layer() == 0.
     const uint32_t n_layer = hparams.n_layer_all;
 
@@ -758,6 +746,17 @@ llama_kv_cache::llama_kv_cache(
             // InnerQ: per-channel scale_inv tensor (128 floats, initialized to all 1.0)
             turbo_innerq_scale_inv = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, LLAMA_TURBO_INNERQ_CHANNELS);
             ggml_format_name(turbo_innerq_scale_inv, "turbo_innerq_scale_inv");
+        }
+    }
+
+    // Adaptive selection and filtering can leave no turbo keys in this cache.
+    const auto * turbo_k = first_turbo_k();
+    if (turbo_k && !is_mla && model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41) {
+        const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
+        if (gqa_ratio > 8) {
+            LLAMA_LOG_WARN("%s: extreme GQA ratio (%u:1) with turbo K=%s may degrade quality; "
+                           "consider -ctk q8_0 -ctv %s\n",
+                           __func__, gqa_ratio, ggml_type_name(turbo_k->type), ggml_type_name(type_v));
         }
     }
 
@@ -1803,12 +1802,16 @@ bool llama_kv_cache::get_can_shift() const {
     }
     // TurboQuant K stores WHT-rotated vectors; shifting positions via RoPE in the
     // rotated basis corrupts cached keys.
+    return first_turbo_k() == nullptr;
+}
+
+const ggml_tensor * llama_kv_cache::first_turbo_k() const {
     for (const auto & layer : layers) {
         if (layer.k && ggml_type_is_turbo(layer.k->type)) {
-            return false;
+            return layer.k;
         }
     }
-    return true;
+    return nullptr;
 }
 
 uint32_t llama_kv_cache::get_size() const {
