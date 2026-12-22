@@ -33,6 +33,7 @@ struct PreparedProposer {
     bool truncated = false;
     double temperature = 0.0;
     int predicted_tokens = 0;
+    bool has_reasoning = false;
 };
 
 // Strip UTF-8 zero-width watermark / BOM codepoints:
@@ -291,6 +292,30 @@ inline std::string sanitize_prose_preserving_code(const std::string & text, bool
     return result;
 }
 
+inline PreparedProposer make_prepared_proposer(
+        const std::string & model,
+        const std::string & clean_content,
+        size_t max_chars,
+        bool preserve_newlines = true,
+        bool preserve_code = false,
+        double temperature = 0.0,
+        int predicted_tokens = 0,
+        bool has_reasoning = false) {
+    std::string for_prompt = preserve_code
+        ? clean_content
+        : sanitize_prose_preserving_code(clean_content, preserve_newlines);
+    auto [prompt_content, truncated] = truncate_sentence_boundary(for_prompt, max_chars);
+    PreparedProposer p;
+    p.model = model;
+    p.clean_content = clean_content;
+    p.prompt_content = escape_proposer_delimiters(prompt_content);
+    p.truncated = truncated;
+    p.temperature = temperature;
+    p.predicted_tokens = predicted_tokens;
+    p.has_reasoning = has_reasoning;
+    return p;
+}
+
 inline std::vector<PreparedProposer> prepare_proposers(
         const std::vector<ProposerInput> & responses,
         size_t max_chars,
@@ -302,25 +327,18 @@ inline std::vector<PreparedProposer> prepare_proposers(
             continue;
         }
         auto [inline_think, visible] = split_think_trace(r.content);
-        (void) inline_think;
+        const bool has_reasoning =
+            !r.reasoning.empty() || !inline_think.empty() || (r.content.find("<think>") != std::string::npos);
         std::string clean = trim_whitespace(strip_zero_width_watermarks(visible));
         if (clean.empty()) {
             continue;
         }
-        std::string for_prompt = preserve_code
-            ? clean
-            : sanitize_prose_preserving_code(clean, preserve_newlines);
-        if (for_prompt.empty()) {
+        PreparedProposer p = make_prepared_proposer(
+            r.model, clean, max_chars, preserve_newlines, preserve_code,
+            r.temperature, r.predicted_tokens, has_reasoning);
+        if (p.prompt_content.empty()) {
             continue;
         }
-        auto [prompt_content, truncated] = truncate_sentence_boundary(for_prompt, max_chars);
-        PreparedProposer p;
-        p.model = r.model;
-        p.clean_content = std::move(clean);
-        p.prompt_content = escape_proposer_delimiters(prompt_content);
-        p.truncated = truncated;
-        p.temperature = r.temperature;
-        p.predicted_tokens = r.predicted_tokens;
         out.push_back(std::move(p));
     }
     return out;

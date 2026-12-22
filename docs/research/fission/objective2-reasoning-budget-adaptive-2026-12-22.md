@@ -15,7 +15,7 @@
 
 1. **Adaptive 1x1 -> Bo3 escalation with bounded thinking on repair and escalation (`arm5_fission_adaptive`, `--no-think` R1 + `--repair-reasoning-budget 512`, `--max-tokens 2048`) reaches `75/100` (`75.0%`)** on the Objective 2 C++17 coding suite on `Ornith-1.5-35B-A3B-Q3K_EXPS_Q6K_SENS_v2` (95% Wilson CI `[65.7%, 82.5%]`, Clopper-Pearson `[65.3%, 83.1%]`).
 2. **Non-overlapping 95% CI improvement over unconditional Best-of-3 (`arm3_fission_bo3`, `56.0%`, `[46.2%, 65.3%]`)**: `+19.0` percentage points higher solve rate, `+37.0 pp` over `arm4_fission_1x1` (`38.0%`), `+43.0 pp` over single-shot `Q4_K_M` (`32.0%`), and `+48.0 pp` over single-shot `v2` (`27.0%`). Four of ten categories reach `10/10` (`100%`): `dp`, `graphs`, `math_nt`, and `protocols_fsm`.
-3. **Higher verified-delivered throughput and lower token cost per solved task than Best-of-3**: `52/100` tasks early-exit without escalating to extra branches (`40` on Phase 1 `--no-think` in `8.17 s` mean / `7.60 s` median; `12` on Phase 2 `repair#1` in `23.75 s` mean), cutting mean generated branches from `3.00` to `1.87`, lowering predicted tokens per solved task (`3,640` vs `3,671`) and total tokens per solved task (`6,357` vs `6,515`), and increasing effective verified-delivered throughput by **+78.4%** (`12.79` vs `7.17` t/s).
+3. **Higher verified-delivered throughput and lower token cost per solved task than Best-of-3**: `52/100` tasks early-exit without escalating to extra branches (`40` on Phase 1 `--no-think` in `8.17 s` mean / `7.60 s` median; `12` on Phase 2 `repair#1` in `23.75 s` mean), cutting mean generated branches from `3.00` to `1.87`, lowering predicted tokens per solved task (`3,640` vs `3,671`) and total tokens per solved task (`6,357` vs `6,515`), and recording `12.79` vs `7.17` t/s effective verified-delivered throughput (`+78.4%` as measured before excluding hidden thinking tokens from `delivered_tokens`; see methodological notes below).
 4. **Why hybrid (`--no-think` R1 + bounded `<think>` on repair/escalation) beats blind single-shot `<think>`**: In the same-session 10-task stratified pilot (1 task per category), blind single-shot bounded `<think>` (`single_think_512` `4/10`, `single_think_1024` `3/10`) did not beat `single_nothink` (`4/10`), because the two modes solved complementary tasks. Combining fast `--no-think` on Branch #1 with `--repair-reasoning-budget 512` on verifier-guided repair and escalated branches adds **reasoning-mode diversity** on top of temperature diversity, jumping from `5/10` (`adaptive_nothink`) to `7/10` (`adaptive_hybrid_512`).
 
 ---
@@ -28,8 +28,8 @@
 - `scripts/bench-fission-objective2.py`: Added `--reasoning-budget`, `--repair-reasoning-budget`, `arm5_fission_adaptive`, and `arm6_v2_think_single`.
 
 Unit and sandbox verification:
-- `./build-sycl/bin/llama-fission --self-test`: `ALL 11 llama-fission SELF-TESTS PASSED`
-- Invalid budget CLI checks (`--reasoning-budget -2`, `--repair-reasoning-budget -2`): rejected with exit code `2`
+- `./build-sycl/bin/llama-fission --self-test`: `ALL 12 llama-fission SELF-TESTS PASSED`
+- Invalid budget CLI checks (`--reasoning-budget -2`, `--repair-reasoning-budget -3`): rejected with exit code `2` (explicit `--repair-reasoning-budget -2` is accepted as the default inherit setting)
 - `bash tests/test-fission-verify.sh`: `ALL FISSION-VERIFY SANDBOX TESTS PASSED`
 
 ---
@@ -62,6 +62,7 @@ Comparing `arm5_fission_adaptive` (`--samples 3 --rounds 1 --adaptive --no-think
 
 Methodological notes:
 - `Total Tok / Solved` for `arm5_fission_adaptive` (`6,357`) counts full `usage.prompt_tokens` (including cached prompt prefix tokens), whereas the 2026-12-20 baselines counted only uncached `timings.prompt_n`. Despite the stricter prompt-token accounting, `arm5_fission_adaptive` is still lower in both `Pred Tok / Solved` (`3,640` vs `3,671`) and `Total Tok / Solved` (`6,357` vs `6,515`) than `arm3_fission_bo3`.
+- Visible-only `delivered_tokens`: the 2026-12-22 N=100 run above was collected before separating hidden reasoning tokens from visible emitted tokens, so its `Eff. Delivered t/s` (`12.79` t/s, `+78.4%` vs `arm3_fission_bo3`) includes up to 512 hidden thinking tokens per winning completion on the 35 Phase 2/3 thinking-enabled wins. `llama-fission` and `scripts/bench-fission-objective2.py` now tokenize the stripped visible answer via `POST /tokenize` when reasoning is present so subsequent runs report visible-only `delivered_tokens` (leaving `Pred Tok / Solved` and `Total Tok / Solved` unchanged).
 - Phase 1 (`--no-think` R1) solved `40/100` here vs `30/100` in `arm4_fission_1x1` (2026-12-20), reflecting the higher `--max-tokens 2048` ceiling (eliminating truncation on longer C++17 solutions) plus normal GPU FP16 sampling variance at `T=0.4`. Beyond Phase 1, bounded-thinking repair and adaptive escalation rescued `+35` additional tasks (`40 -> 75/100`, `58.3%` rescue rate on the `60` Phase 1 failures).
 
 ### Adaptive Phase Breakdown (`arm5_fission_adaptive`, N = 100)

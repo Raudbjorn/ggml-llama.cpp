@@ -67,6 +67,31 @@ def percentile(values: list[float], pct: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * (k - lo)
 
 
+def split_think_trace(text: str) -> tuple[str, str]:
+    start = text.find("<think>")
+    if start == -1:
+        return "", text
+    end = text.find("</think>", start + len("<think>"))
+    if end == -1:
+        return text[start + len("<think>"):], text[:start].strip()
+    think = text[start + len("<think>"):end]
+    visible = (text[:start] + text[end + len("</think>"):]).strip()
+    return think, visible
+
+
+def count_visible_tokens(base_url: str, text: str) -> int | None:
+    if not text:
+        return 0
+    status, body = http_post_json(
+        f"{base_url.rstrip('/')}/tokenize",
+        {"content": text, "add_special": False, "parse_special": False},
+        timeout_sec=30,
+    )
+    if status == 200 and isinstance(body.get("tokens"), list):
+        return len(body["tokens"])
+    return None
+
+
 def extract_primary_cpp(text: str) -> str:
     blocks: list[tuple[str, str]] = []
     lines = text.splitlines()
@@ -222,11 +247,14 @@ def run_coding_arm(args: argparse.Namespace) -> int:
             status, body = http_post_json(f"{args.url.rstrip('/')}/v1/chat/completions", payload)
             gen_ms = (time.monotonic() - t0) * 1000.0
             content = ""
+            reasoning = ""
             prompt_tok = 0
             pred_tok = 0
             tok_per_s = 0.0
             if status == 200 and body.get("choices"):
-                content = body["choices"][0].get("message", {}).get("content", "") or ""
+                msg = body["choices"][0].get("message", {}) or {}
+                content = msg.get("content", "") or ""
+                reasoning = msg.get("reasoning_content", "") or ""
                 timings = body.get("timings") or {}
                 usage = body.get("usage") or {}
                 prompt_tok = int(
@@ -236,11 +264,18 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 )
                 pred_tok = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
                 tok_per_s = float(timings.get("predicted_per_second") or 0.0)
-            code = extract_primary_cpp(content)
+            inline_think, visible_content = split_think_trace(content)
+            had_reasoning = bool(reasoning) or bool(inline_think) or ("<think>" in content)
+            code = extract_primary_cpp(visible_content)
             v0 = time.monotonic()
             ok, rc, vout = run_bwrap_verify(code, task["test_harness"], verify_script) if code else (False, 2, "empty")
             ver_ms = (time.monotonic() - v0) * 1000.0
             wall_ms = (time.monotonic() - t0) * 1000.0
+            delivered_tok = pred_tok
+            if had_reasoning:
+                vis_tok = count_visible_tokens(args.url, visible_content.strip())
+                if vis_tok is not None:
+                    delivered_tok = vis_tok
             rec = {
                 "id": tid,
                 "category": task["category"],
@@ -254,7 +289,7 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 "verify_ms": round(ver_ms, 2),
                 "prompt_tokens": prompt_tok,
                 "predicted_tokens": pred_tok,
-                "delivered_tokens": pred_tok,
+                "delivered_tokens": delivered_tok,
                 "total_tokens": prompt_tok + pred_tok,
                 "raw_tok_per_sec": round(tok_per_s, 2),
                 "error": "" if ok else vout[:300],
@@ -287,7 +322,7 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     cmd.append("--adaptive")
                 if not args.enable_thinking:
                     cmd.append("--no-think")
-                if args.reasoning_budget >= 0:
+                if args.enable_thinking and args.reasoning_budget >= 0:
                     cmd.extend(["--reasoning-budget", str(args.reasoning_budget)])
                 if args.repair_reasoning_budget >= -1:
                     cmd.extend(["--repair-reasoning-budget", str(args.repair_reasoning_budget)])
@@ -301,7 +336,11 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 ok = bool(rep.get("verified", False)) and proc.returncode == 0
                 r1_pass = int(rep.get("round_1_passed", 0))
                 escalated = bool(rep.get("escalated", False))
-                repaired = ok and (r1_pass == 0)
+                repaired = ok and any(
+                    isinstance(v, dict) and bool(v.get("passed"))
+                    for k, v in rep.items()
+                    if k.startswith("repair_round_")
+                )
                 prompt_tok = int(rep.get("total_prompt_tokens", 0))
                 pred_tok = int(rep.get("total_predicted_tokens", 0))
                 # Delivered tokens = tokens of the emitted winning candidate (0 if unverified/empty)
@@ -310,8 +349,11 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 else:
                     delivered_tok = 0
                     if ok:
-                        if repaired and isinstance(rep.get("repair_round_1"), dict):
-                            delivered_tok = int(rep["repair_round_1"].get("tokens", 0))
+                        if repaired:
+                            for k, v in rep.items():
+                                if k.startswith("repair_round_") and isinstance(v, dict) and v.get("passed"):
+                                    delivered_tok = int(v.get("tokens", 0))
+                                    break
                         elif r1_pass > 0 and isinstance(rep.get("verification_round_1"), list):
                             branches = rep.get("branches") or []
                             for vitem in rep["verification_round_1"]:

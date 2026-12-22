@@ -138,11 +138,24 @@ inline json build_chat_request_body(
     }
     if (!enable_thinking) {
         body["chat_template_kwargs"] = { { "enable_thinking", false } };
-    } else if (reasoning_budget >= 0) {
+    } else {
         body["chat_template_kwargs"] = { { "enable_thinking", true } };
-        body["reasoning_budget_tokens"] = reasoning_budget;
+        if (reasoning_budget >= 0) {
+            body["reasoning_budget_tokens"] = reasoning_budget;
+        }
     }
     return body;
+}
+
+inline int parse_tokenize_count(const std::string & body) {
+    try {
+        const json j = json::parse(body);
+        if (j.contains("tokens") && j["tokens"].is_array()) {
+            return static_cast<int>(j["tokens"].size());
+        }
+    } catch (...) {
+    }
+    return -1;
 }
 
 class LlamaServerClient {
@@ -225,6 +238,28 @@ public:
             res.error = std::string("JSON parse error: ") + e.what();
         }
         return res;
+    }
+
+    // Count tokens in visible text via POST /tokenize (returns -1 on failure).
+    int count_tokens(const std::string & text) const {
+        if (text.empty()) {
+            return 0;
+        }
+        httplib::Client cli(base_url_);
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(30, 0);
+        cli.set_write_timeout(15, 0);
+
+        const json body = {
+            { "content", text },
+            { "add_special", false },
+            { "parse_special", false }
+        };
+        const auto http_res = cli.Post("/tokenize", body.dump(), "application/json");
+        if (!http_res || http_res->status != 200) {
+            return -1;
+        }
+        return parse_tokenize_count(http_res->body);
     }
 
     // Run N branches with configurable concurrency.
