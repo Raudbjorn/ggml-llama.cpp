@@ -64,8 +64,21 @@ class FaultTests(unittest.TestCase):
         self.assertTrue(gf.is_gpu_fault("i915 0000:00:02.0: GPU HANG"))
         self.assertTrue(gf.is_gpu_fault("xe: GuC submission enabled", ignore_benign=False))
 
+    def test_i915_guc_boot_messages_leave_failures_visible(self):
+        lines = tuple(f"i915 {GPU}: [drm] GT0: {msg}" for msg in (
+            "GuC firmware i915/dg2_guc_70.bin version 70.5.1",
+            "GUC: submission enabled", "GUC: SLPC enabled", "GUC: RC enabled",
+        ))
+        self.assertTrue(gf.scan_boot_faults(gf.LogSnapshot("dmesg", lines)).is_clean)
+        for line in lines:
+            self.assertTrue(gf.is_gpu_fault(line + ", engine reset"), line)
+        self.assertTrue(gf.is_gpu_fault("i915: GuC firmware i915/dg2_guc_70.bin version mismatch"))
+        self.assertTrue(gf.is_gpu_fault("i915: GUC: submission failed"))
+
     def test_text_overlap_before_matching(self):
         before = gf.LogSnapshot("dmesg", (RESET, CTX))
+        self.assertEqual(gf.kmsg_lines_since(before.lines, [CTX, RESET]), [RESET])
+        self.assertEqual(gf.kmsg_lines_since([CTX], (CTX, RESET)), [RESET])
         for lines, want in [((RESET, CTX), []), ((CTX, RESET), [RESET]), ((CTX, RESET, RESET), [RESET, RESET]),
                             ((RESET,), None), ((), None)]:
             report = gf.check_faults_since(before, gf.LogSnapshot("dmesg", lines))
@@ -88,6 +101,13 @@ class FaultTests(unittest.TestCase):
             self.assertEqual(report.lost_records, 2)
             self.assertEqual(report.faults, (RESET,))
             self.assertIsNone(report.legacy_faults())
+
+    def test_partial_kmsg_read_keeps_the_capture_error(self):
+        # A short read before the anchor cannot establish an overrun.
+        after, _ = snapshot(reader=lambda: [b"6,10,1000,-;context\n", b"malformed"])
+        report = gf.check_faults_since(kmsg((11, CTX)), after)
+        self.assertEqual(report.status, gf.FaultStatus.UNKNOWN)
+        self.assertEqual(report.reason, "malformed_kmsg")
 
     def test_kmsg_unusable(self):
         for reader, error in [(mock.Mock(side_effect=BrokenPipeError(errno.EPIPE, "overrun")), "kmsg_overrun"),

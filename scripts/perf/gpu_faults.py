@@ -33,7 +33,8 @@ GPU_FAULT_TERM_RE = re.compile(
     r"DEREGISTER_DONE:\s*Unexpected engine state", re.IGNORECASE)
 # Remove only the benign phrase, so another event on the same line still counts.
 _BENIGN = re.compile(
-    r"Using GuC firmware from(?:\s+\S+\.bin)?|GuC (?:submission|communication) enabled|"
+    r"Using GuC firmware from(?:\s+\S+\.bin)?|GuC firmware\s+\S+\.bin\s+version\s+\d+(?:\.\d+)*\b|"
+    r"GuC:?\s+(?:submission|communication|SLPC|RC) enabled\b|"
     r"reset queued from ccs_mode_store|wedged_mode:\s*setting mode|GPU reset disabled", re.IGNORECASE)
 
 
@@ -127,6 +128,7 @@ def extract_gpu_faults(lines: Iterable[str], *, pci_bdf: str | None = None,
 
 def kmsg_lines_since(before: Sequence[str], after: Sequence[str]) -> list[str] | None:
     """Anchor on the longest surviving suffix of the unfiltered, timestamped log."""
+    before, after = tuple(before), tuple(after)
     if not before or not after:
         return None
     for start in range(max(0, len(before) - len(after)), len(before)):
@@ -404,7 +406,7 @@ def check_faults_since(before: LogSnapshot, after: LogSnapshot | None = None, *,
             anchor = before.sequences[-1]
             lost += max(0, after.sequences[0] - anchor - 1)
             if lost or after.sequences[-1] < anchor:
-                reason = "kmsg_overrun"
+                reason = reason or "kmsg_overrun"
             gained = tuple(line for seq, line in zip(after.sequences, after.lines) if seq > anchor)
     elif before.backend == "journalctl":
         # An evicted cursor can seek to a nearby entry. Check the inclusive anchor.
