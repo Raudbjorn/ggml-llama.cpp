@@ -304,6 +304,16 @@ static void test_hybrid_kv_layer_ordinals() {
     check((int) llama_kv_cache_kv_layer_ordinal(LLM_ARCH_LLAMA, dense, 31), 31, "dense layer 31 -> ord 31");
     check(llama_kv_cache_kv_layer_ordinal(LLM_ARCH_LLAMA, dense, 32) == UINT32_MAX ? 1 : 0, 1, "dense out-of-range -> UINT32_MAX");
 
+    // Gemma 4-style aliases have KV heads but must not displace the last two cache owners.
+    llama_hparams shared = dense;
+    shared.kv_source_impl[30] = 28;
+    shared.kv_source_impl[31] = 29;
+    verify_sequential_ordinals(LLM_ARCH_GEMMA4, shared, 30, "shared KV layers do not count as owners");
+    check(llama_kv_cache_kv_layer_ordinal(LLM_ARCH_GEMMA4, shared, 30) == UINT32_MAX, 1, "KV alias has no ordinal");
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          llama_kv_cache_kv_layer_ordinal(LLM_ARCH_GEMMA4, shared, 28), llama_kv_cache_kv_layer_count(LLM_ARCH_GEMMA4, shared)),
+          GGML_TYPE_Q8_0, "Boundary V protects the penultimate KV owner before trailing aliases");
+
     // Hybrid Qwen3.5/Ornith-style 40-layer model + 1 MTP nextn layer:
     // 30 recurrent layers and 10 full-attention KV layers at indices 3, 7, ..., 39.
     llama_hparams hybrid = {};
