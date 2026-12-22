@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -464,7 +465,9 @@ class GeometrySweepTests(unittest.TestCase):
             )
 
     def test_source_tag_identical_when_no_dirty_files(self) -> None:
-        """Identical clean trees produce identical tags."""
+        """Clean checkouts of the same commit produce identical tags."""
+        # HEAD includes both dates even if the fixture commits cross a second boundary.
+        stamp = "2026-01-01T00:00:00Z"
         with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
             for root in (Path(td1), Path(td2)):
                 subprocess.run(
@@ -495,6 +498,7 @@ class GeometrySweepTests(unittest.TestCase):
                 subprocess.run(
                     ["git", "commit", "-m", "msg"],
                     cwd=root,
+                    env={**os.environ, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp},
                     capture_output=True,
                     check=True,
                 )
