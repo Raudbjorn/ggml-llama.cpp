@@ -5409,13 +5409,13 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     const int       adaptive_mode   = llama_kv_cache_turbo_layer_adaptive_mode(resolved_type_v, n_kv_layer);
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
+        uint32_t kv_ord = 0;
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
                 continue;
             }
-            const uint32_t kv_ord = llama_kv_cache_kv_layer_ordinal(model->hparams, il);
             const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
-                adaptive_mode, resolved_type_k, resolved_type_v, kv_ord, n_kv_layer);
+                adaptive_mode, resolved_type_k, resolved_type_v, kv_ord++, n_kv_layer);
             const uint32_t blck_size = ggml_blck_size(layer_type_k);
             uint32_t head_k = model->hparams.n_embd_head_k(il);
             // Turbo types zero-pad heads to next multiple of 128 in llama-kv-cache.cpp
@@ -5432,13 +5432,13 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(resolved_type_v)) {
         const bool is_mla = model->hparams.is_mla();
+        uint32_t kv_ord = 0;
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
             if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
                 continue;
             }
-            const uint32_t kv_ord = llama_kv_cache_kv_layer_ordinal(model->hparams, il);
             const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
-                adaptive_mode, resolved_type_k, resolved_type_v, kv_ord, n_kv_layer);
+                adaptive_mode, resolved_type_k, resolved_type_v, kv_ord++, n_kv_layer);
             const uint32_t blck_size = ggml_blck_size(layer_type_v);
             uint32_t head_v = model->hparams.n_embd_head_v(il);
             // Turbo types zero-pad; MLA has no separate V cache (V = view of K)

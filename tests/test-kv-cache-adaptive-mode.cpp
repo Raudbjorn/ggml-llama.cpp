@@ -311,6 +311,21 @@ static void test_hybrid_kv_layer_ordinals() {
     check((int) llama_kv_cache_kv_layer_ordinal(hybrid, 35), 8, "penultimate KV layer 35 -> ord 8");
     check((int) llama_kv_cache_kv_layer_ordinal(hybrid, 39), 9, "last KV layer 39 -> ord 9");
 
+    // Sequential running-counter scan (matching llama_kv_cache and llama_init_from_model)
+    // must produce the exact same ordinal as llama_kv_cache_kv_layer_ordinal() for every layer.
+    uint32_t seq_ord = 0;
+    for (uint32_t il = 0; il < hybrid.n_layer_all; ++il) {
+        if (!hybrid.has_kv(il)) {
+            check(llama_kv_cache_kv_layer_ordinal(hybrid, il) == UINT32_MAX ? 1 : 0, 1,
+                  "non-KV layer ordinal is UINT32_MAX");
+            continue;
+        }
+        const uint32_t got = (il < hybrid.n_layer() && !hybrid.is_recr(il)) ? seq_ord++ : UINT32_MAX;
+        check(got == llama_kv_cache_kv_layer_ordinal(hybrid, il) ? 1 : 0, 1,
+              "running KV ordinal matches llama_kv_cache_kv_layer_ordinal");
+    }
+    check((int) seq_ord, (int) n_kv, "running KV ordinal final count matches n_kv_layer");
+
     // Boundary V (mode 7) protects first 2 (3, 7) and last 2 (35, 39) KV layers,
     // not raw layer indices 0, 1, 38, 39 (which previously missed 3, 7, and 35).
     check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,

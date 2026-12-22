@@ -520,11 +520,21 @@ llama_kv_cache::llama_kv_cache(
     bool warned_turbo_fa_dims  = false;
     bool warned_turbo_pad_cost = false;
 
+    const uint32_t n_model_layer = hparams.n_layer();
+    uint32_t kv_ord_counter = 0;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
             continue;
         }
+
+        // Advance model-wide KV ordinal before filter/share skips so split
+        // caches (e.g. ISWA/hybrid) assign the same boundary ordinals as
+        // llama_kv_cache_kv_layer_ordinal() and llama_init_from_model().
+        const uint32_t kv_ord = (il < n_model_layer && !hparams.is_recr(il))
+            ? kv_ord_counter++
+            : UINT32_MAX;
 
         if (filter && !filter(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
@@ -600,7 +610,6 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        const uint32_t kv_ord = llama_kv_cache_kv_layer_ordinal(hparams, il);
         const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
                 adaptive_mode, type_k, type_v, kv_ord, n_kv_layer);
         const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
