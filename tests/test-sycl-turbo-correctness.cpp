@@ -523,11 +523,8 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
         ggml_set_name(ids, "ids");
         ggml_tensor * result = ggml_set_rows(ctx, dst, src, ids);
-        // op_params[0] carries the WHT group size for turbo types (see cpy_k
-        // in llama-kv-cache.cpp, which always writes 128: with zero-padding
-        // all groups are full 128-element WHT groups); mirror that wiring.
-        int32_t wht_group = 128;
-        memcpy(result->op_params, &wht_group, sizeof(int32_t));
+        result->op_params[0] = 128; // Full WHT groups, as in llama_kv_cache::cpy_k.
+        result->op_params[1] = 0;
         return result;
     };
     auto set_inputs = [=](ggml_context * ctx) {
@@ -560,15 +557,25 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
     ggml_context * ctx_sycl = ggml_init(p);
     ggml_tensor  * out_sycl = build(ctx_sycl);
     sycl_ok = ggml_backend_supports_op(sycl, out_sycl);
-    std::vector<char> sycl_bytes;
+    std::vector<char> sycl_bytes, v_bytes;
     if (sycl_ok) {
         ggml_cgraph * gf = ggml_new_graph(ctx_sycl);
         ggml_build_forward_expand(gf, out_sycl);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_sycl, sycl);
         set_inputs(ctx_sycl);
-        ggml_backend_graph_compute(sycl, gf);
-        sycl_bytes.resize(ggml_nbytes(out_sycl));
-        ggml_backend_tensor_get(out_sycl, sycl_bytes.data(), 0, sycl_bytes.size());
+        for (int side : {0, 1}) {
+            out_sycl->op_params[1] = side;
+            if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS) {
+                printf("  [FAIL] %s side=%d graph computation failed\n", label, side);
+                g_failures++;
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx_sycl);
+                return;
+            }
+            auto & bytes = side == 0 ? sycl_bytes : v_bytes;
+            bytes.resize(ggml_nbytes(out_sycl));
+            ggml_backend_tensor_get(out_sycl, bytes.data(), 0, bytes.size());
+        }
         ggml_backend_buffer_free(buf);
     }
     ggml_free(ctx_sycl);
@@ -582,6 +589,18 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
     tt->to_float(sycl_bytes.data(), test.data(), K * rows);
 
     verdict(label, compare(test, ref), Tol::LOSSY, Exp::GATE);
+
+    // The same input written as V must differ from K only by the configured norm multiplier.
+    const char * raw = getenv(type == GGML_TYPE_TURBO4_0 ? "GGML_SYCL_TURBO4_NORM_ALPHA_V" : "GGML_SYCL_TURBO_NORM_ALPHA_V");
+    char * end = nullptr;
+    const float val = raw ? strtof(raw, &end) : 1.0f;
+    const float alpha = raw && *end == '\0' && val > 0 && val < 10 ? val : 1.0f;
+    tt->to_float(v_bytes.data(), ref.data(), K * rows);
+    const auto stats = compare(ref, test);
+    const bool ok = stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - alpha) < 0.001 * alpha;
+    printf("  [%s] set_rows %s K=%d V/K=%.5f expected=%.5f cosine=%.6f\n",
+           ok ? "PASS" : "FAIL", name, (int) K, stats.norm_ratio, alpha, stats.cosine);
+    if (!ok) g_failures++;
 }
 
 // (3) mmvq path: y = W_turbo @ x   (single column -> mat-vec kernel).

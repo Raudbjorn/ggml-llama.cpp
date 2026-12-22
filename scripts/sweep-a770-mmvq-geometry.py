@@ -303,6 +303,8 @@ def _correctness_env() -> dict[str, str]:
         "GGML_SYCL_FA_Q8_GQA_TILE",
         "GGML_SYCL_FA_LARGE_GRF",
         "GGML_SYCL_TURBO_SPARSE_V",
+        "GGML_SYCL_TURBO_NORM_ALPHA_V",
+        "GGML_SYCL_TURBO4_NORM_ALPHA_V",
         "GGML_SYCL_Q8_KV_QUANTS_FIRST",
         "LLAMA_ENABLE_INNERQ",
         "TURBO_LAYER_ADAPTIVE",

@@ -31,9 +31,10 @@ deleting that stale CUDA-only branch.
    - Carries K/V side in `SET_ROWS` `op_params[1]` (`0` = K, `1` = V) next to
      `op_params[0] = 128`, matching `docs/research/tcq-port-2026-09-26/plan.md`
      with no tensor-name sniffing.
-   - Env vars: `TURBO_NORM_ALPHA_V` (`turbo2_0`/`turbo3_0`) and
-     `TURBO4_NORM_ALPHA_V` (`turbo4_0`), both default `1.0` (strictly validated
-     for `0 < alpha < 10`).
+   - `GGML_SYCL_TURBO_NORM_ALPHA_V` (`turbo2_0`/`turbo3_0`) and
+     `GGML_SYCL_TURBO4_NORM_ALPHA_V` (`turbo4_0`) default to `1.0` and
+     require `0 < alpha < 10`. Only SYCL V writes apply the multiplier.
+     CPU layers retain `1.0` under partial offload.
    - Important per-model caveat from `369a73549`: Qwen3.5-era models benefited
      from `alpha ~ 1.10`, whereas Qwen3.8-27B preferred `1.00` (`1.10` cost
      2.3x KLD there). Always keep default `1.0` and sweep per model family.

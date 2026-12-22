@@ -89,6 +89,13 @@ and drops the weight from the denominator when the stored, unnormalized
 Each subgroup uses its running maximum, so the retained keys can depend on
 tile order and split-K partitioning. All modes above can change model output.
 
+`GGML_SYCL_TURBO_NORM_ALPHA_V` (turbo2/3) and `GGML_SYCL_TURBO4_NORM_ALPHA_V`
+(turbo4) multiply the corrected V norm at cache write time. Both default to
+`1.0` and require a finite value in `0 < alpha < 10`. Only SYCL V writes
+apply the multiplier. K and host KV writes stay unchanged, so partial
+offload can produce different V scaling across layers. With `-nkvo` the
+host cache receives no scaling.
+
 ## Weight quantization and validation
 
 ```sh

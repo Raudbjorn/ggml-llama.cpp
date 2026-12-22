@@ -7,7 +7,6 @@
 
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 #include <vector>
 
 static float ggml_sycl_parse_turbo_alpha(const char * env_name) {
@@ -28,16 +27,14 @@ static float ggml_sycl_parse_turbo_alpha(const char * env_name) {
 }
 
 static float ggml_sycl_turbo_v_norm_alpha(ggml_type type, const ggml_tensor * dst) {
-    int32_t kv_side = 0;
-    std::memcpy(&kv_side, (const char *) dst->op_params + sizeof(int32_t), sizeof(int32_t));
-    if (kv_side != 1) {
+    if (dst->op_params[1] != 1) {
         return 1.0f;
     }
     if (type == GGML_TYPE_TURBO4_0) {
-        static const float alpha4 = ggml_sycl_parse_turbo_alpha("TURBO4_NORM_ALPHA_V");
+        static const float alpha4 = ggml_sycl_parse_turbo_alpha("GGML_SYCL_TURBO4_NORM_ALPHA_V");
         return alpha4;
     }
-    static const float alpha = ggml_sycl_parse_turbo_alpha("TURBO_NORM_ALPHA_V");
+    static const float alpha = ggml_sycl_parse_turbo_alpha("GGML_SYCL_TURBO_NORM_ALPHA_V");
     return alpha;
 }
 
