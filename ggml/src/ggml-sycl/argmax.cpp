@@ -7,15 +7,16 @@
 
 static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                                 const int nrows, queue_ptr stream) {
+    static_assert(SYCL_ARGMAX_BLOCK_SIZE > 0 && (SYCL_ARGMAX_BLOCK_SIZE & (SYCL_ARGMAX_BLOCK_SIZE - 1)) == 0,
+                  "SYCL_ARGMAX_BLOCK_SIZE must be a power of 2");
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
-    const size_t shared_mem = 256 * sizeof(float);
 
     stream->submit([&](sycl::handler &cgh) {
         sycl::local_accessor<float, 1> shared_data(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+            sycl::range<1>(SYCL_ARGMAX_BLOCK_SIZE), cgh);
         sycl::local_accessor<int, 1> shared_indices(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+            sycl::range<1>(SYCL_ARGMAX_BLOCK_SIZE), cgh);
 
         cgh.parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -26,7 +27,7 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 float max_val = -INFINITY;
                 int max_idx = -1;
 
-                for (int col = tid; col < ncols; col += 256) {
+                for (int col = tid; col < ncols; col += SYCL_ARGMAX_BLOCK_SIZE) {
                     float val = x[row * ncols + col];
                     if (val > max_val) {
                         max_val = val;
@@ -38,7 +39,7 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 shared_indices[tid] = max_idx;
                 item_ct1.barrier(sycl::access::fence_space::local_space);
 
-                for (int stride = 256/2; stride > 0; stride >>= 1) {
+                for (int stride = SYCL_ARGMAX_BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
                     if (tid < stride) {
                         float val1 = shared_data[tid];
                         float val2 = shared_data[tid + stride];

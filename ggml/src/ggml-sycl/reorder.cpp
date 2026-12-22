@@ -231,20 +231,20 @@ static bool reorder_qw_moe_chunked(const char * name, uint8_t * data_device, siz
     return true;
 }
 
-static bool reorder_qw_q4_0(uint8_t * data_device, const int ncols, const int nrows, size_t size, size_t offset,
+static bool reorder_qw_q4_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size, size_t offset,
                             dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
-    GGML_ASSERT((size_t) ncols * nrows / 2 == size / sizeof(block_q4_0) * (QK4_0 / 2));
+    GGML_ASSERT(ncols * nrows / 2 == size / sizeof(block_q4_0) * (QK4_0 / 2));
     return reorder_qw_planar<block_q4_0>(__func__, data_device, size, offsetof(block_q4_0, qs), QK4_0 / 2,
         [](const block_q4_0 & x, int64_t ib, uint8_t * tail, int64_t) {
             ((sycl::half *) tail)[ib] = x.d;
         }, stream);
 }
 
-static bool reorder_qw_q8_0(uint8_t * data_device, const int ncols, const int nrows, size_t size, size_t offset,
+static bool reorder_qw_q8_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size, size_t offset,
                             dpct::queue_ptr stream) {
     GGML_ASSERT(offset == 0);
-    GGML_ASSERT((size_t) ncols * nrows == size / sizeof(block_q8_0) * QK8_0);
+    GGML_ASSERT(ncols * nrows == size / sizeof(block_q8_0) * QK8_0);
     return reorder_qw_planar<block_q8_0>(__func__, data_device, size, offsetof(block_q8_0, qs), QK8_0,
         [](const block_q8_0 & x, int64_t ib, uint8_t * tail, int64_t) {
             ((sycl::half *) tail)[ib] = x.d;
@@ -479,10 +479,10 @@ static bool reorder_qw_each_expert(uint8_t * data_device, size_t expert_bytes, i
 }
 
 static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
-    uint8_t * data_device = (uint8_t *) src0->data;
-    size_t ncols = src0->ne[0];
-    size_t nrows = src0->ne[1];
-    size_t size = ggml_nbytes(src0);
+    uint8_t *    data_device = (uint8_t *) src0->data;
+    const size_t ncols       = src0->ne[0];
+    const size_t nrows       = ggml_nrows(src0);
+    const size_t size        = ggml_nbytes(src0);
 
     // MoE expert weights are addressed per expert via nb[2], so each slice must
     // remain self-contained after reorder.
