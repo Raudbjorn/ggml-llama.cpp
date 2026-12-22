@@ -4,6 +4,7 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "speculative-mtp-policy.h"
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "../src/llama-ext.h"
@@ -333,11 +334,10 @@ size_t common_moe_cache_fit_derived_budget_mib(const common_moe_cache_fit_result
 }
 
 struct common_fit_mtp_config {
-    bool export_nextn    = false;
-    bool export_masked   = false;
-    bool export_dev_rows = false;
-    bool shares_model    = false;
-    std::vector<ggml_backend_dev_t> dft_devs;
+    common_speculative_mtp_export_policy policy;
+    int32_t                              n_embd_nextn_dft  = 0;
+    bool                                 shares_or_borrows = false;
+    std::vector<ggml_backend_dev_t>      dft_devs;
 };
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
@@ -376,21 +376,20 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     }
 
     if (cparams_copy.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-        llama_set_embeddings_nextn(ctx.get(), true, /*masked=*/true);
-        llama_sched_reserve(ctx.get());
-    } else if (mtp_cfg != nullptr && mtp_cfg->export_nextn) {
-        llama_set_embeddings_nextn(ctx.get(), true, mtp_cfg->export_masked);
-        if (mtp_cfg->export_dev_rows && llama_model_n_devices(model.get()) > 0) {
-            bool can_share_dev = mtp_cfg->shares_model;
-            if (!can_share_dev) {
-                for (int i = 0; i < llama_model_n_devices(model.get()) && !can_share_dev; ++i) {
-                    ggml_backend_dev_t dev = llama_model_get_device(model.get(), i);
-                    can_share_dev = std::find(mtp_cfg->dft_devs.begin(), mtp_cfg->dft_devs.end(), dev) != mtp_cfg->dft_devs.end();
-                }
-            }
-            if (can_share_dev) {
-                llama_set_embeddings_nextn_dev(ctx.get(), true);
-            }
+        const auto dft_policy = common_speculative_mtp_resolve_policy(model.get(), false, false);
+        if (dft_policy.export_nextn_dft) {
+            llama_set_embeddings_nextn(ctx.get(), true, dft_policy.export_masked_dft);
+            llama_sched_reserve(ctx.get());
+        }
+    } else if (mtp_cfg != nullptr && mtp_cfg->policy.export_nextn_tgt) {
+        llama_set_embeddings_nextn(ctx.get(), true, mtp_cfg->policy.export_masked_tgt);
+        if (mtp_cfg->policy.want_dev_rows &&
+            common_speculative_mtp_models_can_share_dev_rows(
+                model.get(),
+                mtp_cfg->dft_devs,
+                mtp_cfg->n_embd_nextn_dft,
+                mtp_cfg->shares_or_borrows)) {
+            llama_set_embeddings_nextn_dev(ctx.get(), true);
         }
         llama_sched_reserve(ctx.get());
     }
@@ -697,16 +696,14 @@ static void common_params_fit_impl(
             mp_probe.load_mode = LLAMA_LOAD_MODE_NONE;
             llama_model_ptr m_dft(common_model_load(extra->paths_model, mp_probe));
             if (m_dft) {
-                const bool    is_mem_shared = llama_model_shares_target_kv(m_dft.get());
-                const int32_t n_mtp         = llama_model_n_layer_nextn(m_dft.get());
-                if (n_mtp > 0 || is_mem_shared) {
-                    const bool chain_heads = n_mtp > 1 && !is_mem_shared;
-                    const bool chain_graph = !is_mem_shared && !chain_heads && extra->mtp_chain &&
-                                             llama_model_supports_mtp_chain(m_dft.get());
-                    tgt_mtp.export_nextn    = true;
-                    tgt_mtp.export_masked   = is_mem_shared;
-                    tgt_mtp.export_dev_rows = !is_mem_shared && !chain_heads && !chain_graph;
-                    tgt_mtp.shares_model    = extra->shares_model;
+                const bool uses_ctx_other = llama_model_uses_ctx_other(m_dft.get());
+                tgt_mtp.policy = common_speculative_mtp_resolve_policy(
+                        m_dft.get(),
+                        extra->mtp_chain,
+                        /*ctx_other_is_target=*/ uses_ctx_other);
+                if (tgt_mtp.policy.valid) {
+                    tgt_mtp.n_embd_nextn_dft  = llama_model_n_embd_nextn(m_dft.get());
+                    tgt_mtp.shares_or_borrows = extra->shares_model || uses_ctx_other;
                     for (int i = 0; i < llama_model_n_devices(m_dft.get()); ++i) {
                         tgt_mtp.dft_devs.push_back(llama_model_get_device(m_dft.get(), i));
                     }
@@ -716,7 +713,7 @@ static void common_params_fit_impl(
             // Optional draft model failed to load; measure target without MTP exports.
         }
     }
-    const common_fit_mtp_config * tgt_mtp_ptr = tgt_mtp.export_nextn ? &tgt_mtp : nullptr;
+    const common_fit_mtp_config * tgt_mtp_ptr = tgt_mtp.policy.export_nextn_tgt ? &tgt_mtp : nullptr;
 
     struct extra_placement_key {
         uint32_t n_ctx           = 0;
@@ -809,7 +806,8 @@ static void common_params_fit_impl(
                     std::vector<ggml_backend_dev_t> devs_main;
                     uint32_t ngl_main = 0, nsk_main = 0, nct_main = 0, nex_main = 0;
                     common_get_device_memory_data_impl(
-                        paths_model, mparams_main, cparams, devs_main, ngl_main, nsk_main, nct_main, nex_main, &loaded_main, log_level);
+                        paths_model, mparams_main, cparams, devs_main, ngl_main, nsk_main, nct_main, nex_main, &loaded_main, log_level,
+                        nullptr, nullptr, tgt_mtp_ptr);
                     llama_context_params cparams_extra = *extra->cparams;
                     cparams_extra.ctx_other = loaded_main.ctx.get();
                     measured = common_get_device_memory_data_impl(
