@@ -340,6 +340,52 @@ struct common_fit_mtp_config {
     std::vector<ggml_backend_dev_t>      dft_devs;
 };
 
+void common_fit_mtp_config_deleter::operator()(common_fit_mtp_config * p) const {
+    delete p;
+}
+
+common_fit_mtp_config_ptr common_fit_probe_mtp(
+        const common_fit_extra_model * extra,
+        const llama_model_params     * mparams_main,
+        ggml_log_level                 log_level) {
+    if (extra == nullptr || !extra->mtp_export) {
+        return nullptr;
+    }
+    const llama_model_params * mp_src = extra->shares_model ? mparams_main : extra->mparams;
+    if (mp_src == nullptr) {
+        return nullptr;
+    }
+    try {
+        common_fit_log_scope log_scope(log_level);
+        llama_model_params mp_probe = *mp_src;
+        mp_probe.no_alloc  = true;
+        mp_probe.load_mode = LLAMA_LOAD_MODE_NONE;
+        llama_model_ptr m_dft(common_model_load(extra->paths_model, mp_probe));
+        if (!m_dft) {
+            return nullptr;
+        }
+        const bool uses_ctx_other = llama_model_uses_ctx_other(m_dft.get());
+        const auto policy = common_speculative_mtp_resolve_policy(
+                m_dft.get(),
+                extra->mtp_chain,
+                /*ctx_other_is_target=*/ uses_ctx_other);
+        if (!policy.valid || !policy.export_nextn_tgt) {
+            return nullptr;
+        }
+        common_fit_mtp_config_ptr cfg(new common_fit_mtp_config());
+        cfg->policy            = policy;
+        cfg->n_embd_nextn_dft  = llama_model_n_embd_nextn(m_dft.get());
+        cfg->shares_or_borrows = extra->shares_model || uses_ctx_other;
+        for (int i = 0; i < llama_model_n_devices(m_dft.get()); ++i) {
+            cfg->dft_devs.push_back(llama_model_get_device(m_dft.get(), i));
+        }
+        return cfg;
+    } catch (const std::runtime_error &) {
+        // Optional draft model failed to load; measure target without MTP exports.
+        return nullptr;
+    }
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -577,9 +623,11 @@ common_device_memory_data_vec common_get_device_memory_data(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         common_fit_loaded * loaded,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        const common_fit_mtp_config * mtp_cfg) {
     std::vector<llama_device_memory_data> impl = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, loaded, log_level);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_ngl_skip, hp_n_ctx_train, hp_n_expert, loaded, log_level,
+            nullptr, nullptr, mtp_cfg);
 
     common_device_memory_data_vec ret(impl.size());
     for (size_t i = 0; i < impl.size(); i++) {
@@ -687,33 +735,8 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
-    common_fit_mtp_config tgt_mtp;
-    if (extra != nullptr && extra->mtp_export) {
-        try {
-            common_fit_log_scope log_scope(log_level);
-            llama_model_params mp_probe = *(extra->shares_model ? mparams : extra->mparams);
-            mp_probe.no_alloc  = true;
-            mp_probe.load_mode = LLAMA_LOAD_MODE_NONE;
-            llama_model_ptr m_dft(common_model_load(extra->paths_model, mp_probe));
-            if (m_dft) {
-                const bool uses_ctx_other = llama_model_uses_ctx_other(m_dft.get());
-                tgt_mtp.policy = common_speculative_mtp_resolve_policy(
-                        m_dft.get(),
-                        extra->mtp_chain,
-                        /*ctx_other_is_target=*/ uses_ctx_other);
-                if (tgt_mtp.policy.valid) {
-                    tgt_mtp.n_embd_nextn_dft  = llama_model_n_embd_nextn(m_dft.get());
-                    tgt_mtp.shares_or_borrows = extra->shares_model || uses_ctx_other;
-                    for (int i = 0; i < llama_model_n_devices(m_dft.get()); ++i) {
-                        tgt_mtp.dft_devs.push_back(llama_model_get_device(m_dft.get(), i));
-                    }
-                }
-            }
-        } catch (const std::runtime_error &) {
-            // Optional draft model failed to load; measure target without MTP exports.
-        }
-    }
-    const common_fit_mtp_config * tgt_mtp_ptr = tgt_mtp.policy.export_nextn_tgt ? &tgt_mtp : nullptr;
+    common_fit_mtp_config_ptr tgt_mtp = common_fit_probe_mtp(extra, mparams, log_level);
+    const common_fit_mtp_config * tgt_mtp_ptr = tgt_mtp.get();
 
     struct extra_placement_key {
         uint32_t n_ctx           = 0;

@@ -1,5 +1,6 @@
 #include "common.h"
 #include "fit.h"
+#include "log.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -960,6 +961,7 @@ struct fit_log_capture {
     int contexts = 0;
     int context_errors = 0;
     bool context_error = false;
+    std::vector<uint32_t> n_ctxs;
 
     fit_log_capture() {
         llama_log_get(&previous, &previous_data);
@@ -979,6 +981,11 @@ struct fit_log_capture {
         if (message.find("failed to initialize the context") != std::string::npos) {
             ++capture.context_errors;
             capture.context_error = true;
+        }
+        const std::string needle = "n_ctx                 = ";
+        const size_t pos = message.find(needle);
+        if (pos != std::string::npos) {
+            capture.n_ctxs.push_back((uint32_t) std::strtoul(message.c_str() + pos + needle.size(), nullptr, 10));
         }
     }
 };
@@ -1858,6 +1865,135 @@ static void test_fit_ordinary_head(const std::string & target_path, const std::s
     require(!logs.context_error, "head main-model fit constructs contexts without errors");
 }
 
+// Verify common_moe_cache_fit shares MTP export accounting, recognizes DRAFT_MTP_ADAPTIVE,
+// respects explicit draft.n_ctx > 0, and falls back to measuring table-less drafts beside a parent context.
+static void test_moe_cache_fit_mtp(const std::filesystem::path & dir,
+                                   const std::string & target_path,
+                                   const std::string & bare_path) {
+    // 1. Direct common_fit_probe_mtp + common_get_device_memory_data target accounting on scaled fixture.
+    {
+        const std::string wide_path = (dir / "scaled-qwen4exp.gguf").string();
+        require(std::filesystem::exists(wide_path), "scaled qwen4exp fixture exists");
+
+        common_params params;
+        params.model.path = wide_path;
+        params.n_ctx = 1024;
+        params.n_batch = 128;
+        params.n_ubatch = 64;
+        params.n_outputs_max = 128;
+        params.n_outputs_max_per_seq = 128;
+        params.n_gpu_layers = test_device ? 99 : 0;
+        params.devices = {test_device, nullptr};
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
+        params.cache_type_k = params.cache_type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE};
+
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+
+        common_fit_extra_model disabled_extra = {
+            {wide_path}, &mparams, &cparams, true, false, false, false, false,
+        };
+        require(!common_fit_probe_mtp(nullptr, &mparams, GGML_LOG_LEVEL_ERROR),
+                "common_fit_probe_mtp(nullptr) returns null");
+        require(!common_fit_probe_mtp(&disabled_extra, &mparams, GGML_LOG_LEVEL_ERROR),
+                "common_fit_probe_mtp with mtp_export=false returns null");
+
+        common_fit_extra_model seq_extra = disabled_extra;
+        seq_extra.mtp_export = true;
+        seq_extra.mtp_chain  = false;
+        auto seq_cfg = common_fit_probe_mtp(&seq_extra, &mparams, GGML_LOG_LEVEL_ERROR);
+        require(bool(seq_cfg), "common_fit_probe_mtp resolves sequential MTP policy");
+
+        common_fit_extra_model chain_extra = seq_extra;
+        chain_extra.mtp_chain = true;
+        auto chain_cfg = common_fit_probe_mtp(&chain_extra, &mparams, GGML_LOG_LEVEL_ERROR);
+        require(bool(chain_cfg), "common_fit_probe_mtp resolves chained MTP policy");
+
+        std::vector<ggml_backend_dev_t> d0, d1, d2;
+        uint32_t ngl = 0, nsk = 0, nct = 0, nex = 0;
+        const auto mem_plain = common_get_device_memory_data(
+                {wide_path}, &mparams, &cparams, d0, ngl, nsk, nct, nex, nullptr, GGML_LOG_LEVEL_ERROR, nullptr);
+        const auto mem_seq = common_get_device_memory_data(
+                {wide_path}, &mparams, &cparams, d1, ngl, nsk, nct, nex, nullptr, GGML_LOG_LEVEL_ERROR, seq_cfg.get());
+        const auto mem_chain = common_get_device_memory_data(
+                {wide_path}, &mparams, &cparams, d2, ngl, nsk, nct, nex, nullptr, GGML_LOG_LEVEL_ERROR, chain_cfg.get());
+
+        auto sum_compute = [](const common_device_memory_data_vec & v) {
+            size_t total = 0;
+            for (const auto & e : v) { total += e.compute; }
+            return total;
+        };
+        require(sum_compute(mem_seq) > sum_compute(mem_plain) && sum_compute(mem_chain) > sum_compute(mem_plain),
+                "common_get_device_memory_data with probed MTP config accounts for target h_nextn export compute");
+        if (test_device != nullptr && !mem_seq.empty()) {
+            require(mem_seq[0].context >= mem_chain[0].context,
+                    "sequential MTP target accounts for h_nextn_dev buffer when device supports events");
+        }
+    }
+
+    // 2. common_moe_cache_fit: DRAFT_MTP_ADAPTIVE + explicit draft.n_ctx > 0.
+    for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
+        common_params params;
+        params.model.path = target_path;
+        params.n_ctx = 512;
+        params.n_batch = params.n_ubatch = 8;
+        params.n_gpu_layers = 0;
+        params.devices = {nullptr};
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+        params.moe_cache_fit = true;
+        params.verbosity = LOG_LEVEL_DEBUG;
+        params.speculative.types = {mode};
+        params.speculative.draft.n_ctx = 256;
+
+        fit_log_capture logs;
+        common_moe_cache_fit(params);
+        require(!params.moe_cache_fit, "common_moe_cache_fit clears one-shot flag");
+        require(!logs.context_error && logs.contexts == 2,
+                "common_moe_cache_fit measures both target and MTP draft contexts including DRAFT_MTP_ADAPTIVE");
+        require(logs.n_ctxs.size() == 2 && logs.n_ctxs[0] == 512 && logs.n_ctxs[1] == 256,
+                "common_moe_cache_fit preserves explicit speculative.draft.n_ctx > 0");
+    }
+
+    // 3. common_moe_cache_fit: bare table-less head with !ctx_paired falls back to parent context;
+    // with ctx_paired=true measures directly beside parent without error.
+    for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
+        for (bool paired : {false, true}) {
+            common_params params;
+            params.model.path = target_path;
+            params.n_ctx = 512;
+            params.n_batch = params.n_ubatch = 8;
+            params.n_gpu_layers = 0;
+            params.devices = {nullptr};
+            params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+            params.moe_cache_fit = true;
+            params.verbosity = LOG_LEVEL_DEBUG;
+            params.speculative.types = {mode};
+            params.speculative.draft.mparams.path = bare_path;
+            params.speculative.draft.n_gpu_layers = 0;
+            params.speculative.draft.ctx_paired = paired;
+            params.speculative.draft.n_ctx = 256;
+
+            fit_log_capture logs;
+            common_moe_cache_fit(params);
+            if (!paired) {
+                require(logs.contexts == 4 && logs.context_errors == 1,
+                        "common_moe_cache_fit recovers table-less draft via parent fallback when !ctx_paired");
+                require(logs.n_ctxs.size() == 3 && logs.n_ctxs[0] == 512 && logs.n_ctxs[1] == 512 && logs.n_ctxs[2] == 256,
+                        "common_moe_cache_fit parent fallback preserves explicit draft n_ctx");
+            } else {
+                require(logs.contexts == 2 && logs.context_errors == 0,
+                        "common_moe_cache_fit measures table-less draft directly beside parent when ctx_paired");
+                require(logs.n_ctxs.size() == 2 && logs.n_ctxs[0] == 512 && logs.n_ctxs[1] == 256,
+                        "common_moe_cache_fit paired measurement preserves explicit draft n_ctx");
+            }
+        }
+    }
+
+    fprintf(stderr, "PASS common_moe_cache_fit MTP accounting, adaptive, draft.n_ctx, and parent fallback\n");
+}
+
 int main(int argc, char ** argv) {
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (level == GGML_LOG_LEVEL_ERROR) { fputs(text, stderr); }
@@ -2064,6 +2200,7 @@ int main(int argc, char ** argv) {
     test_fit_ordinary_head(target_path, head_path);
     test_fit_borrowed_head(target_path, bare_path);
     test_fit_mtp_accounting(dir);
+    test_moe_cache_fit_mtp(dir, target_path, bare_path);
     finish();
     fprintf(stderr, "PASS Qwen4Exp MTP regression suite\n");
     return 0;
