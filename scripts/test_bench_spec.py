@@ -786,6 +786,18 @@ if sys.argv[1] == "start":
             self.assertNotIn("private", text)
             self.assertEqual(len(json.loads(text)["faults"]), gf.MAX_FAULT_LINES)
 
+    def test_unknown_fault_artifact_keeps_partial_matches_separate(self) -> None:
+        before = gf.LogSnapshot("dmesg", ("old context",))
+        after = gf.LogSnapshot("dmesg", ("new context", "xe reset"))
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(gf, "render_bdf", return_value=None), \
+                mock.patch.object(gf, "snapshot_kernel_log", return_value=after):
+            log = Path(root) / "arm.log"
+            BENCH_SPEC.finish_fault_window(before, log)
+            saved = json.loads(log.with_suffix(".dmesg-after.txt").read_text())
+            self.assertEqual(saved["kernel_gpu_fault_status"], "unknown")
+            self.assertIsNone(saved["faults"])
+            self.assertEqual(saved["kernel_gpu_fault_observed_lines"], ["xe reset"])
+
     def test_launch_order_is_balanced_only_for_an_even_count(self) -> None:
         self.assertEqual(BENCH_SPEC.launch_order(4), [(0, 1), (1, 0), (0, 1), (1, 0)])
         for launches, balanced in ((1, False), (2, True), (3, False), (4, True)):

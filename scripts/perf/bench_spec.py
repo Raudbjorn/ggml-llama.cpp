@@ -882,7 +882,7 @@ def finish_fault_window(before: gf.LogSnapshot | None, log: Path | None = None,
     report = gf.check_faults_since(before, pci_bdf=pci_bdf)
     if log is not None:
         log.with_suffix(".dmesg-after.txt").write_text(json.dumps({
-            **report.metadata(), "faults": report.faults[:gf.MAX_FAULT_LINES],
+            **report.metadata(), "faults": report.saved_faults(),
         }) + "\n")
     return report
 
