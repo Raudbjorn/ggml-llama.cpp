@@ -920,7 +920,7 @@ compiler flags, so metadata can describe the selected build.
 | GGML_SYCL_GET_MEM_API | 0 (default) or 1  | Set to get memory info (free, total) by Level Zero or SYCL API:<br>0 - Level Zero API: support more GPUs, only run on Level Zero running time. When there is an error, fallback to call SYCL API. Depend on GGML_SYCL_SUPPORT_LEVEL_ZERO_API.<br>1 - SYCL API: legacy, support more running time, it can't get the free size of some GPUs (like Arc770). In such case, return the free size as value of total size.<br>Forced to 1 when `GGML_SYCL_USE_LEVEL_ZERO_API=0`.|
 | GGML_SYCL_USE_LEVEL_ZERO_API | 1 (default) or 0 | Use Level Zero API for device memory allocation instead of SYCL. Reduces system RAM usage on Intel dGPUs by avoiding DMA-buf/TTM host memory staging. Requires GGML_SYCL_SUPPORT_LEVEL_ZERO_API=ON at build time. SYCL backend always runs on Level Zero running time even if it's set as OFF (The SYCL api will be usage for memory allocation).|
 | GGML_SYCL_ENABLE_DNN | 0 or 1 (default)| Use oneDNN for the GEMM paths; 0 uses oneMKL. Inert in builds with `GGML_SYCL_DNNL=0`, which always use oneMKL. |
-| GGML_SYCL_FA_ONEDNN | 1 (default) or 0 | Enable the oneDNN fused SDPA (flash-attention) path on supported GPUs. Set to 0 to always use the native SYCL flash-attention kernel. Only effective in builds with `GGML_SYCL_DNNL=1`; checked after the MKL and XMX routes, and head dim 64 is excluded on DG2. |
+| GGML_SYCL_FA_ONEDNN | 1 (default) or 0 | Enable the oneDNN fused SDPA (flash-attention) path on supported GPUs. Set to 0 to always use the native SYCL flash-attention kernel (or MKL for eligible non-turbo shapes). Only effective in builds with `GGML_SYCL_DNNL=1`; preferred ahead of MKL for `Q->ne[1] >= 32` (any `n_kv` for F16 KV, `K->ne[1] >= 512` for quantized/F32/Turbo KV, including Turbo K and V at `D >= 256` with FP32 BMM1 accumulation). |
 | GGML_SYCL_FA_LARGE_GRF | 0 (default) or 1 | Request the 256-entry register file for the flash-attention tile kernels on launches with more than one query row (prefill). At the default 128 GRF the FA tile kernels spill 8-15 KB per thread on DG2 (IGC 2.41 shader dumps). Measured on the A770 (paired campaigns, `docs/research/sycl/sycl-fa-large-grf-2026-09-30.md`): pp512 +2.4 % +- 1.1 (d=256) to +10.0 % +- 0.9 (d=128) at short context, decode flat (a tile-and-vec mode was measured and dropped: decode loss at depth). A 256-GRF launch plans with half the work-groups per Xe-core unless `GGML_SYCL_MAX_WG_PER_CU` is set explicitly. The 256-GRF instantiations exist only for the tile kernels and only in builds configured with `-DGGML_SYCL_FA_LARGE_GRF=ON` (default OFF); other builds warn and ignore the variable. The request applies on Xe-HPG (DG2), Xe-HPC and Xe2 devices and is ignored with one warning per device elsewhere; the value must be exactly 0 or 1, anything else warns and is ignored. |
 | GGML_SYCL_FA_ONEDNN_MAX_KV | 0 (default, disabled) or positive integer | By default (0), all sequences are handled by the oneDNN fused SDPA path, regardless of KV length; a positive value caps that length, past which sequences fall back to the native kernel. If GPU driver watchdog resets (DEVICE_LOST) occur during long-context inference, set this near the context depth where they start, e.g. 24576. |
 | GGML_SYCL_FA_DPAS | 1 (default) or 0 | Enable the XMX flash-attention kernel for a q4_0 or q8_0 KV cache (`-ctk q4_0 -ctv q4_0` or `-ctk q8_0 -ctv q8_0`) on Xe2 or newer GPUs (Arc B-series, Lunar Lake, Panther Lake, Wildcat Lake). It reads the quantized cache directly for decode and batches of up to 31 tokens, head sizes 64, 96, 128, 256 and 512, up to 32 query heads per KV head. Set to 0 to use the native SYCL flash-attention kernels. |
@@ -941,7 +941,8 @@ compiler flags, so metadata can describe the selected build.
 | GGML_SYCL_FA_Q8_GQA_TILE | 0 (default) or 1 | Decode only (one query row): route head dim 128 q8_0/q8_0 KV with GQA >= 2 to TILE instead of VEC. Prefill is unaffected. |
 | GGML_SYCL_FA_FORCE_VEC_STANDARD | 0 (default) or 1 | Decode only: force VEC for head dim 128 f16/f16 or q8_0/q8_0 KV. Prefill is unaffected. `GGML_SYCL_FA_Q8_GQA_TILE` is checked first. |
 | GGML_SYCL_FA_PROFILE | Unset, empty or 0 (default), any other value enables | Log route and shape changes, including padded KV length, to stderr. MKL launches also report active variants and tile rows. VEC/TILE geometry and Q8 timings are summarized at exit. Use a separate diagnostic process because profiling can synchronize the queue. |
-| GGML_SYCL_TURBO3_V4 | 0 or 1 (default on ACM-G10 for D >= 256) | On ACM-G10, unpack four Turbo3 values per lane from a shared low byte and high nibble in single-query VEC attention. K decoding is unchanged. |
+| GGML_SYCL_TURBO3_V4 | 0 or 1 (default on ACM-G10 for D >= 256) | On ACM-G10, unpack four Turbo3 values per lane from a shared low byte and high nibble in single-query VEC attention (`Q->ne[1] == 1`). K decoding and prefill are unchanged. |
+| GGML_SYCL_TURBO4_V4 | 0 or 1 (default on ACM-G10 for D >= 256) | On ACM-G10, unpack four Turbo4 values per lane from two packed bytes in single-query VEC attention (`Q->ne[1] == 1`). K decoding and prefill are unchanged. |
 | GGML_SYCL_MEMTRACE | 0 (default), 1, 2 | Enable record and output memory allocation diagnostics. Requires `-lv 4`. <br>0 -  Disable<br>1 - Basic memory info, including current and peak allocations, as well allocations from other sources, around 50 lines per model load.<br>2 - More verbose, logging around 900 specific allocations and deallocations. |
 | GGML_SYCL_MEMTRACE_STEP | 64 (default) or positive integer | With GGML_SYCL_MEMTRACE=1, the minimum growth in memory usage to trigger another log record. |
 | GGML_SYCL_MKL_FA_DIAG | 0 (default) or 1 | Enable output fingerprinting for MKL flash attention. Dumps the first 64 float output values for the first 6 FA calls with n_kv >= 1024, labeled with kernel type (MKL/TILE/VEC) for cross-kernel comparison. |
@@ -1122,33 +1123,51 @@ for commands, counters, failed comparisons, and untested configurations.
 
 ### Intel Arc (A770 / DG2) flash-attention KV cache
 
-For flash attention (`-fa on`) with a quantized KV cache on Arc, use `q8_0`
-(`--cache-type-k q8_0 --cache-type-v q8_0`): it is near-lossless and runs at
-mainline parity (`docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md`). Both `GGML_SYCL_F16=ON` and `OFF` builds work; `F16=ON` gives
-faster prompt processing. TurboQuant KV cache types (`turbo2`/`turbo3`/`turbo4`)
-run on the SYCL flash-attention VEC path; Arc validation and optimization
-currently cover `-fa on` only. The non-FA graph handles block-quantized V via a
-dequant-before-transpose and inverse-WHT sequence, but that path remains
-unqualified for production use with turbo KV.
+For flash attention (`-fa on`) with a quantized KV cache on Arc A770, prefer **`q8_0`**
+(`--cache-type-k q8_0 --cache-type-v q8_0`) for contexts **`<= 32k`** and **`q4_0`**
+(`--cache-type-k q4_0 --cache-type-v q4_0`) when VRAM requires **`64k`** context
+(`docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md`,
+`docs/research/sycl/ornith-kld-vram-depth-ab-2026-12-21.md`,
+`docs/research/sycl/ornith-turbo-d256-prefill-ab-2026-12-22.md`). Both `GGML_SYCL_F16=ON`
+and `OFF` builds work; `F16=ON` gives faster prompt processing.
+
+TurboQuant KV cache types (`turbo2`/`turbo3`/`turbo4`) reach `q8_0`/`q4_0` prefill parity
+via oneDNN SDPA (`GGML_SYCL_DNNL=1`, `Q->ne[1] >= 32`, `K->ne[1] >= 512`, including
+Turbo-K at `D = 256`), and `GGML_SYCL_TURBO3_V4`/`TURBO4_V4` improve `D >= 256` single-query
+decode by up to +15% on ACM-G10. However, single-query VEC decode on Turbo KV remains
+dequant-compute-bound and substantially slower than standard quantized KV at depth
+(on Ornith-1.5-35B-A3B `D = 256` at `d = 16384..32768`, Turbo decode is 33-44% slower than
+`q8_0` and 28-42% slower than `q4_0`), so `q8_0` (`<= 32k`) and `q4_0` (`64k`) remain the
+recommended production defaults on Arc A770. Arc validation and optimization currently cover
+`-fa on` only; the non-FA graph handles block-quantized V via a dequant-before-transpose
+and inverse-WHT sequence, which remains unqualified for production use with turbo KV.
 
 `ggml_sycl_get_best_fattn_kernel()` (`ggml/src/ggml-sycl/fattn.cpp`) picks the kernel in
 this order:
 
-1. Turbo K or V: VEC, for head dims that are multiples of 128. Accepted pairs are turbo K
-   and V in any combination, or turbo on one side with f16 or q8_0 on the other.
-   `GGML_SYCL_FA_XMX` sends same-type turbo K/V at head dim 128 or 256 to XMX instead.
-2. Non-turbo prefill inside the MKL envelope (`GGML_SYCL_ENABLE_MKL_FA`): oneMKL GEMM.
+1. Turbo K or V (head dims 128, 256, 512; turbo K/V pairs or turbo paired with f16/q8_0):
+   oneDNN SDPA (`GGML_SYCL_DNNL=1`, `GGML_SYCL_FA_ONEDNN=1`) for prefill (`Q->ne[1] >= 32`,
+   `K->ne[1] >= 512`) whenever XMX or VEC can serve as fallback; otherwise `GGML_SYCL_FA_XMX`
+   (opt-in, same-type K/V at `D <= 256`), otherwise VEC (`K->ne[1] % nthreads == 0`).
+2. Non-turbo prefill: oneDNN SDPA (`GGML_SYCL_DNNL=1`, `GGML_SYCL_FA_ONEDNN=1`,
+   `Q->ne[1] >= 32`, any `n_kv` for F16 KV or `K->ne[1] >= 512` for quantized/F32 KV),
+   falling back to oneMKL GEMM (`GGML_SYCL_ENABLE_MKL_FA=1`, `K->ne[1] >= 1024`) for
+   unsupported shapes (such as MLA 576/512) or when oneDNN SDPA is disabled.
 3. Decode overrides: `GGML_SYCL_FA_Q8_GQA_TILE`, then `GGML_SYCL_FA_FORCE_VEC_STANDARD`.
-4. XMX (opt-in), then oneDNN SDPA (`GGML_SYCL_DNNL=1` builds only).
-5. Otherwise VEC for single-row decode (f16/f32 KV only when the GQA optimization does not
-   apply; quantized KV up to 2 rows, which go to TILE on Xe2/BMG instead) and TILE for
+4. Opt-in XMX (`GGML_SYCL_FA_XMX`), then Xe2 DPAS (`GGML_SYCL_FA_DPAS`).
+5. Otherwise VEC for single-row decode (including ACM `D in {128, 256}` and BMG `D = 256`
+   F16 decode; quantized KV up to 2 rows, routed to TILE on Xe2/BMG) and TILE for
    everything else.
 
-Two llama-level variables (`src/llama-kv-cache.cpp`) decide which KV types the kernels see:
+Three llama-level variables (`src/llama-kv-cache.cpp`) decide which KV types the kernels see:
 
 - `TURBO_AUTO_ASYMMETRIC`: when K and V request the same turbo type and a non-MLA model has
   GQA >= 6 or is Qwen-family, K is rewritten to `q8_0` (logged as `auto-asymmetric`).
-  `TURBO_AUTO_ASYMMETRIC=0` keeps turbo K.
+  `TURBO_AUTO_ASYMMETRIC=0` keeps turbo K. Explicit asymmetric requests (such as
+  `-ctk turbo4 -ctv turbo3`) are not rewritten.
+- `TURBO_MOE_V_FLOOR`: on MoE models (`n_expert > 0`, non-MLA), upgrades `turbo2` or
+  `turbo3` V to `turbo4` after `TURBO_AUTO_ASYMMETRIC` is resolved (logged as `moe-v-floor`).
+  `TURBO_MOE_V_FLOOR=0` disables the floor and keeps the requested V type.
 - `TURBO_LAYER_ADAPTIVE`: a single digit selecting per-layer KV types (modes 1, 2, 5, 6, 7).
   When unset, turbo2 V on models with at least 8 layers gets mode 7 (first and last two
   layers V=q8_0, the rest turbo2); `TURBO_LAYER_ADAPTIVE=0` opts out. A mode that would not

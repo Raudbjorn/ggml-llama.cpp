@@ -1212,7 +1212,7 @@ int main() {
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", 256, n_q, path, Exp::GATE, /*force=*/false);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 256, n_q, path, Exp::GATE, /*force=*/false);
         }
-        // [5c] Turbo prefill (n_q=64, n_kv=512, GQA 4:1): oneDNN SDPA at d=128, VEC guard at d=256 for Turbo K.
+        // [5c] Turbo prefill (n_q=64, n_kv=512, GQA 4:1): oneDNN SDPA at d=128 and d=256 (FP32 BMM1 accumulation).
         for (int64_t d : {128, 256}) {
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);

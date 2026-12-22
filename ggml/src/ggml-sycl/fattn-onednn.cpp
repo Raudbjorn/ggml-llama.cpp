@@ -65,10 +65,10 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     // F16 KV: native SDPA at any KV length.
     // Non-F16: dequant to F16 then SDPA at prefill lengths (K->ne[1] >= 512).
     // Standard quantized KV types (Q4_0-Q8_0), F32, and TurboQuant KV are supported.
-    // Precision guard (ADR-0009): precise-K (F16/Q8_0/etc.) x Turbo-V is accurate at all D,
-    // while rotated Turbo-K FP16 accumulation drifts at D >= 256, so restrict Turbo-K to D < 256.
+    // Unlike an FP16-accumulating TILE kernel (ADR-0009), oneDNN SDPA accumulates BMM1
+    // scores in FP32 (dt::f32), so Turbo-K is accurate at D >= 256 as well.
     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
-        const auto is_supported_kv = [&](ggml_type t, bool is_key) {
+        const auto is_supported_kv = [](ggml_type t) {
             if (t == GGML_TYPE_F16 || t == GGML_TYPE_F32 ||
                 t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
                 t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 ||
@@ -77,12 +77,12 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
             }
 #ifdef GGML_SYCL_TURBO_QUANT
             if (t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0) {
-                return !is_key || K->ne[0] < 256;
+                return true;
             }
 #endif
             return false;
         };
-        if (!is_supported_kv(K->type, /*is_key=*/true) || !is_supported_kv(V->type, /*is_key=*/false)) {
+        if (!is_supported_kv(K->type) || !is_supported_kv(V->type)) {
             return false;
         }
         if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 512)) {
