@@ -117,6 +117,7 @@ def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
         "GGML_SYCL_DEBUG",
         "GGML_SYCL_MEMTRACE",
         "GGML_SYCL_MEMTRACE_STEP",
+        "GGML_SYCL_TURBO_SPARSE_V",
         "GGML_SYCL_Q8_KV_QUANTS_FIRST",
         "LLAMA_ENABLE_INNERQ",
         "TURBO_LAYER_ADAPTIVE",

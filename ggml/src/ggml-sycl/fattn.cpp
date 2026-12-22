@@ -633,7 +633,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         }
         const bool xmx_ok = getenv("GGML_SYCL_FA_XMX") && xmx_features_ok && K->type == V->type && d <= 256;
         // VEC reads a whole work-group of K/V rows per iteration, without a checked tail.
-        const int nthreads = d == 512 ? 128 : ggml_sycl_fattn_vec_get_nthreads_device(ggml_sycl_info().devices[device].hw_info.arch);
+        const int sparse_v_mode = ggml_sycl_can_skip_v(V->type, Q->ne[1]) ? ggml_sycl_turbo_sparse_v_mode() : 0;
+        const auto arch = ggml_sycl_info().devices[device].hw_info.arch;
+        const int nthreads = d == 512 ? 128 : ggml_sycl_fattn_vec_get_nthreads_device(arch, sparse_v_mode);
         const bool vec_ok = K->ne[1] % nthreads == 0;
         // oneDNN only where XMX or VEC can take over if the partition is declined or execute throws.
         if (allow_onednn && (xmx_ok || vec_ok) && Q->ne[1] >= 32 &&

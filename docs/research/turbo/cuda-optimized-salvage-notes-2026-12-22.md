@@ -9,10 +9,18 @@ deleting that stale CUDA-only branch.
 
 1. **Opt-in Sparse V Dequantization in SYCL VEC FlashAttention**
    (`ggml/src/ggml-sycl/fattn-vec.hpp`, ported from `a5efe54d5` + `8e27f54bc`):
-   - Env var: `GGML_SYCL_TURBO_SPARSE_V` (default `0` = off):
-     - `1`: skip `dequantize_V` when attention weight `<= 1e-6` (exact FTZ floor)
-     - `2`: skip `<= 1e-3` (`turbo3_0`/`turbo4_0`) or `<= 1e-2` (`turbo2_0`)
-     - `3`: skip `<= 5e-3` (`turbo3_0`/`turbo4_0`) or `<= 1e-2` (`turbo2_0`)
+   - `GGML_SYCL_TURBO_SPARSE_V` defaults to `0` (off). Modes 1-3 use
+     128-thread single-query VEC decode, including on Xe2. The cutoff applies
+     to the stored, unnormalized `exp(logit - KQ_max)` at the subgroup's
+     running maximum. Weights at or below it contribute to neither the
+     weighted V sum nor the denominator. All three modes are approximate.
+
+     | Mode | turbo2_0 | turbo3_0 and turbo4_0 |
+     | --- | --- | --- |
+     | 1 | 1e-6 | 1e-6 |
+     | 2 | 1e-2 | 1e-3 |
+     | 3 | 1e-2 | 5e-3 |
+
    - Targets the central SYCL TurboQuant decode bottleneck (per-element centroid
      gather + multiply at depth) without changing default behavior until A/B
      benchmarked and KLD-gated at 16k-32k depth on Arc A770.

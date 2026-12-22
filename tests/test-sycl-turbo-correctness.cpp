@@ -769,6 +769,60 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
     verdict(label, compare(test, ref), Tol::LOSSY, exp);
 }
 
+static void probe_sparse_v(ggml_backend_t sycl) {
+    constexpr int d = 128, n_kv = 2048;
+    const char * raw = getenv("GGML_SYCL_TURBO_SPARSE_V");
+    const std::string mode = raw ? raw : "0";
+    const bool sparse = mode == "1" || mode == "2" || mode == "3";
+    const float tail = mode == "1" ? -14.0f : mode == "2" ? -7.0f : -5.5f;
+    // Each 16-lane subgroup tracks its own running maximum, including across split-K tiles.
+    std::vector<ggml_fp16_t> mask(n_kv, ggml_fp32_to_fp16(tail));
+    const auto row = gen_normal(d, 0x5A17);
+    std::vector<float> values(2 * n_kv * d);
+    for (int k = 0; k < n_kv; ++k) {
+        const bool peak = k % 16 == 0;
+        if (peak) mask[k] = ggml_fp32_to_fp16(0.0f);
+        for (int i = 0; i < d; ++i) {
+            // Constant V catches a stale denominator. Amplified tails catch a silently disabled skip.
+            values[k*d + i] = row[i];
+            values[(n_kv + k)*d + i] = peak ? row[i] : 1024.0f * row[i];
+        }
+    }
+    const auto v = quantize_host(GGML_TYPE_TURBO3_0, values, d, 2 * n_kv);
+    bool supported = true;
+    const auto test = run_on_backend(sycl, [](ggml_context * ctx) {
+        auto * q = ggml_set_name(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 1, 2), "q");
+        auto * k = ggml_set_name(ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, n_kv, 2), "k");
+        auto * v = ggml_set_name(ggml_new_tensor_3d(ctx, GGML_TYPE_TURBO3_0, d, n_kv, 2), "v");
+        auto * m = ggml_set_name(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, 1), "m");
+        return ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, 0.0f, 0.0f);
+    }, [&](ggml_context * ctx) {
+        for (const char * name : {"q", "k"}) {
+            auto * t = ggml_get_tensor(ctx, name);
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), v.data(), 0, v.size());
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+    }, &supported);
+    if (!supported) { skip("sparse V", "SYCL lacks f16/turbo3 VEC"); return; }
+    if (test.size() != 2*d) { printf("  [FAIL] sparse V output size\n"); g_failures++; return; }
+
+    std::vector<float> ref(d);
+    ggml_get_type_traits(GGML_TYPE_TURBO3_0)->to_float(v.data(), ref.data(), d);
+    for (int h = 0; h < 2; ++h) {
+        if (h == 1 && !sparse) {
+            const float mass = 15 * std::exp(tail);
+            for (float & x : ref) x *= (1 + 1024 * mass) / (1 + mass);
+        }
+        const auto stats = compare({test.begin() + h*d, test.begin() + (h+1)*d}, ref);
+        // Even the mode-2 denominator bug loses 1.35% of the norm despite perfect cosine.
+        const bool ok = stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - 1.0) < 0.003;
+        printf("  [%s] sparse V %s tail=%g cosine=%.6f |t|/|r|=%.5f\n",
+               ok ? "PASS" : "FAIL", h == 0 ? "constant" : "amplified", tail, stats.cosine, stats.norm_ratio);
+        if (!ok) g_failures++;
+    }
+}
+
 // (4b) Non-FA attention path: mul_mat(k,q) -> softmax -> mul_mat(v,kq).
 // This is a DIFFERENT SYCL kernel chain than flash_attn_ext (mmvq/dequant-mma
 // vs the dedicated FA kernels) and is what turbo actually ran on before this
@@ -1195,6 +1249,7 @@ int main() {
     // XFAIL because its 2-bit precision is below the lossy cosine floor.
     if (turbo_fa_enabled()) {
         printf("\n[5] flash attention turbo KV - GATE/XFAIL (LLAMA_TEST_TURBO_FA=1, d=128 + d=256 turbo3/turbo4)\n");
+        probe_sparse_v(sycl);
         for (int64_t n_q : {8, 1}) {
             const char * path = (n_q == 8) ? "tile" : "vec";
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO2_0, "turbo2_0", 128, n_q, path, Exp::XFAIL, /*force=*/false);

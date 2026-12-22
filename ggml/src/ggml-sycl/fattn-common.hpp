@@ -88,7 +88,8 @@ typedef void (*fattn_kernel_t)(
     const int32_t nb31,
     const int32_t nb32,
     const int64_t nb33,
-    const fattn_bias_indexed bias);
+    const fattn_bias_indexed bias,
+    const float sparse_v_threshold);
 
 bool ggml_sycl_fattn_profile_enabled();
 
@@ -1129,7 +1130,8 @@ static void lauch_kernel(
     const int32_t nb31,
     const int32_t nb32,
     const int64_t nb33,
-    const fattn_bias_indexed bias) {
+    const fattn_bias_indexed bias,
+    const float sparse_v_threshold) {
     GGML_UNUSED(local_mem_size);
 
     const auto rng = sycl::nd_range<3>(
@@ -1142,7 +1144,7 @@ static void lauch_kernel(
                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
-                     ne31, ne32, ne33, nb31, nb32, nb33, bias);
+                     ne31, ne32, ne33, nb31, nb32, nb33, bias, sparse_v_threshold);
     };
 
     q->submit([&](sycl::handler &cgh) {
@@ -1155,7 +1157,8 @@ static void lauch_kernel(
 template <int DV, int ncols1, int ncols2, fattn_kernel_t fattn_kernel, int warp_size, bool tile_route, bool use_large_grf = false>
 void launch_fattn(
     ggml_backend_sycl_context & ctx, ggml_tensor * dst, const int nwarps, const size_t nbytes_shared,
-    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k) {
+    const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k,
+    const float sparse_v_threshold = 0.0f) {
 
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1491,7 +1494,7 @@ void launch_fattn(
             bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
             bias_indexed ? bias->ne[0] : 0,
             bias_indexed ? bias_idxs->ne[0] : 0,
-            bias_indexed ? bias->ne[0] * bias->ne[1] : 0});
+            bias_indexed ? bias->ne[0] * bias->ne[1] : 0}, sparse_v_threshold);
     SYCL_CHECK(0);
     if (profile) {
         main_stream->wait_and_throw();

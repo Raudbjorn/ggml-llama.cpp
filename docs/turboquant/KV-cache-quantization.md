@@ -72,6 +72,23 @@ The fork retains CPU, BLAS, SYCL, Vulkan, and OpenVINO backends. Operation
 coverage varies; the presence of a backend does not imply native TurboQuant
 kernels for every operation. CUDA, HIP, and Metal are not built in this fork.
 
+## SYCL experiments
+
+Set these variables before launch. SYCL caches each setting on first use.
+`GGML_SYCL_TURBO_SPARSE_V` defaults to `0` (off). Modes 1-3 select 128-thread
+single-query VEC decode, including on Xe2. The kernel skips V dequantization
+and drops the weight from the denominator when the stored, unnormalized
+`exp(logit - KQ_max)` is at or below the cutoff.
+
+| Mode | turbo2 V | turbo3 or turbo4 V |
+| --- | --- | --- |
+| 1 | 1e-6 | 1e-6 |
+| 2 | 1e-2 | 1e-3 |
+| 3 | 1e-2 | 5e-3 |
+
+Each subgroup uses its running maximum, so the retained keys can depend on
+tile order and split-K partitioning. All modes above can change model output.
+
 ## Weight quantization and validation
 
 ```sh
