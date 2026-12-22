@@ -182,7 +182,8 @@ def _run(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess:
         finally:
             if proc.poll() is None:
                 proc.kill()
-    return subprocess.CompletedProcess(cmd, rc, out.decode(), err.decode())
+    # Keep different invalid bytes distinguishable when matching timestamped records.
+    return subprocess.CompletedProcess(cmd, rc, out.decode(errors="backslashreplace"), err.decode(errors="backslashreplace"))
 
 
 def read_dev_kmsg() -> Iterable[bytes]:
@@ -220,7 +221,7 @@ def _kmsg(reader: Callable, timeout: float) -> LogSnapshot:
             if seqs and seq != seqs[-1] + 1:
                 error = "kmsg_overrun"
                 lost += max(0, seq - seqs[-1] - 1)
-            lines.append(message.partition(b"\n")[0].decode())
+            lines.append(message.partition(b"\n")[0].decode(errors="backslashreplace"))
             seqs.append(seq)
             stamps.append(int(stamp))
     except OSError as exc:
@@ -241,7 +242,7 @@ def _message(value: object) -> str:
         return value
     if isinstance(value, list) and value:
         if all(type(b) is int for b in value):
-            return bytes(value).decode()
+            return bytes(value).decode(errors="backslashreplace")
         if all(isinstance(s, str) for s in value):
             return "\n".join(value)
     raise ValueError("unreadable journal message")

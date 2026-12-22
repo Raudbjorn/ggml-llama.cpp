@@ -97,6 +97,11 @@ class FaultTests(unittest.TestCase):
             self.assertFalse(gf.scan_boot_faults(snap).is_clean)
             runner.assert_not_called()
 
+    def test_non_utf8_kmsg_keeps_sequence_and_fault(self):
+        after, _ = snapshot(reader=lambda: [b"6,11,1100,-;xe reset \xff\n"])
+        report = gf.check_faults_since(kmsg((10, CTX)), after)
+        self.assertEqual(report.legacy_faults(), [r"xe reset \xff"])
+
     def test_nonblocking_reader_closes_on_error(self):
         with mock.patch.object(gf.os, "open", return_value=123), \
              mock.patch.object(gf.os, "read", side_effect=BrokenPipeError(errno.EPIPE, "overrun")), \
@@ -182,7 +187,7 @@ class FaultTests(unittest.TestCase):
             self.assertIsNone(gf.check_faults_since(baseline).saved_faults())
 
     def test_journal_field_encodings_and_incomplete_evidence(self):
-        for message in (list(RESET.encode()), [CTX, RESET]):
+        for message in (list(RESET.encode()), list(RESET.encode() + b"\xff"), [CTX, RESET]):
             snap, _ = snapshot(PermissionError(), PermissionError(), done(journal(1, message)), allow_sudo=False)
             self.assertEqual(gf.scan_boot_faults(snap).status, gf.FaultStatus.FAULT)
         for bad in [journal(2, None), journal(2, [256]), "bad json", journal(2).replace(BOOT, "b" * 32)]:
@@ -190,6 +195,15 @@ class FaultTests(unittest.TestCase):
             report = gf.scan_boot_faults(snap)
             self.assertEqual(report.status, gf.FaultStatus.UNKNOWN)
             self.assertEqual(report.faults, (RESET,))
+
+    def test_non_utf8_command_output_preserves_distinct_records(self):
+        source = r"import os; os.write(1, b'[1.0] xe reset \xff\n[1.0] xe reset \xfe\n'); os.write(2, b'\xff')"
+        result = gf._run([sys.executable, "-c", source], timeout=5)
+        first, second = result.stdout.splitlines()
+        self.assertTrue(gf.is_gpu_fault(first))
+        # Lossy replacement can manufacture a timestamped overlap.
+        self.assertIsNone(gf.kmsg_lines_since([first], [second]))
+        self.assertTrue(result.stderr)
 
     def test_resource_limits(self):
         with mock.patch.object(gf, "MAX_LOG_BYTES", 32):
