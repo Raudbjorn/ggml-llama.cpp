@@ -370,6 +370,30 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_memory_i * llama_model_qwen4exp::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // Uncompressed dense MTP heads use a plain attention KV cache instead of the hybrid wrapper.
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.dsv4_compress_ratios[hparams.n_layer()] == 0) {
+        memory_layers mem_layers;
+        mem_layers.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+
+        return create_memory_attn(params, cparams, mem_layers);
+    }
+
+    // An MTP-only Qwen4Exp head has no trunk blocks: its ordinary context keeps
+    // a plain attention KV cache with no layers instead of the hybrid wrapper.
+    if (params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && !layers.empty() && layers[0].hc_attn_norm == nullptr) {
+        LLAMA_LOG_WARN("%s: this file is an MTP draft head without trunk blocks; an ordinary context "
+                "runs only its embedding and LM head. Load it as a draft model (-md) with "
+                "--spec-type draft-mtp to draft with it\n", __func__);
+        memory_layers mem_layers;
+        mem_layers.attn = [](uint32_t) { return false; };
+
+        return create_memory_attn(params, cparams, mem_layers);
+    }
+
+    return llama_model_base::create_memory(params, cparams);
+}
+
 llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_memory_params & params, const llama_cparams &) const {
     memory_layers res = get_memory_layers_trunk();
 
@@ -536,7 +560,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         ggml_tensor * inp_out_ids = build_inp_out_ids();
         ggml_tensor * cur = crop_before_nextn(inp_out_ids) ? ggml_get_rows(ctx0, inpL, inp_out_ids) : inpL;
-        if (cparams.embeddings_nextn || cparams.embeddings) {
+        if (cparams.embeddings_nextn) {
             ggml_tensor * wide = ggml_repeat_4d(ctx0,
                     ggml_reshape_3d(ctx0, cur, n_embd, 1, cur->ne[1]), n_embd, hc, cur->ne[1], 1);
             wide = ggml_reshape_2d(ctx0, wide, n_embd * hc, cur->ne[1]);
@@ -548,7 +572,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
         }
         cb(cur, "result_norm", -1);
-        res->t_embd = cparams.embeddings ? res->t_h_nextn : cur;
+        res->t_embd = cur;
 
         cur = build_lora_mm(model.output, cur);
         cb(cur, "result_output", -1);
@@ -683,12 +707,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
-    if (cparams.embeddings) {
-        // llama_context reads embeddings n_embd_out = hc * n_embd wide. That is the residual the mixer
-        // just collapsed, not its n_embd output, so export the residual.
-        res->t_embd = ggml_cont(ctx0, ggml_reshape_2d(ctx0, res_hc, n_embd * hc, res_hc->ne[2]));
-        ggml_build_forward_expand(gf, res->t_embd);
-    }
 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
@@ -859,7 +877,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * cur = collapse(flat_out);
     cb(cur, "result_norm", -1);
-    res->t_embd = cparams.embeddings ? flat_out : cur;
+    res->t_embd = cur;
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -1532,13 +1550,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_pregate", il);
 
     // the sigmoid reads the strided gate view in place: gate the attention output per head
-    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
+    cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, width);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
     cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
-    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+    cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, width);
     cb(cur, "attn_gated", il);
 
     cur = build_lora_mm(model.layers[il].wo, cur);

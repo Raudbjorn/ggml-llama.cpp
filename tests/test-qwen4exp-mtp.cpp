@@ -664,12 +664,31 @@ static void test_ordinary_context(llama_model * head, llama_model * combined) {
         fprintf(stderr, "PASS hidden export survives the graph\n");
     }
 
-    // Embeddings are read n_embd_out = hc * n_embd wide, which is the wide residual the hidden export
-    // carries, for the trunkless head and for a full trunk alike.
+    // Embeddings are read n_embd_out = n_embd wide (the collapsed mixer output), while the
+    // hidden export carries the wide hc * n_embd residual (n_embd_nextn), for the trunkless
+    // head and for a full trunk alike.
     for (llama_model * model : {head, combined}) {
+        require(llama_model_n_embd_out(model) == n_embd && llama_model_n_embd_nextn(model) == n_hidden,
+                "model embedding and nextn widths");
+        struct embd_capture {
+            std::vector<float> result_norm;
+            std::vector<float> h_nextn;
+        } captured;
         auto embd_params = params;
         embd_params.embeddings = true;
         embd_params.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        embd_params.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+            const std::string name(t->name);
+            if (name != "result_embd_pooled" && name != "h_nextn") { return !ask; }
+            if (!ask) {
+                auto & cap = *static_cast<embd_capture *>(data);
+                auto & dst = name == "result_embd_pooled" ? cap.result_norm : cap.h_nextn;
+                dst.resize(ggml_nelements(t));
+                ggml_backend_tensor_get(t, dst.data(), 0, ggml_nbytes(t));
+            }
+            return true;
+        };
+        embd_params.cb_eval_user_data = &captured;
         llama_context_ptr embd_ctx(llama_init_from_model(model, embd_params));
         require(bool(embd_ctx), "embeddings context");
         llama_set_embeddings_nextn(embd_ctx.get(), true, true);
@@ -681,9 +700,12 @@ static void test_ordinary_context(llama_model * head, llama_model * combined) {
         const float * embd_out = llama_get_embeddings(embd_ctx.get());
         const float * hidden_out = llama_get_embeddings_nextn(embd_ctx.get());
         require(embd_out != nullptr && hidden_out != nullptr, "embeddings and hidden export");
-        require(close(std::vector<float>(embd_out, embd_out + 2 * n_hidden),
-                      std::vector<float>(hidden_out, hidden_out + 2 * n_hidden)),
-                "embeddings are the wide residual");
+        require(captured.result_norm.size() == size_t(2 * n_embd) &&
+                captured.h_nextn.size() == size_t(2 * n_hidden), "captured embedding and nextn sizes");
+        require(close(std::vector<float>(embd_out, embd_out + 2 * n_embd), captured.result_norm),
+                "embeddings match collapsed result_norm");
+        require(close(std::vector<float>(hidden_out, hidden_out + 2 * n_hidden), captured.h_nextn),
+                "hidden export matches wide residual");
     }
     fprintf(stderr, "PASS embeddings width\n");
 
@@ -1135,7 +1157,7 @@ static void test_catchup_real_head(const std::string & path) {
         llama_context_ptr ctx(llama_init_from_model(model.get(), params));
         require(bool(ctx), "create an MTP context on the real head");
         const int rows = int(llama_n_ubatch(ctx.get()));
-        const size_t width = llama_model_n_embd_out(model.get());
+        const size_t width = llama_model_n_embd_nextn(model.get());
         const std::vector<float> hidden(size_t(rows) * width, 0.01f);
         int pos = 0;
         const auto run = [&](int n_rows, int n_outputs) {

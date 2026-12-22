@@ -3923,9 +3923,9 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
     const bool attn_v_trans = !cparams.flash_attn && !ggml_type_is_turbo(params.type_v);
     llama_kv_cache::layer_filter_cb filter = layers.attn;
 
-    // don't filter when n_layer_nextn is repurposed for a router layer the trunk attends
-    // or when a model is entirely n_layer_nextn layers and has no trunk
-    if (hparams.n_layer_nextn > 0 && hparams.n_layer() > 0 && hparams.router_layer < 0) {
+    // don't filter when a model already supplied a filter, when n_layer_nextn is
+    // repurposed for a router layer the trunk attends, or when a model has no trunk
+    if (!filter && hparams.n_layer_nextn > 0 && hparams.n_layer() > 0 && hparams.router_layer < 0) {
         if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
             filter = [&](uint32_t il) { return il >= hparams.n_layer(); };
         } else {

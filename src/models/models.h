@@ -3249,6 +3249,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
+    llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const override;
     memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
 
     // if false, the derived model does not use the LM head and builds its own output
