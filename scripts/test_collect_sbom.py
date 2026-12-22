@@ -456,18 +456,25 @@ class CollectSbomTest(unittest.TestCase):
         banner = "\n".join([
             "Build with Macros:",
             "  GGML_SYCL_DNNL: yes",
+            "  optional diagnostic",
             "  GGML_SYCL_F16: yes",
             "  GGML_SYCL_GRAPH: yes",
             "Running with Environment Variables:",
+            "  another diagnostic",
             "  GGML_SYCL_XMX_GATHER_EFFECTIVE: JIT",
             "  GGML_SYCL_FA_LARGE_GRF: 0 (effective mode; 256-GRF FA variants compiled: 0)",
             "  GGML_AUTH_TOKEN: should-be-scrubbed",
             "Found 1 SYCL devices:",
+            "  SYCL0: device",
         ])
         macros, eff_env = SBOM.parse_sycl_device_probe_banner(banner)
         self.assertEqual(macros, {"GGML_SYCL_DNNL": "yes", "GGML_SYCL_F16": "yes", "GGML_SYCL_GRAPH": "yes"})
         self.assertEqual(eff_env["GGML_SYCL_XMX_GATHER_EFFECTIVE"], "JIT")
         self.assertNotIn("GGML_AUTH_TOKEN", eff_env)
+        self.assertNotIn("SYCL0", eff_env)
+        for prefix in ("I ", "\x1b[34m0.01.123.456\x1b[0m \x1b[32mI \x1b[0m"):
+            prefixed = "\n".join(prefix + line for line in banner.splitlines())
+            self.assertEqual(SBOM.parse_sycl_device_probe_banner(prefixed), (macros, eff_env))
 
         base = {
             "source": {"commit": "111", "dirty": False},
@@ -492,6 +499,31 @@ class CollectSbomTest(unittest.TestCase):
         md = SBOM.render_markdown(base)
         self.assertIn("Compiled SYCL Macros (binary)", md)
         self.assertIn("GGML_SYCL_DNNL=yes", md)
+
+    def test_device_probe_isolates_logging_from_caller(self) -> None:
+        from unittest import mock
+
+        env = {
+            "LLAMA_ARG_LOG_FILE": "run.log",
+            "LLAMA_ARG_LOG_JSONL": "1",
+            "LLAMA_ARG_DEVICE": "SYCL0",
+            "LLAMA_ARG_LOG_VERBOSITY": "1",
+            "ONEAPI_DEVICE_SELECTOR": "level_zero:0",
+        }
+        binary = Path("llama-cli")
+        result = {"ok": True, "returncode": 0, "stdout": "", "stderr": "Build with Macros:\n  GGML_SYCL_F16: yes\n"}
+        with mock.patch.object(SBOM, "_run_cmd", return_value=result) as run:
+            probe = SBOM._probe_runtime_dlopen(binary, env)
+        self.assertEqual(run.call_args.args[0], [str(binary.resolve()), "--list-devices"])
+        child = run.call_args.kwargs["env"]
+        self.assertEqual(child["LLAMA_ARG_LOG_VERBOSITY"], "4")
+        for key in ("PREFIX", "TIMESTAMPS", "COLORS", "JSONL"):
+            self.assertEqual(child["LLAMA_ARG_LOG_" + key], "0")
+        self.assertNotIn("LLAMA_ARG_LOG_FILE", child)
+        self.assertNotIn("LLAMA_ARG_DEVICE", child)
+        self.assertEqual(child["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
+        self.assertEqual(env["LLAMA_ARG_LOG_VERBOSITY"], "1")
+        self.assertEqual(probe["sycl_compiled_macros"], {"GGML_SYCL_F16": "yes"})
 
     def test_detect_build_run_drift_and_markdown_warning(self) -> None:
         compile_sec = {

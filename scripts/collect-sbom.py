@@ -632,28 +632,23 @@ def parse_sycl_device_probe_banner(text: str) -> tuple[dict[str, str], dict[str,
     """Parse ggml-sycl startup `Build with Macros:` and `Running with Environment Variables:` blocks."""
     macros: dict[str, str] = {}
     effective_env: dict[str, str] = {}
-    section: str | None = None
+    target: dict[str, str] | None = None
     for raw_ln in text.splitlines():
-        stripped = raw_ln.strip()
+        line = re.sub(r"\x1b\[[0-9;]*m", "", raw_ln)
+        line = re.sub(r"^(?:\d+\.\d{2}\.\d{3}\.\d{3} )?[IWED] ", "", line)
+        stripped = line.strip()
         if stripped == "Build with Macros:":
-            section = "macros"
-            continue
-        if stripped == "Running with Environment Variables:":
-            section = "env"
-            continue
-        if section in ("macros", "env"):
-            if raw_ln.startswith("  ") and ":" in stripped:
-                key, val = stripped.split(":", 1)
-                key = key.strip()
-                val = val.strip()
-                if not key:
-                    continue
-                if section == "env" and any(sec in key.upper() for sec in ENV_SECRET_MARKERS):
-                    continue
-                target = macros if section == "macros" else effective_env
-                target[key] = val
+            target = macros
+        elif stripped == "Running with Environment Variables:":
+            target = effective_env
+        elif not line.startswith("  "):
+            target = None
+        elif target is not None and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            key = key.strip()
+            if not key or (target is effective_env and any(sec in key.upper() for sec in ENV_SECRET_MARKERS)):
                 continue
-            section = None
+            target[key] = val.strip()
     return macros, effective_env
 
 
@@ -664,9 +659,17 @@ def _probe_runtime_dlopen(
     """Run `<binary> --list-devices` with LD_DEBUG=libs to capture all dlopen'd DSOs."""
     with tempfile.TemporaryDirectory(prefix="llama-sbom-lddbg-") as td:
         out_prefix = os.path.join(td, "ld")
-        probe_env = env.copy()
-        probe_env["LD_DEBUG"] = "libs"
-        probe_env["LD_DEBUG_OUTPUT"] = out_prefix
+        # Model placement options can initialize SYCL before the logger options take effect.
+        probe_env = {k: v for k, v in env.items() if not k.startswith("LLAMA_ARG_") and k != "MTMD_BACKEND_DEVICE"}
+        probe_env.update({
+            "LD_DEBUG": "libs",
+            "LD_DEBUG_OUTPUT": out_prefix,
+            "LLAMA_ARG_LOG_VERBOSITY": "4",
+            "LLAMA_ARG_LOG_PREFIX": "0",
+            "LLAMA_ARG_LOG_TIMESTAMPS": "0",
+            "LLAMA_ARG_LOG_COLORS": "0",
+            "LLAMA_ARG_LOG_JSONL": "0",
+        })
         resolved_bin = str(binary.resolve())
         res = _run_cmd([resolved_bin, "--list-devices"], env=probe_env, timeout_s=25)
         loaded: list[str] = []

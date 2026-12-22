@@ -3006,6 +3006,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "print list of available devices and exit",
         [](common_params &) {
             common_print_available_devices();
+            common_log_flush(common_log_main());
             exit(0);
         }
     ));
