@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+import gpu_faults as gf
 from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
 
 A770_MAX_WORK_ITEMS: int = 1024
@@ -44,10 +45,6 @@ def _cell_valid(y: int, sg: int) -> bool:
 _ALL_CELL_CONFIGS = [(y, sg) for y in (1, 2, 4) for sg in (4, 8, 16, 32)]
 
 CELLS = tuple(c for c in _ALL_CELL_CONFIGS if _cell_valid(*c))
-
-GPU_FAULT_RE = re.compile(
-    r"reset|hang|timeout|GPU HANG|device lost|i915.*error|xe.*error", re.I
-)
 
 RE_GATE_FAIL = re.compile(r"\b(\d+)\s+GATE-FAIL\b")
 
@@ -269,21 +266,6 @@ def require_sole_tenancy(render_node: str, **probe_options: Any) -> None:
         raise SweepError(f"render node is held: {render_node}\n" + "\n".join(describe_holders(holders)))
 
 
-def dmesg_faults() -> list[str]:
-    proc = run([require_tool("sudo"), "-n", require_tool("dmesg"), "--ctime"])
-    if proc.returncode != 0:
-        raise SweepError(f"cannot capture privileged dmesg: {proc.stdout.strip()}")
-    return [line for line in proc.stdout.splitlines() if GPU_FAULT_RE.search(line)]
-
-
-def added_suffix(before: list[str], after: list[str]) -> list[str]:
-    max_overlap = min(len(before), len(after))
-    for overlap in range(max_overlap, 0, -1):
-        if before[-overlap:] == after[:overlap]:
-            return after[overlap:]
-    return list(after)
-
-
 def parse_gate_fail(summary: str) -> bool:
     """Return True only when the numeric GATE-FAIL count is exactly 0."""
     if not summary:
@@ -326,29 +308,24 @@ def correctness_matrix(
         binary = out / "bin/test-sycl-turbo-correctness"
         if not binary.is_file():
             raise SweepError(f"missing correctness binary: {binary}")
-        before = dmesg_faults()
-        proc = run(
-            [require_tool("timeout"), str(args.timeout), str(binary)],
-            env=env,
-            output=out / "p58-correctness.log",
-        )
-        after = dmesg_faults()
-        new_faults = added_suffix(before, after)
-        summary = next(
-            (
-                line
-                for line in proc.stdout.splitlines()
-                if line.startswith("== summary:")
-            ),
-            "",
-        )
-        valid = proc.returncode == 0 and parse_gate_fail(summary) and not new_faults
+        before = gf.snapshot_kernel_log()
+        proc = None
+        if not before.error:
+            proc = run(
+                [require_tool("timeout"), str(args.timeout), str(binary)],
+                env=env,
+                output=out / "p58-correctness.log",
+            )
+        report = gf.check_faults_since(before, pci_bdf=gf.render_bdf(args.render_node))
+        summary = next((line for line in proc.stdout.splitlines() if line.startswith("== summary:")), "") if proc else ""
+        valid = report.is_clean and proc is not None and proc.returncode == 0 and parse_gate_fail(summary)
         result = {
             "y": y,
             "subgroups": sg,
-            "returncode": proc.returncode,
+            "returncode": proc.returncode if proc else None,
             "summary": summary,
-            "new_gpu_faults": new_faults,
+            "new_gpu_faults": report.saved_faults(),
+            **report.metadata(),
             "valid": valid,
             "source": str(args.source),
             "tag": tag,
@@ -357,7 +334,7 @@ def correctness_matrix(
         results.append(result)
         print(f"correctness y={y} sg={sg} valid={valid}", flush=True)
         if not valid:
-            raise SweepError(f"correctness gate failed for y={y} sg={sg}")
+            break  # Persist the failed gate before returning a nonzero exit.
     return results
 
 
@@ -388,6 +365,7 @@ def _has_matching_correctness(
             and rec.get("subgroups") == target_sg
             and rec.get("manifest_identity") == manifest_identity
             and rec.get("valid") is True
+            and rec.get("kernel_gpu_fault_status") == "clean"
         ):
             return True
     return False
@@ -552,8 +530,11 @@ def main() -> int:
             manifest["builds"] = build_matrix(args, manifest_identity)
             write_manifest(manifest_path, manifest)
         if args.phase in ("correctness", "all"):
-            manifest["correctness"] = correctness_matrix(args, tag, manifest_identity)
+            records = correctness_matrix(args, tag, manifest_identity)
+            manifest["correctness"] = records
             write_manifest(manifest_path, manifest)
+            if not records or not records[-1]["valid"]:
+                raise SweepError(f"correctness gate failed, see {manifest_path}")
         if args.phase in ("benchmark", "all"):
             manifest["benchmarks"] = benchmark_matrix(args, manifest_identity)
             write_manifest(manifest_path, manifest)

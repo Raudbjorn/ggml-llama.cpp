@@ -345,9 +345,8 @@ def run_launch(manifest: dict, model: str, config: dict, prompts: list[dict], bl
             handlers[sig] = signal.signal(sig, cancel)
         distribution.preflight(bench, state["preflight"])
         require(bench.render_driver(bench.RENDER_NODE) in {"xe", "i915"}, "unknown render driver")
-        before = bench.dmesg_lines()
-        require(before is not None, "unreadable dmesg")
-        log.with_suffix(".dmesg-before.txt").write_text("\n".join(before))
+        before = bench.start_fault_window(log)
+        require(not before.error, f"kernel log unavailable: {before.error}")
         proc = distribution.start_server(bench, command, env, log)
         require(bench.wait_health(600) and proc.poll() is None, "server startup failed")
         images = [build["server"], *build["artifacts"], *manifest["platform"]["runtime_files"]]
@@ -380,10 +379,10 @@ def run_launch(manifest: dict, model: str, config: dict, prompts: list[dict], bl
         except Exception as error:
             state["error"] = state.get("error") or str(error)
         try:
-            after = bench.dmesg_lines()
-            log.with_suffix(".dmesg-after.txt").write_text("\n".join(after) if after is not None else "UNAVAILABLE")
-            state["faults"] = bench.new_gpu_faults(before, after)
-            require(state["faults"] == [], "new faults or unavailable fault comparison")
+            report = bench.finish_fault_window(before, log)
+            state.update(report.metadata())
+            state["faults"] = report.saved_faults()
+            require(report.is_clean, "new faults or unavailable fault comparison")
             distribution.preflight(bench, state["postflight"])
             state["ok"] = not state.get("error") and not bench._owned_servers
         except Exception as error:
@@ -433,7 +432,8 @@ def main() -> int:
             models.add(summary["model"])
             manifests.add(summary["manifest_sha256"])
             for launch in summary["launches"]:
-                require(launch["ok"] is True and launch["faults"] == [], "invalid launch")
+                require(launch["ok"] is True and launch["faults"] == [] and
+                        launch.get("kernel_gpu_fault_status", "clean") == "clean", "invalid launch")
                 require_launch_evidence(launch, config)
                 require(launch["model"] == summary["model"] and len(launch["responses"]) == 12, "request matrix mismatch")
                 require([(r["cell"], r["warmup"]) for r in launch["responses"]] ==

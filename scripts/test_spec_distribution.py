@@ -21,6 +21,8 @@ p04_row, phase = FIXTURE.row, FIXTURE.phase
 SPEC = importlib.util.spec_from_file_location("verify_spec_distribution", Path(__file__).parent / "perf/verify-spec-distribution.py")
 VERIFY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFY)
+BENCH = VERIFY.load_helper('p06_test_bench', 'bench_spec.py')
+gf = BENCH.gf
 
 
 def settings():
@@ -436,7 +438,7 @@ class DistributionTests(unittest.TestCase):
                     self.assertIn("not established", report["distribution_parity"])
 
     def test_mocked_arm_orchestration_and_failure_cleanup(self):
-        for enabled, fail in ((False, False), (True, False), (True, "output"), (True, "fault"), (True, "startup"),
+        for enabled, fail in ((False, False), (True, False), (True, "output"), (True, "fault"), (True, "wrapped"), (True, "startup"),
                               (True, "crash"), (True, "early_zero"), (True, "abort"), (True, "escalation"),
                               (True, "tenancy"), (True, "probe_timeout"), (True, "load")):
             with self.subTest(enabled=enabled, fail=fail), tempfile.TemporaryDirectory() as directory:
@@ -473,8 +475,9 @@ class DistributionTests(unittest.TestCase):
                         proc.returncode = 42 if fail == "crash" else 0
                     return result
                 bench = SimpleNamespace(RENDER_NODE="/dev/dri/renderD128",
-                                        dmesg_lines=Mock(return_value=["old kernel line"]), wait_health=Mock(return_value=fail != "startup"),
-                                        _owned_servers={}, curve_children=lambda proc: set(), new_gpu_faults=Mock(return_value=["xe fault"] if fail == "fault" else []), post_json=post,
+                                        start_fault_window=BENCH.start_fault_window, finish_fault_window=BENCH.finish_fault_window,
+                                        wait_health=Mock(return_value=fail != "startup"),
+                                        _owned_servers={}, curve_children=lambda proc: set(), post_json=post,
                                         apply_chat_template=lambda messages: messages[0]["content"])
                 prompts = [{"messages": [{"content": f"prompt {n}"}]} for n in range(3)]
                 holder = VERIFY.gpu_tenancy.DrmClient("llama-server", 999 if fail == "tenancy" else 123, 128, 1000, 7)
@@ -485,7 +488,12 @@ class DistributionTests(unittest.TestCase):
                         observations[-1]["error"] = "host quiet-settle deadline expired"
                         raise ValueError(observations[-1]["error"])
                     return observations[-1]
-                with patch.object(VERIFY, "preflight", side_effect=preflight), patch.object(VERIFY, "start_server", side_effect=start), \
+                new_line = "xe fault" if fail == "fault" else "new"
+                after = ("wrapped",) if fail == "wrapped" else ("old", new_line)
+                with patch.object(gf, "render_bdf", return_value=None), \
+                     patch.object(gf, "snapshot_kernel_log", side_effect=[
+                         gf.LogSnapshot("dmesg", ("old",)), gf.LogSnapshot("dmesg", after)]) as capture, \
+                     patch.object(VERIFY, "preflight", side_effect=preflight), patch.object(VERIFY, "start_server", side_effect=start), \
                      patch.object(VERIFY.gpu_tenancy, "probe_holders", return_value=[holder],
                                   side_effect=probe_error if fail == "probe_timeout" else None), \
                      patch.object(VERIFY.time, "monotonic", side_effect=range(0, 10000, 40)), \
@@ -517,7 +525,10 @@ class DistributionTests(unittest.TestCase):
                         self.assertEqual(saved["tenancy_probes"][0]["holders"], [999])
                     else:
                         self.assertEqual(saved["tenancy_probes"][0]["exception"]["type"], "TenancyProbeError")
-                bench.new_gpu_faults.assert_called_once()
+                self.assertEqual(capture.call_count, 2)
+                expected = {"wrapped": "unknown", "fault": "fault"}.get(fail, "clean")
+                self.assertEqual(saved["kernel_gpu_fault_status"], expected)
+                self.assertEqual(saved["new_gpu_faults"], {"wrapped": None, "fault": ["xe fault"]}.get(fail, []))
                 self.assertEqual(log.with_suffix(".responses.json").exists(), fail not in {"startup", "tenancy", "probe_timeout"})
 
     def test_mock_cancellation_handoff_and_repeated_cleanup_signals(self):
@@ -550,8 +561,10 @@ class DistributionTests(unittest.TestCase):
                     bench._owned_servers.pop(child.pid)
                     status.update(clean=True, returncode=0)
                 bench = SimpleNamespace(_owned_servers={}, wait_health=health,
-                                        dmesg_lines=lambda: [], new_gpu_faults=lambda *args: [])
-                with patch.object(VERIFY.signal, "signal", side_effect=install), \
+                                        start_fault_window=BENCH.start_fault_window, finish_fault_window=BENCH.finish_fault_window)
+                with patch.object(gf, "render_bdf", return_value=None), \
+                     patch.object(gf, "snapshot_kernel_log", return_value=gf.LogSnapshot("dmesg", ("boot",))), \
+                     patch.object(VERIFY.signal, "signal", side_effect=install), \
                      patch.object(VERIFY, "start_server", side_effect=start), \
                      patch.object(VERIFY, "stop_server", side_effect=stop) as stopped, \
                      patch.object(VERIFY, "preflight", return_value={}):
@@ -673,7 +686,9 @@ while True: time.sleep(.01)
             try:
                 with patch.object(VERIFY.subprocess, "Popen", side_effect=spawn), \
                      patch.object(VERIFY, "preflight", return_value={}), \
-                     patch.multiple(bench, wait_health=health, dmesg_lines=lambda: [], new_gpu_faults=lambda *args: []):
+                     patch.object(bench.gf, "render_bdf", return_value=None), \
+                     patch.object(bench.gf, "snapshot_kernel_log", return_value=gf.LogSnapshot("dmesg", ("boot",))), \
+                     patch.object(bench, "wait_health", health):
                     with self.assertRaises(ValueError):
                         VERIFY.run_arm(bench, args, [], True, [sys.executable, str(helper), str(ready), stage])
                 self.assertEqual({sig: signal.getsignal(sig) for sig in old_handlers}, old_handlers)

@@ -20,6 +20,14 @@ sys.modules["collect_sbom"] = SBOM
 SPEC.loader.exec_module(SBOM)
 
 
+def offline_cli(test):
+    # CLI format tests must not run sycl-ls or collect privileged host logs.
+    test = mock.patch.object(SBOM, "collect_driver_and_hardware", new=lambda **kwargs: {})(test)
+    test = mock.patch.object(SBOM.gf, "render_bdf", new=lambda node: None)(test)
+    return mock.patch.object(SBOM.gf, "snapshot_kernel_log",
+                             new=lambda **kwargs: SBOM.gf.LogSnapshot("dmesg", ("ctx",)))(test)
+
+
 class CollectSbomTest(unittest.TestCase):
     def test_filter_runtime_env_allowlist_and_secret_scrubbing(self) -> None:
         raw = {
@@ -115,6 +123,44 @@ class CollectSbomTest(unittest.TestCase):
         after = ["c", "d", "e", "f"]
         self.assertEqual(SBOM.kmsg_lines_since(before, after), ["e", "f"])
         self.assertEqual(SBOM.kmsg_lines_since(before, before), [])
+
+    def test_fault_status_and_counts_across_exports(self):
+        gf = SBOM.gf
+        snap = gf.LogSnapshot
+        clean = snap("dmesg", ("context",))
+        fault = "xe: Engine reset"
+        failed = snap("unavailable", error="unreadable_log")
+        for boot, before, after, status, count in [
+            (clean, clean, clean, "clean", 0),
+            (snap("dmesg", (fault,)), clean, snap("dmesg", ("context", fault)), "fault", 1),
+            (failed, failed, None, "unknown", None),
+            (failed, clean, snap("dmesg", ("wrap",)), "unknown", None),
+        ]:
+            with self.subTest(status=status), \
+                 mock.patch.object(gf, "snapshot_kernel_log", side_effect=[boot, before, after]) as capture, \
+                 mock.patch.object(gf, "render_bdf", return_value=None), \
+                 mock.patch.object(SBOM, "collect_pci_gpus", return_value=[]), \
+                 mock.patch.object(SBOM, "collect_cpu_and_memory", return_value={}), \
+                 mock.patch.object(SBOM, "check_render_node_tenancy", return_value={}):
+                hardware = SBOM.collect_driver_and_hardware({}, "mock", sycl_ls_path="/nonexistent/sycl-ls")
+                self.assertEqual(capture.call_args, mock.call(boot_scan=True))
+                sbom = {"driver_and_hardware": hardware}
+                rc = SBOM._run_wrapped_command([sys.executable, "-c", "raise SystemExit(7)"], sbom, "mock")
+                self.assertEqual(rc, 7)
+                md = SBOM.render_markdown(sbom)
+                props = {p["name"]: p["value"] for p in
+                         SBOM.to_cyclonedx(sbom)["metadata"]["component"]["properties"]}
+                for scope, fields, key in (("boot", hardware, "kernel_gpu_fault_count_this_boot"),
+                                           ("command", sbom["command"], "new_gpu_fault_lines")):
+                    self.assertEqual(fields["kernel_gpu_fault_status"], status)
+                    self.assertEqual(fields[key], count)
+                    self.assertEqual(props[f"llama:{scope}:kernel_gpu_fault_status"], status)
+                    display = "unknown" if count is None else str(count)
+                    self.assertEqual(props[f"llama:{scope}:{key}"], display)
+                    self.assertIn(f"{key}=`{display}`", md)
+                if count is None:
+                    self.assertIsNone(sbom["command"]["new_gpu_faults"])
+                    self.assertIn("unreadable_log", md)
 
     def test_parse_cmake_cache_and_header_versions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -317,6 +363,7 @@ class CollectSbomTest(unittest.TestCase):
                 owners = SBOM.lookup_package_owners([fake_lib])
             self.assertEqual(owners[fake_lib], "libc6:amd64 2.39-0ubuntu8.7")
 
+    @offline_cli
     def test_wrapper_mode_honors_output_and_rejects_both_with_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_json = Path(td) / "wrapped.json"
@@ -398,6 +445,7 @@ class CollectSbomTest(unittest.TestCase):
         md = SBOM.render_markdown(null_sbom)
         self.assertIn("unknown (DRM client list unreadable)", md)
 
+    @offline_cli
     def test_duplicate_soname_config_flags_and_wrapper_destination_required(self) -> None:
         base = {
             "source": {"commit": "111", "dirty": False},
@@ -630,6 +678,7 @@ class CollectSbomTest(unittest.TestCase):
         self.assertIn("host.kernel_release", md)
         self.assertTrue(all(ord(ch) <= 127 for ch in md))
 
+    @offline_cli
     def test_to_cyclonedx_export_and_cli_formats(self) -> None:
         sample = {
             "sbom_fingerprint": "0123456789abcdef",

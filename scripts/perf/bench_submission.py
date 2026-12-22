@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_faults as gf
 from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
 
 
@@ -35,16 +36,6 @@ GRAPH_PROFILE_RE = re.compile(
 QUEUE_RELEASE_RE = re.compile(
     r"urQueueRelease\(compute\) NumTimesClosedFull (?P<full>\d+), "
     r"NumTimesClosedEarly (?P<early>\d+)"
-)
-# Treat both the current i915 driver and the xe driver as Arc fault sources.
-DMESG_RE = re.compile(
-    r"^(?=.*\b(?:i915|xe)\b).*(?:reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|"
-    r"\b(?:page.?)?fault|device.?lost)", re.IGNORECASE
-)
-
-FAULT_RE = re.compile(
-    r"GPU HANG|device lost|CAT_ERROR|GT reset",
-    re.IGNORECASE,
 )
 CONTROLLED_ENV = (
     "GGML_SYCL_ENABLE_GRAPH",
@@ -229,18 +220,6 @@ def check_sole_tenancy(render_node: str) -> None:
         raise RuntimeError(f"sole tenancy unproven for {render_node}: {exc}") from exc
     if holders:
         raise RuntimeError(f"sole tenancy violated for {render_node}: " + "; ".join(describe_holders(holders)))
-
-
-def dmesg_faults(since: str) -> list[str]:
-    result = subprocess.run(
-        ["sudo", "-n", "dmesg", "-T", "--since", since],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        return [f"DMESG_UNAVAILABLE: {result.stderr.strip()}"]
-    return [line for line in result.stdout.splitlines() if DMESG_RE.search(line) or FAULT_RE.search(line)]
 
 
 def parse_graph_profile_records(text: str) -> list[dict[str, Any]]:
@@ -470,9 +449,11 @@ def main() -> int:
     if max(depths) + 512 + 128 > args.ctx_per_slot:
         raise ValueError("ctx-per-slot is too small for the requested depth")
 
-    since = time.strftime("%Y-%m-%d %H:%M:%S")
-    before_faults = dmesg_faults(since)
-    for parallel in parallels:
+    pci_bdf = gf.render_bdf(args.render_node)
+    before = gf.snapshot_kernel_log()
+    # Preserve the requested matrix in the report but never launch without a usable anchor.
+    active_parallels = [] if before.error else parallels
+    for parallel in active_parallels:
         for depth in depths:
             prepare_state(
                 server_bin, model, state_dir, depth, parallel, args.port, args.ctx_per_slot,
@@ -481,7 +462,7 @@ def main() -> int:
 
     samples: list[dict[str, Any]] = []
     arm_names = list(ARMS)
-    for parallel in parallels:
+    for parallel in active_parallels:
         for depth in depths:
             for rep in range(args.repetitions):
                 order = arm_names if rep % 2 == 0 else list(reversed(arm_names))
@@ -499,7 +480,7 @@ def main() -> int:
                     )
 
     cells: list[dict[str, Any]] = []
-    for parallel in parallels:
+    for parallel in active_parallels:
         for depth in depths:
             cell_samples = [item for item in samples if item["parallel"] == parallel and item["depth"] == depth]
             comparisons = {
@@ -513,8 +494,10 @@ def main() -> int:
                 "comparisons": comparisons,
             })
 
-    after_faults = dmesg_faults(since)
-    new_faults = [line for line in after_faults if line not in before_faults]
+    after = before if before.error else gf.snapshot_kernel_log(before=before)
+    report = gf.check_faults_since(before, after, pci_bdf=pci_bdf)
+    before_faults = gf.extract_gpu_faults(before.lines, pci_bdf=pci_bdf)
+    after_faults = gf.extract_gpu_faults(after.lines, pci_bdf=pci_bdf)
     source_commit = subprocess.run(
         ["git", "show", "-s", "--format=%H", "HEAD"],
         cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, check=True,
@@ -530,15 +513,20 @@ def main() -> int:
         "ctx_per_slot": args.ctx_per_slot,
         "repetitions": args.repetitions,
         "cells": cells,
-        "before_faults": before_faults,
-        "after_faults": after_faults,
+        **report.metadata(),
+        "before_fault_count": None if before.error else len(before_faults),
+        "after_fault_count": None if after.error else len(after_faults),
+        "before_faults": None if before.error else before_faults[-gf.MAX_FAULT_LINES:],
+        "after_faults": None if after.error else after_faults[-gf.MAX_FAULT_LINES:],
+        "new_faults": report.saved_faults(),
         "arms": {name: arm_environment(name, args.adapter_trace) for name in ARMS},
-        "all_samples_valid": all(item["valid"] for item in samples),
+        "all_samples_valid": report.is_clean and all(item["valid"] for item in samples),
     }
     result_path = out_dir / "submission.json"
     result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    print(json.dumps({"all_samples_valid": result["all_samples_valid"], "new_faults": new_faults, "result": str(result_path)}))
-    return 0 if result["all_samples_valid"] and not new_faults else 1
+    print(json.dumps({"all_samples_valid": result["all_samples_valid"], "new_faults": result["new_faults"],
+                      "result": str(result_path), **report.metadata()}))
+    return 0 if result["all_samples_valid"] else 1
 
 
 if __name__ == "__main__":

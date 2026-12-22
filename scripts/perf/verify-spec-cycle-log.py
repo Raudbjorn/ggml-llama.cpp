@@ -167,9 +167,8 @@ def main() -> None:
     require(not bench.gpu_holders(), "GPU is in use; coordinator must establish sole tenancy")
     driver = bench.render_driver(bench.RENDER_NODE)
     require(driver in {"xe", "i915"}, "unknown render driver")
-    before = bench.dmesg_lines()
-    require(before is not None, "kernel log unavailable")
-    args.log.with_suffix(".dmesg-before.txt").write_text("\n".join(before))
+    before = bench.start_fault_window(args.log)
+    require(not before.error, f"kernel log unavailable: {before.error}")
     command = [str(args.server.resolve()), "-m", args.model, "-md", args.draft_model,
                "--host", "127.0.0.1", "--port", str(args.port), "-c", str(args.ctx), "-np", "1",
                "-ngl", "99", "-fa", "on", *shlex.split(args.spec_args), *shlex.split(args.server_args)]
@@ -243,9 +242,10 @@ def main() -> None:
                 current = args.log.stat() if args.log.exists() else None
                 require(current == warmup_log_state, "disabled warmup created or changed the cycle log")
     finally:
-        after = bench.dmesg_lines()
-        args.log.with_suffix(".dmesg-after.txt").write_text("\n".join(after) if after is not None else "UNAVAILABLE")
-        require(bench.new_gpu_faults(before, after) == [], "new GPU faults or unreadable kernel log")
+        report = bench.finish_fault_window(before, args.log)
+        command_metadata.update(report.metadata())
+        args.log.with_suffix(".provenance.json").write_text(json.dumps(command_metadata, indent=2))
+        require(report.is_clean, "new GPU faults or unreadable kernel log")
         require(not bench.gpu_holders(), "GPU remained held after verifier cleanup")
 
 

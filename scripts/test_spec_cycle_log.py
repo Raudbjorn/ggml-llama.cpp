@@ -4,8 +4,10 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("verify_spec_cycle", Path(__file__).parent / "perf/verify-spec-cycle-log.py")
 VERIFY = importlib.util.module_from_spec(SPEC)
@@ -31,6 +33,23 @@ def row():
 
 
 class CycleVerifierTests(unittest.TestCase):
+    def test_unreadable_kernel_baseline_stops_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            prompts = Path(directory) / "prompts.jsonl"
+            prompts.write_text("{}\n" * 3)
+            log = Path(directory) / "cycles.jsonl"
+            argv = ["verify-spec-cycle-log.py", "--server", "/unused", "--model", "mock", "--draft-model", "mock",
+                    "--prompts", str(prompts), "--log", str(log)]
+            bench = mock.Mock()
+            bench.gpu_holders.return_value = []
+            bench.render_driver.return_value = "xe"
+            bench.start_fault_window.return_value.error = "unreadable_log"
+            with mock.patch.dict(sys.modules, {"bench_spec": bench}), mock.patch.object(sys, "argv", argv), \
+                    self.assertRaisesRegex(ValueError, "kernel log unavailable: unreadable_log"):
+                VERIFY.main()
+            bench.start_fault_window.assert_called_once_with(log)
+            bench.build_hashes.assert_not_called()
+
     def test_clamp_retains_stop_and_reconciles(self):
         record = row()
         counts = VERIFY.validate_rows([record], "spec_cycle_start: launch=100 request=7 proposal=1 sequence=0 cycle=1")
