@@ -30,6 +30,7 @@
 #include "fusion.hpp"
 #include "gated_delta_net.hpp"
 #include "gla.hpp"
+#include "graph-profile.hpp"
 #include "im2col.hpp"
 #include "mmq.hpp"
 #include "mmvq.hpp"
