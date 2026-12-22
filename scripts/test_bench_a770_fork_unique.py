@@ -240,9 +240,11 @@ class ProductCampaignTests(unittest.TestCase):
                           "sycl_ls": {"returncode": 0, "stdout": "Intel Arc A770"}}
 
             def snapshot(*, before=None):
-                # An aged-out fault is harmless only if the unfiltered context survives.
-                if failure == "aged" and before is None:
-                    return gf.LogSnapshot("dmesg", ("xe: Timedout job", "context"))
+                if failure == "aged":
+                    # Each adjacent pair overlaps, but the startup record ages out by launch two.
+                    n = len(calls)
+                    first = f"context {n - 1}" if n else "xe: Timedout job"
+                    return gf.LogSnapshot("dmesg", (first, f"context {n}"))
                 if failure == "fault" and before is not None:
                     return gf.LogSnapshot("dmesg", ("context", "xe: Timedout job"))
                 if failure == "wrapped" and before is not None:

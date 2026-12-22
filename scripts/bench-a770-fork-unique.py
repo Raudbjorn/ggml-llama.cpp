@@ -1309,6 +1309,7 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
                 if not report.is_clean:
                     print(f"kernel fault gate after {tag}: {report.reason or report.status.value}", file=sys.stderr)
                     return 1
+                before = after
                 check_sole_tenancy()
                 rows = parse_bench(sample["stdout"])
                 row = _select_prompt_row(rows, prompt, gen)
