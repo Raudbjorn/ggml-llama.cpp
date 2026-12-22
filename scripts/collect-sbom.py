@@ -57,6 +57,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+import gpu_faults as gf
+
 SCHEMA_VERSION = 1
 
 ENV_ALLOW_PREFIXES = (
@@ -141,17 +144,6 @@ PACKAGE_RELEVANT_PATTERNS = (
     re.compile(r"^(glibc|libc6|gcc-libs|libstdc\+\+|openssl|curl|zlib|zstd)$"),
     re.compile(r"^(cmake|ninja|ccache)$"),
 )
-
-GPU_FAULT_DRIVER_RE = re.compile(r"\b(i915|xe)\b", re.IGNORECASE)
-GPU_FAULT_EVENT_RE = re.compile(
-    r"reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|\b(page.?)?fault|device.?lost|Fault response: Unsuccessful",
-    re.IGNORECASE,
-)
-GPU_BENIGN_BOOT_RE = re.compile(
-    r"Using GuC firmware from|GuC submission enabled|GuC communication enabled|Finished loading DMC firmware",
-    re.IGNORECASE,
-)
-
 
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -873,39 +865,11 @@ def _find_firmware_blob(relpath: str) -> dict[str, Any]:
     return {"path": "", "size_bytes": 0, "sha256": None}
 
 
-def _collect_kernel_gpu_logs() -> str:
-    """Read boot kernel logs via journalctl -k -b with dmesg fallback."""
-    if shutil.which("journalctl"):
-        res = _run_cmd(["journalctl", "-k", "-b", "--no-pager"], timeout_s=15)
-        if res["ok"] and res["stdout"].strip():
-            return res["stdout"]
-    if shutil.which("dmesg"):
-        res = _run_cmd(["dmesg"], timeout_s=15)
-        if res["ok"] and res["stdout"].strip():
-            return res["stdout"]
-    return ""
-
-
 def count_gpu_fault_lines(log_text: str) -> list[str]:
-    """Return kernel log lines matching both i915/xe driver and GPU fault terms."""
-    hits: list[str] = []
-    for line in log_text.splitlines():
-        if GPU_FAULT_DRIVER_RE.search(line) and GPU_FAULT_EVENT_RE.search(line):
-            if GPU_BENIGN_BOOT_RE.search(line):
-                continue
-            hits.append(line.strip())
-    return hits
+    return gf.extract_gpu_faults(log_text.splitlines())
 
 
-def kmsg_lines_since(before: list[str], after: list[str]) -> list[str]:
-    """Return newly appended kernel log lines via suffix overlap (handles ring wrap)."""
-    if not before:
-        return list(after)
-    for dropped in range(len(before)):
-        kept = len(before) - dropped
-        if kept <= len(after) and after[:kept] == before[dropped:]:
-            return after[kept:]
-    return list(after)
+kmsg_lines_since = gf.kmsg_lines_since
 
 
 def parse_gpu_firmware_from_logs(log_text: str) -> dict[str, Any]:
@@ -1160,8 +1124,9 @@ def collect_driver_and_hardware(
 
     uname = platform.uname()
     cmdline_raw = _read_text(Path("/proc/cmdline")) or ""
-    klogs = _collect_kernel_gpu_logs()
-    firmware = parse_gpu_firmware_from_logs(klogs)
+    boot = gf.snapshot_kernel_log(boot_scan=True)
+    report = gf.scan_boot_faults(boot, pci_bdf=gf.render_bdf(render_node))
+    firmware = parse_gpu_firmware_from_logs("\n".join(boot.lines))
     gpus = collect_pci_gpus()
 
     sycl_ls_exe = sycl_ls_path or shutil.which("sycl-ls")
@@ -1182,7 +1147,8 @@ def collect_driver_and_hardware(
         "sycl_ls": sycl_ls_lines,
         "render_node": check_render_node_tenancy(render_node),
         "host": collect_cpu_and_memory(),
-        "kernel_gpu_fault_count_this_boot": len(count_gpu_fault_lines(klogs)),
+        **report.metadata(),
+        "kernel_gpu_fault_count_this_boot": None if report.status is gf.FaultStatus.UNKNOWN else len(report.faults),
     }
 
 
@@ -1679,6 +1645,15 @@ def to_cyclonedx(sbom: dict[str, Any], purl_prefix: str | None = None) -> dict[s
         {"name": "llama:sycl_device_arch", "value": str(comp.get("sycl_device_arch") or "JIT")},
         {"name": "llama:kernel_release", "value": str(dh.get("kernel_release") or "")},
     ]
+    for scope, fields, count_key in (("boot", dh, "kernel_gpu_fault_count_this_boot"),
+                                     ("command", sbom.get("command"), "new_gpu_fault_lines")):
+        if not isinstance(fields, dict):
+            continue
+        for key in ("kernel_gpu_fault_status", "kernel_gpu_fault_backend", "kernel_gpu_fault_reason", count_key):
+            value = fields.get(key)
+            if value is None and key == "kernel_gpu_fault_reason":
+                continue
+            meta_props.append({"name": f"llama:{scope}:{key}", "value": "unknown" if value is None else str(value)})
     sycl_macros = rp.get("sycl_compiled_macros") if isinstance(rp.get("sycl_compiled_macros"), dict) else {}
     for mk, mv in sorted(sycl_macros.items()):
         meta_props.append({"name": f"llama:sycl_macro:{mk}", "value": str(mv)})
@@ -1709,6 +1684,15 @@ def to_cyclonedx(sbom: dict[str, Any], purl_prefix: str | None = None) -> dict[s
 
 def _short_hash(h: str | None) -> str:
     return h[:12] if h else "-"
+
+
+def _fault_summary(fields: dict[str, Any], count_key: str) -> str:
+    count = fields.get(count_key)
+    reason = fields.get("kernel_gpu_fault_reason")
+    return (f"`{fields.get('kernel_gpu_fault_status', 'unknown')}` "
+            f"({fields.get('kernel_gpu_fault_backend', 'unknown')}, "
+            f"{count_key}=`{count if count is not None else 'unknown'}`)"
+            + (f" - {reason}" if reason else ""))
 
 
 def render_markdown(sbom: dict[str, Any]) -> str:
@@ -1793,10 +1777,8 @@ def render_markdown(sbom: dict[str, Any]) -> str:
             tenancy = f"shared ({rn.get('holder_count', '?')} holders)"
         else:
             tenancy = "unknown (DRM client list unreadable)"
-        lines.append(
-            f"- **GPU Tenancy & Faults**: `{rn.get('node', '')}` = {tenancy}; "
-            f"boot kernel GPU fault lines = `{dh.get('kernel_gpu_fault_count_this_boot', 0)}`"
-        )
+        lines.append(f"- **GPU Tenancy**: `{rn.get('node', '')}` = {tenancy}")
+    lines.append(f"- **Retained boot GPU faults**: {_fault_summary(dh, 'kernel_gpu_fault_count_this_boot')}")
     if rp.get("devices_stdout"):
         dev_summary = " ; ".join(ln.strip() for ln in rp["devices_stdout"].splitlines() if ln.strip() and not ln.startswith("Available"))
         if dev_summary:
@@ -1908,7 +1890,7 @@ def render_markdown(sbom: dict[str, Any]) -> str:
         lines.append(f"- **Command**: `{' '.join(cmd.get('argv', []))}`")
         lines.append(
             f"- **Result**: exit=`{cmd.get('returncode')}`, elapsed=`{cmd.get('elapsed_s')}s`, "
-            f"new_gpu_fault_lines=`{cmd.get('new_gpu_fault_lines', 0)}`"
+            f"GPU faults {_fault_summary(cmd, 'new_gpu_fault_lines')}"
         )
 
     return "\n".join(lines) + "\n"
@@ -2096,9 +2078,11 @@ def redact_home_paths(obj: Any, home_dir: str | None = None) -> Any:
 def _run_wrapped_command(
     argv: list[str],
     sbom: dict[str, Any],
+    render_node: str,
 ) -> int:
     """Execute a wrapped test/benchmark command and attach run telemetry + fault delta."""
-    before_lines = _collect_kernel_gpu_logs().splitlines()
+    pci_bdf = gf.render_bdf(render_node)
+    before = gf.snapshot_kernel_log()
     t0 = time.monotonic()
     started = _utc_now_iso()
     try:
@@ -2109,9 +2093,7 @@ def _run_wrapped_command(
         returncode = 127
     elapsed_s = round(time.monotonic() - t0, 3)
     finished = _utc_now_iso()
-    after_lines = _collect_kernel_gpu_logs().splitlines()
-    delta_lines = kmsg_lines_since(before_lines, after_lines)
-    new_faults = count_gpu_fault_lines("\n".join(delta_lines))
+    report = gf.check_faults_since(before, pci_bdf=pci_bdf)
 
     sbom["command"] = {
         "argv": argv,
@@ -2119,8 +2101,9 @@ def _run_wrapped_command(
         "finished_at_utc": finished,
         "elapsed_s": elapsed_s,
         "returncode": returncode,
-        "new_gpu_fault_lines": len(new_faults),
-        "new_gpu_faults": new_faults[:20],
+        **report.metadata(),
+        "new_gpu_fault_lines": None if report.status is gf.FaultStatus.UNKNOWN else len(report.faults),
+        "new_gpu_faults": report.saved_faults(),
     }
     return returncode
 
@@ -2210,7 +2193,7 @@ def main(argv: list[str] | None = None) -> int:
 
     exit_code = 0
     if wrapped_cmd:
-        exit_code = _run_wrapped_command(wrapped_cmd, sbom)
+        exit_code = _run_wrapped_command(wrapped_cmd, sbom, args.render_node)
 
     if args.redact_home:
         sbom = redact_home_paths(sbom)

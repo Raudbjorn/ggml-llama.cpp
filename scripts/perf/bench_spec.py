@@ -45,7 +45,7 @@ MODE=ab is a paired A/B of two server builds under one speculative config:
   OUT_TAG        suffix for the summary and log file names
 It refuses to start (exit 70) while another process holds the render node, and
 (exit 2) unless xe or i915 serves the render node. It
-reports new i915/xe fault lines from dmesg, and prints paired 95% CIs per prompt.
+reports new i915/xe kernel fault lines, and prints paired 95% CIs per prompt.
 It exits non-zero when a launch failed (a failed or unverified warmup fails it
 too), a response failed the target-argmax verifier, a speculative arm reported
 no draft statistics, a fault line appeared, or the kernel log could not be
@@ -79,6 +79,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_faults as gf
 from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
 
 HERE = Path(__file__).resolve().parent
@@ -114,15 +115,11 @@ OUT_TAG = os.environ.get("OUT_TAG", "")
 RENDER_NODE = os.environ.get("RENDER_NODE", "/dev/dri/renderD128")
 EXIT_GPU_BUSY = 70
 EXIT_USAGE = 2
-# A kernel log line is an Arc fault when it names one of the two drivers and a failure term, in either
-# order: i915 prints its fence timeout as "Fence expiration time out i915-<bdf>:...". "hang" also
-# covers i915's "GPU HANG"; "timed?[ _-]?out" covers timeout, xe's "Timedout job", "timed out",
-# "timed-out" and "time out"; "fault" counts only as a word of its own or after "page" (xe's "Fault
-# response: Unsuccessful", "PageFault", "GTT fault"), so "default" does not match; "banned" is i915's
-# verdict on a guilty context.
-GPU_DRIVER_RE = re.compile(r"\b(?:i915|xe)\b", re.IGNORECASE)
-GPU_FAULT_TERM_RE = re.compile(r"reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|"
-                               r"\b(?:page.?)?fault|device.?lost", re.IGNORECASE)
+# Compatibility names for harnesses that still analyze saved text snapshots.
+GPU_DRIVER_RE = gf.GPU_DRIVER_RE
+GPU_FAULT_TERM_RE = gf.GPU_FAULT_TERM_RE
+is_gpu_fault = gf.is_gpu_fault
+kmsg_lines_since = gf.kmsg_lines_since
 # two-sided 95% Student t quantiles, index = degrees of freedom (capped at 15)
 T95 = [float("nan"), 12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365,
        2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131]
@@ -808,14 +805,14 @@ def run_arm_curve(arm: dict[str, Any], prompts: list[dict[str, Any]]) -> dict[st
     """Publish a trace only after the launch and GPU fault gates pass."""
     path = curve_path(arm["name"])
     path.unlink(missing_ok=True)
-    before = dmesg_lines()
-    if not before:
-        return {"arm": arm, "error": "kernel log unreadable or empty", "rows": 0}
+    before = start_fault_window()
+    if before.error:
+        return {"arm": arm, "error": before.error, "rows": 0, **finish_fault_window(before).metadata()}
     launch = run_arm(arm, prompts, tag="-curve")
     problems = launch_problems(launch)
-    faults = new_gpu_faults(before, dmesg_lines())
-    if faults is None or faults:
-        problems.append(f"GPU fault gate failed: {faults}")
+    report = finish_fault_window(before)
+    if not report.is_clean:
+        problems.append(f"GPU fault gate failed: {report.reason or report.saved_faults()}")
     rows = []
     for prompt in launch["prompts"]:
         for run in prompt["runs"]:
@@ -829,9 +826,9 @@ def run_arm_curve(arm: dict[str, Any], prompts: list[dict[str, Any]]) -> dict[st
     if not rows:
         problems.append("no measured requests")
     if problems:
-        return {"arm": arm, "error": "; ".join(problems), "rows": 0}
+        return {"arm": arm, "error": "; ".join(problems), "rows": 0, **report.metadata()}
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-    return {"arm": arm, "error": None, "curve_path": str(path), "rows": len(rows)}
+    return {"arm": arm, "error": None, "curve_path": str(path), "rows": len(rows), **report.metadata()}
 
 
 def md_table(summary: list[dict[str, Any]], prompt_ids: list[str], field: str, fmt: str) -> str:
@@ -866,34 +863,34 @@ def gpu_holders() -> list[str]:
         return [f"<DRM client list unreadable: {e}>"]
 
 
+def start_fault_window(log: Path | None = None) -> gf.LogSnapshot:
+    before = gf.snapshot_kernel_log()
+    if log is not None:
+        # Keep the evidence filenames without disclosing unrelated kernel messages.
+        log.with_suffix(".dmesg-before.txt").write_text(json.dumps({
+            "backend": before.backend, "error": before.error, "records": len(before.lines),
+        }) + "\n")
+    return before
+
+
+def finish_fault_window(before: gf.LogSnapshot | None, log: Path | None = None,
+                        *, pci_bdf: str | None = None) -> gf.FaultReport:
+    if before is None:  # Preflight failed before a baseline was captured.
+        before = gf.LogSnapshot("unavailable", error="no_baseline")
+    if pci_bdf is None:
+        pci_bdf = gf.render_bdf(RENDER_NODE)
+    report = gf.check_faults_since(before, pci_bdf=pci_bdf)
+    if log is not None:
+        log.with_suffix(".dmesg-after.txt").write_text(json.dumps({
+            **report.metadata(), "faults": report.faults[:gf.MAX_FAULT_LINES],
+        }) + "\n")
+    return report
+
+
 def dmesg_lines() -> list[str] | None:
-    """The kernel log, or None when dmesg is not readable."""
-    for cmd in (["dmesg"], ["sudo", "-n", "dmesg"]):
-        try:
-            proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        if proc.returncode == 0:
-            return proc.stdout.splitlines()
-    return None
-
-
-def is_gpu_fault(line: str) -> bool:
-    return bool(GPU_DRIVER_RE.search(line) and GPU_FAULT_TERM_RE.search(line))
-
-
-def kmsg_lines_since(before: list[str], after: list[str]) -> list[str] | None:
-    """Lines the kernel log gained between two reads.
-
-    The ring buffer drops its oldest lines first, so the second read starts with a suffix of the
-    first for as long as any line of the first survives. None means no line survived (the buffer
-    wrapped past the first read or was cleared), so lines logged in between may be gone.
-    """
-    for dropped in range(len(before)):
-        kept = len(before) - dropped
-        if kept <= len(after) and after[:kept] == before[dropped:]:
-            return after[kept:]
-    return None
+    """Legacy text snapshot. Live fault gates need the typed continuity anchor."""
+    snapshot = gf.snapshot_kernel_log()
+    return None if snapshot.error else list(snapshot.lines)
 
 
 def new_gpu_faults(before: list[str] | None, after: list[str] | None) -> list[str] | None:
@@ -903,7 +900,7 @@ def new_gpu_faults(before: list[str] | None, after: list[str] | None) -> list[st
     gained = kmsg_lines_since(before, after)
     if gained is None:
         return None
-    return [line for line in gained if is_gpu_fault(line)]
+    return gf.extract_gpu_faults(gained)
 
 
 def workload_mismatches(launches_a: list[dict[str, Any]], launches_b: list[dict[str, Any]],
@@ -1081,13 +1078,19 @@ def run_ab(arms: list[dict[str, Any]], prompts: list[dict[str, Any]]) -> int:
         return EXIT_USAGE
     print(f"kernel driver of {RENDER_NODE}: {kernel_driver}")
 
-    kmsg_before = dmesg_lines()
+    kmsg_before = start_fault_window()
     launches: dict[str, list[dict[str, Any]]] = {a["name"]: [], b["name"]: []}
     out: dict[str, Any] = {
         "mode": MODE, "model": MODEL, "draft_model": DRAFT_MODEL, "placement": PLACEMENT, "ctx": CTX,
         "threads": THREADS, "repeats": REPEATS, "launches_per_arm": LAUNCHES, "prompt_ids": prompt_ids,
         "kernel_driver": kernel_driver, "arms": arms, "server_extra": SERVER_EXTRA, "launches": launches,
     }
+    if kmsg_before.error:
+        out.update(finish_fault_window(kmsg_before).metadata())
+        out["dmesg_new_gpu_faults"] = None
+        out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        print(f"!! kernel log unavailable: {kmsg_before.error}", flush=True)
+        return 1
     for i, pair in enumerate(launch_order(LAUNCHES)):
         for arm in (arms[pair[0]], arms[pair[1]]):
             holders = gpu_holders()
@@ -1130,11 +1133,13 @@ def run_ab(arms: list[dict[str, Any]], prompts: list[dict[str, Any]]) -> int:
               for arm in arms}
     mismatched = workload_mismatches(launches[a["name"]], launches[b["name"]], prompt_ids)
     evidence = {arm["name"]: argmax_evidence(launches[arm["name"]]) for arm in arms}
-    new_faults = new_gpu_faults(kmsg_before, dmesg_lines())
+    report = finish_fault_window(kmsg_before)
+    new_faults = report.legacy_faults()
+    out.update(report.metadata())
     out.update({"paired_tg": stats, "token_identity": tokens, "checkpoint_events": events,
-                "paired_workload_mismatches": mismatched, "paired_tg_isolates_arms": ok and not mismatched,
+                "paired_workload_mismatches": mismatched, "paired_tg_isolates_arms": ok and report.is_clean and not mismatched,
                 "argmax_evidence": evidence,
-                "dmesg_new_gpu_faults": new_faults})
+                "dmesg_new_gpu_faults": report.saved_faults()})
     out_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
 
     # a delta over pairs that generated different tokens also measures the workload difference
@@ -1167,9 +1172,9 @@ def run_ab(arms: list[dict[str, Any]], prompts: list[dict[str, Any]]) -> int:
         print(f"  {name}: {ev['rows_with_argmax']} of {ev['rows']} response rows carried the target argmax; "
               "a row without it fails the verifier")
     if new_faults is None:
-        print("\n!! dmesg unreadable, wrapped or cleared during the run: GPU fault gate NOT evaluated")
+        print(f"\n!! kernel log comparison unavailable: {report.reason}")
     else:
-        print(f"\nnew i915/xe fault lines in dmesg: {len(new_faults)}")
+        print(f"\nnew i915/xe fault lines in {report.backend}: {len(report.faults)}")
         for line in new_faults[:5]:
             print(f"  {line}")
     print(f"kernel driver: {kernel_driver or 'unknown'}")

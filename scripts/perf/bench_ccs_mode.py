@@ -10,7 +10,7 @@ Why this harness exists:
              llama-server processes (--scenario dual) at the currently active
              sysfs ccs_mode. Enforces fail-closed preconditions: xe driver on
              the render node, empty kernel DRM client list (gpu_tenancy.py),
-             optional --expect-ccs-mode check, and a clean xe/i915 dmesg fault
+             optional --expect-ccs-mode check, and a clean xe/i915 kernel log fault
              delta before/after. Records per-server decode/prefill rates,
              streaming first-token latency (TTFT), concurrent overlap ratio,
              and aggregate wall-clock throughput.
@@ -764,8 +764,8 @@ def compare_results(
 ) -> dict[str, Any]:
     """Compare a ccs_mode baseline run against a candidate run (fail-closed)."""
     for label, run in (("baseline", baseline), ("candidate", candidate)):
-        if run.get("dmesg_faults") != []:
-            raise HarnessError(f"{label} did not pass the dmesg fault gate: {run.get('dmesg_faults')!r}")
+        if run.get("dmesg_faults") != [] or run.get("kernel_gpu_fault_status", "clean") != "clean":
+            raise HarnessError(f"{label} did not pass the kernel fault gate: {run.get('dmesg_faults')!r}")
         if run.get("post_teardown_clean") is not True:
             raise HarnessError(f"{label} did not confirm clean post-teardown GPU tenancy")
 
@@ -1020,9 +1020,9 @@ def cmd_measure(args: argparse.Namespace) -> int:
         )
 
     require_sole_tenancy(args.node)
-    dmesg_before = bench_spec.dmesg_lines()
-    if dmesg_before is None:
-        raise HarnessError("kernel log unreadable before launch (sudo -n dmesg failed)")
+    before = bench_spec.start_fault_window()
+    if before.error:
+        raise HarnessError(f"kernel log unreadable before launch: {before.error}")
     boot_id = read_boot_id()
 
     require_port_available("127.0.0.1", args.port_a)
@@ -1149,8 +1149,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
     except HarnessError as exc:
         post_teardown_error = str(exc)
 
-    dmesg_after = bench_spec.dmesg_lines()
-    dmesg_faults = bench_spec.new_gpu_faults(dmesg_before, dmesg_after)
+    report = bench_spec.finish_fault_window(before, pci_bdf=xe_state["pdev"])
 
     payload = {
         "schema": "a770-xe-ccs-mode-v1",
@@ -1169,7 +1168,8 @@ def cmd_measure(args: argparse.Namespace) -> int:
         "warmup": run_data["warmup"],
         "rounds": run_data["rounds"],
         "summary": run_data["summary"],
-        "dmesg_faults": dmesg_faults,
+        "dmesg_faults": report.saved_faults(),
+        **report.metadata(),
         "post_teardown_clean": post_teardown_clean,
         "post_teardown_error": post_teardown_error,
     }
@@ -1189,8 +1189,8 @@ def cmd_measure(args: argparse.Namespace) -> int:
             f"overlap={d['overlap_ratio_median']:.3f} (min {d['overlap_ratio_min']:.3f})"
         )
 
-    if dmesg_faults is None or dmesg_faults:
-        raise HarnessError(f"GPU fault gate failed: {dmesg_faults!r}")
+    if not report.is_clean:
+        raise HarnessError(f"GPU fault gate failed: {report.reason or report.saved_faults()}")
     if not post_teardown_clean:
         raise HarnessError(f"GPU not released cleanly after teardown: {post_teardown_error}")
     return 0

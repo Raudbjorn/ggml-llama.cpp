@@ -22,11 +22,6 @@ SPEC.loader.exec_module(SWEEP)
 
 
 class GeometrySweepTests(unittest.TestCase):
-    def test_added_suffix_handles_full_and_truncated_history(self) -> None:
-        self.assertEqual(SWEEP.added_suffix(["a", "b"], ["a", "b", "c"]), ["c"])
-        self.assertEqual(SWEEP.added_suffix(["a", "b"], ["b", "c"]), ["c"])
-        self.assertEqual(SWEEP.added_suffix(["a"], ["x"]), ["x"])
-
     # ------------------------------------------------------------------ #
     # Defect 1: parse_gate_fail - substring must not accept 10 GATE-FAIL  #
     # ------------------------------------------------------------------ #
@@ -118,6 +113,7 @@ class GeometrySweepTests(unittest.TestCase):
                                 "y": y,
                                 "subgroups": sg,
                                 "valid": True,
+                                "kernel_gpu_fault_status": "clean",
                                 "manifest_identity": manifest_id,
                             }
                             for y, sg in SWEEP.CELLS
@@ -309,6 +305,7 @@ class GeometrySweepTests(unittest.TestCase):
                                 "y": y,
                                 "subgroups": sg,
                                 "valid": True,
+                                "kernel_gpu_fault_status": "clean",
                                 "manifest_identity": "fresh-identity",
                             }
                             for y, sg in SWEEP.CELLS
@@ -370,6 +367,7 @@ class GeometrySweepTests(unittest.TestCase):
                                 "y": 1,
                                 "subgroups": 16,
                                 "valid": True,
+                                "kernel_gpu_fault_status": "clean",
                                 "manifest_identity": tag,
                             }
                         ],
@@ -555,7 +553,8 @@ class GeometrySweepTests(unittest.TestCase):
             with (
                 mock.patch.object(SWEEP, "CELLS", [(1, 4)]),
                 mock.patch.object(SWEEP, "require_sole_tenancy"),
-                mock.patch.object(SWEEP, "dmesg_faults", side_effect=[[], []]),
+                mock.patch.object(SWEEP.gf, "render_bdf", return_value=None),
+                mock.patch.object(SWEEP.gf, "snapshot_kernel_log", return_value=SWEEP.gf.LogSnapshot("dmesg", ("ctx",))),
                 mock.patch.object(SWEEP, "run", return_value=proc),
                 mock.patch.object(
                     SWEEP, "require_tool", return_value="/usr/bin/timeout"
@@ -590,14 +589,50 @@ class GeometrySweepTests(unittest.TestCase):
             with (
                 mock.patch.object(SWEEP, "CELLS", [(1, 4)]),
                 mock.patch.object(SWEEP, "require_sole_tenancy"),
-                mock.patch.object(SWEEP, "dmesg_faults", side_effect=[[], []]),
+                mock.patch.object(SWEEP.gf, "render_bdf", return_value=None),
+                mock.patch.object(SWEEP.gf, "snapshot_kernel_log", return_value=SWEEP.gf.LogSnapshot("dmesg", ("ctx",))),
                 mock.patch.object(SWEEP, "run", return_value=proc),
                 mock.patch.object(
                     SWEEP, "require_tool", return_value="/usr/bin/timeout"
                 ),
             ):
-                with self.assertRaises(SWEEP.SweepError):
-                    SWEEP.correctness_matrix(args, tag, tag)
+                # The CLI must persist the failed record before rejecting the campaign.
+                self.assertFalse(SWEEP.correctness_matrix(args, tag, tag)[0]["valid"])
+
+    def test_correctness_rejects_repeated_fault_and_lost_log_before_benchmark(self):
+        snap = SWEEP.gf.LogSnapshot
+        fault = "xe: Engine reset"
+        before = snap("dmesg", (fault, "ctx"))
+        for window, status in [
+            ([before, snap("dmesg", ("ctx", fault))], "fault"),
+            ([before, snap("dmesg", ("unrelated",))], "unknown"),
+            ([snap("unavailable", error="unreadable_log")], "unknown"),
+        ]:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                args = SimpleNamespace(phase="all", source=root, build_root=root, tag="tag", out_root=root,
+                                       jobs=1, parallel_builds=1, repetitions=3, timeout=5, render_node="mock")
+                binary = SWEEP.build_dir(root, args.tag, 1, 4) / "bin/test-sycl-turbo-correctness"
+                binary.parent.mkdir(parents=True)
+                binary.touch()
+                with (
+                    mock.patch.object(SWEEP, "parse_args", return_value=args),
+                    mock.patch.object(SWEEP, "CELLS", [(1, 4)]),
+                    mock.patch.object(SWEEP, "require_sole_tenancy"),
+                    mock.patch.object(SWEEP, "build_matrix", return_value=[]),
+                    mock.patch.object(SWEEP, "benchmark_matrix") as benchmark,
+                    mock.patch.object(SWEEP.gf, "render_bdf", return_value=None),
+                    mock.patch.object(SWEEP.gf, "snapshot_kernel_log", side_effect=window),
+                    mock.patch.object(SWEEP, "run", return_value=subprocess.CompletedProcess(
+                        [], 0, "== summary: 0 GATE-FAIL")) as run,
+                ):
+                    self.assertEqual(SWEEP.main(), 1)
+                    benchmark.assert_not_called()
+                    self.assertEqual(run.call_count, len(window) - 1)
+                record = json.loads((root / "manifest.json").read_text())["correctness"][0]
+                self.assertFalse(record["valid"])
+                self.assertEqual(record["kernel_gpu_fault_status"], status)
+                self.assertEqual(record["new_gpu_faults"], [fault] if status == "fault" else None)
 
     def test_default_output_root_uses_manifest_identity(self) -> None:
         args = SimpleNamespace(out_root=None, tag=None)

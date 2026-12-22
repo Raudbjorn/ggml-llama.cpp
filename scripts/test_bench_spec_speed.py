@@ -248,7 +248,8 @@ class StochasticTests(unittest.TestCase):
                                              "warmup": warmup, "payload": payload, "response": resp,
                                              "fixed_work_valid": True, "elapsed_s": 1.0})
                         launches.append({"model": model, "block": block, "arm": arm, "ok": True,
-                                         "faults": [], "responses": rows, **copy.deepcopy(LAUNCH_EVIDENCE)})
+                                         "faults": [], "kernel_gpu_fault_status": "clean",
+                                         "responses": rows, **copy.deepcopy(LAUNCH_EVIDENCE)})
                 summaries.append({"model": model, "round": "initial", "manifest": manifest,
                                   "manifest_sha256": manifest["sha256"], "ok": True, "launches": launches})
             paths = [store(model + "-summary.json", summary)["path"] for model, summary in zip(SPEED.MODELS, summaries)]
@@ -260,7 +261,8 @@ class StochasticTests(unittest.TestCase):
                 self.assertEqual(len(analyze.call_args.args[0]), 540)
                 output.unlink()
                 # Timings count only with the evidence that binds each launch to its qualified arm.
-                for key, value, message in (("environment", {"LLAMA_X": "1"}, "launch environment differs"),
+                for key, value, message in (("kernel_gpu_fault_status", "unknown", "invalid launch"),
+                                            ("environment", {"LLAMA_X": "1"}, "launch environment differs"),
                                             ("maps", {}, "mapped-image evidence"), ("shutdown", [], "clean shutdown"),
                                             ("postflight", [], "preflight/postflight")):
                     launch = summaries[0]["launches"][0]
@@ -397,15 +399,20 @@ class StochasticTests(unittest.TestCase):
                 mock.patch.multiple(SPEED.distribution, preflight=mock.Mock(), owned_tenancy=mock.Mock(),
                                     start_server=mock.Mock(side_effect=start), stop_server=mock.Mock(side_effect=stop)), \
                 mock.patch.multiple(BENCH, render_driver=mock.Mock(return_value="xe"),
-                                    dmesg_lines=mock.Mock(return_value=["old"]),
                                     wait_health=mock.Mock(return_value=True),
                                     post_json=mock.Mock(side_effect=RuntimeError("request failure"))), \
+                mock.patch.object(BENCH.gf, "render_bdf", return_value=None), \
+                mock.patch.object(BENCH.gf, "snapshot_kernel_log", side_effect=[
+                    BENCH.gf.LogSnapshot("dmesg", ("old",)), BENCH.gf.LogSnapshot("dmesg", ("wrapped",))]), \
                 mock.patch.object(SPEED, "capture_maps", return_value={}):
             with self.assertRaisesRegex(ValueError, "request failure"):
                 SPEED.run_launch({"round": "initial", "platform": {"runtime_files": []}},
                                  "llama31", config, prompts, 0, "A", Path(root))
             self.assertTrue((Path(root) / "00-A.json").exists())
-            command = json.loads((Path(root) / "00-A.json").read_text())["command"]
+            saved = json.loads((Path(root) / "00-A.json").read_text())
+            self.assertEqual(saved["kernel_gpu_fault_status"], "unknown")
+            self.assertIsNone(saved["faults"])
+            command = saved["command"]
             self.assertEqual(command[command.index("--reasoning") + 1], "off")
             self.assertEqual(command[command.index("--reasoning-budget") + 1], "-1")
             self.assertFalse(BENCH._owned_servers)
