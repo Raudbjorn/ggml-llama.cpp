@@ -123,6 +123,8 @@ add_library(${TARGET}
     speculative.cpp
     speculative-cycle.cpp
     speculative-cycle.h
+    speculative-mtp-policy.cpp
+    speculative-mtp-policy.h
     speculative.h
     subproc.cpp
     subproc.h

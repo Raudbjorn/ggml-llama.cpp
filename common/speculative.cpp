@@ -11,7 +11,7 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 #include "speculative-adaptive.h"
-#include "../src/llama-ext.h"
+#include "speculative-mtp-policy.h"
 
 #include <algorithm>
 #include <cassert>
@@ -2453,10 +2453,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             s.reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
         }
 
-        is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt && llama_model_shares_target_kv(llama_get_model(ctx_dft));
-        same_position_draft = is_mem_shared && llama_model_uses_shared_position_draft(llama_get_model(ctx_dft));
-        chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
-        chain_graph   = !is_mem_shared && !chain_heads && chain_enabled && llama_model_supports_mtp_chain(llama_get_model(ctx_dft));
+        const auto mtp_policy = common_speculative_mtp_resolve_policy(
+                llama_get_model(ctx_dft),
+                chain_enabled,
+                /*ctx_other_is_target=*/ llama_get_ctx_other(ctx_dft) == ctx_tgt);
+
+        is_mem_shared       = mtp_policy.is_mem_shared;
+        same_position_draft = mtp_policy.same_position_draft;
+        chain_heads         = mtp_policy.chain_heads;
+        chain_graph         = mtp_policy.chain_graph;
+        defer_enabled       = mtp_policy.defer_enabled;
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2486,16 +2492,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 backend_chains[seq_id] = chain;
             }
         }
-
-        // draft all n_max tokens with one chained decode (in-graph argmax
-        // feeds each next step); replaces n_max sequential draft decodes
-        if (chain_graph) {
-            // the chain decode absorbs the deferred catch-up rows, one eval per round
-            defer_enabled = true;
-        }
-
-        llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
-        llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
         if (chain_heads) {
             chain_h.assign(n_seq, {});
@@ -2527,14 +2523,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
-        // Deferred catch-up stores host rows across target decodes. Device extraction replaces host output.
-        if (!is_mem_shared && !chain_heads && !defer_enabled) {
-            dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
-            if (!dev_rows) {
-                llama_set_ctx_state_src(ctx_dft, nullptr);
-                llama_set_embeddings_nextn_dev(ctx_tgt, false);
-            }
-        }
+        // Activate target/draft hidden-state exports and attach target device rows when eligible.
+        dev_rows = common_speculative_mtp_activate_exports(ctx_tgt, ctx_dft, mtp_policy);
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
