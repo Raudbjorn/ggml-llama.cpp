@@ -3,11 +3,13 @@
 
 Evaluates:
 1. N=100 executable C++17 coding tasks inside scripts/fission-verify.sh (bwrap)
-   across 4 arms:
-     - arm1_v2_single:   Single-shot Q3K_EXPS_Q6K_SENS_v2 (-ncmoe 0, q8_0 KV)
-     - arm2_q4km_single: Single-shot Q4_K_M (-ncmoe 10, q8_0 KV)
-     - arm3_fission_bo3: llama-fission Best-of-3 + verifier + 1-round repair
-     - arm4_fission_1x1: llama-fission single-shot + 1-round verifier-guided repair
+   across 6 arms:
+     - arm1_v2_single:        Single-shot Q3K_EXPS_Q6K_SENS_v2 (-ncmoe 0, q8_0 KV)
+     - arm2_q4km_single:      Single-shot Q4_K_M (-ncmoe 10, q8_0 KV)
+     - arm3_fission_bo3:      llama-fission Best-of-3 + verifier + 1-round repair
+     - arm4_fission_1x1:      llama-fission single-shot + 1-round verifier-guided repair
+     - arm5_fission_adaptive: llama-fission adaptive 1x1 -> repair#1 -> Bo3 escalation
+     - arm6_v2_think_single:  Single-shot v2 with bounded reasoning_budget_tokens
 2. N=50 strict JSON / multi-tool schema validity prompts on both models.
 3. Mode auto-routing verification (llama-fission --mode auto without --no-decision).
 """
@@ -63,6 +65,31 @@ def percentile(values: list[float], pct: float) -> float:
     if lo == hi:
         return s[lo]
     return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def split_think_trace(text: str) -> tuple[str, str]:
+    start = text.find("<think>")
+    if start == -1:
+        return "", text
+    end = text.find("</think>", start + len("<think>"))
+    if end == -1:
+        return text[start + len("<think>"):], text[:start].strip()
+    think = text[start + len("<think>"):end]
+    visible = (text[:start] + text[end + len("</think>"):]).strip()
+    return think, visible
+
+
+def count_visible_tokens(base_url: str, text: str) -> int | None:
+    if not text:
+        return 0
+    status, body = http_post_json(
+        f"{base_url.rstrip('/')}/tokenize",
+        {"content": text, "add_special": False, "parse_special": False},
+        timeout_sec=30,
+    )
+    if status == 200 and isinstance(body.get("tokens"), list):
+        return len(body["tokens"])
+    return None
 
 
 def extract_primary_cpp(text: str) -> str:
@@ -198,7 +225,8 @@ def run_coding_arm(args: argparse.Namespace) -> int:
         if tid in done_ids:
             continue
         t0 = time.monotonic()
-        if args.arm in ("arm1_v2_single", "arm2_q4km_single"):
+        if args.arm in ("arm1_v2_single", "arm2_q4km_single", "arm6_v2_think_single"):
+            use_thinking = args.enable_thinking or (args.arm == "arm6_v2_think_single")
             payload = {
                 "messages": [
                     {"role": "system", "content": CODING_SYSTEM_PROMPT},
@@ -212,16 +240,21 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 "seed": 1001,
                 "cache_prompt": True,
                 "stream": False,
-                "chat_template_kwargs": {"enable_thinking": args.enable_thinking},
+                "chat_template_kwargs": {"enable_thinking": use_thinking},
             }
+            if use_thinking and args.reasoning_budget >= 0:
+                payload["reasoning_budget_tokens"] = args.reasoning_budget
             status, body = http_post_json(f"{args.url.rstrip('/')}/v1/chat/completions", payload)
             gen_ms = (time.monotonic() - t0) * 1000.0
             content = ""
+            reasoning = ""
             prompt_tok = 0
             pred_tok = 0
             tok_per_s = 0.0
             if status == 200 and body.get("choices"):
-                content = body["choices"][0].get("message", {}).get("content", "") or ""
+                msg = body["choices"][0].get("message", {}) or {}
+                content = msg.get("content", "") or ""
+                reasoning = msg.get("reasoning_content", "") or ""
                 timings = body.get("timings") or {}
                 usage = body.get("usage") or {}
                 prompt_tok = int(
@@ -231,11 +264,18 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 )
                 pred_tok = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
                 tok_per_s = float(timings.get("predicted_per_second") or 0.0)
-            code = extract_primary_cpp(content)
+            inline_think, visible_content = split_think_trace(content)
+            had_reasoning = bool(reasoning) or bool(inline_think) or ("<think>" in content)
+            code = extract_primary_cpp(visible_content)
             v0 = time.monotonic()
             ok, rc, vout = run_bwrap_verify(code, task["test_harness"], verify_script) if code else (False, 2, "empty")
             ver_ms = (time.monotonic() - v0) * 1000.0
             wall_ms = (time.monotonic() - t0) * 1000.0
+            delivered_tok = pred_tok
+            if had_reasoning:
+                vis_tok = count_visible_tokens(args.url, visible_content.strip())
+                if vis_tok is not None:
+                    delivered_tok = vis_tok
             rec = {
                 "id": tid,
                 "category": task["category"],
@@ -249,14 +289,14 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 "verify_ms": round(ver_ms, 2),
                 "prompt_tokens": prompt_tok,
                 "predicted_tokens": pred_tok,
-                "delivered_tokens": pred_tok,
+                "delivered_tokens": delivered_tok,
                 "total_tokens": prompt_tok + pred_tok,
                 "raw_tok_per_sec": round(tok_per_s, 2),
                 "error": "" if ok else vout[:300],
             }
         else:
             assert fission_bin is not None, "--fission-bin is required for fission arms"
-            samples = 3 if args.arm == "arm3_fission_bo3" else 1
+            samples = 3 if args.arm in ("arm3_fission_bo3", "arm5_fission_adaptive") else 1
             rounds = 1
             with tempfile.TemporaryDirectory(prefix="fission-arm-") as td:
                 harness_path = Path(td) / "harness.cpp"
@@ -278,8 +318,14 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     "--verify-cmd", verify_cmd,
                     "--prompt-file", str(prompt_path),
                 ]
+                if args.arm == "arm5_fission_adaptive":
+                    cmd.append("--adaptive")
                 if not args.enable_thinking:
                     cmd.append("--no-think")
+                if args.enable_thinking and args.reasoning_budget >= 0:
+                    cmd.extend(["--reasoning-budget", str(args.reasoning_budget)])
+                if args.repair_reasoning_budget >= -1:
+                    cmd.extend(["--repair-reasoning-budget", str(args.repair_reasoning_budget)])
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
                 wall_ms = (time.monotonic() - t0) * 1000.0
                 rep = {}
@@ -289,22 +335,33 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     rep = {"parse_error": proc.stderr[:400]}
                 ok = bool(rep.get("verified", False)) and proc.returncode == 0
                 r1_pass = int(rep.get("round_1_passed", 0))
-                repaired = ok and (r1_pass == 0)
+                escalated = bool(rep.get("escalated", False))
+                repaired = ok and any(
+                    isinstance(v, dict) and bool(v.get("passed"))
+                    for k, v in rep.items()
+                    if k.startswith("repair_round_")
+                )
                 prompt_tok = int(rep.get("total_prompt_tokens", 0))
                 pred_tok = int(rep.get("total_predicted_tokens", 0))
                 # Delivered tokens = tokens of the emitted winning candidate (0 if unverified/empty)
-                delivered_tok = 0
-                if ok:
-                    if repaired and isinstance(rep.get("repair_round_1"), dict):
-                        delivered_tok = int(rep["repair_round_1"].get("tokens", 0))
-                    elif r1_pass > 0 and isinstance(rep.get("verification_round_1"), list):
-                        branches = rep.get("branches") or []
-                        for vitem in rep["verification_round_1"]:
-                            if vitem.get("passed"):
-                                bidx = int(vitem.get("index", 1)) - 1
-                                if 0 <= bidx < len(branches):
-                                    delivered_tok = int(branches[bidx].get("tokens", 0))
-                                break
+                if "delivered_tokens" in rep and ok:
+                    delivered_tok = int(rep.get("delivered_tokens", 0))
+                else:
+                    delivered_tok = 0
+                    if ok:
+                        if repaired:
+                            for k, v in rep.items():
+                                if k.startswith("repair_round_") and isinstance(v, dict) and v.get("passed"):
+                                    delivered_tok = int(v.get("tokens", 0))
+                                    break
+                        elif r1_pass > 0 and isinstance(rep.get("verification_round_1"), list):
+                            branches = rep.get("branches") or []
+                            for vitem in rep["verification_round_1"]:
+                                if vitem.get("passed"):
+                                    bidx = int(vitem.get("index", 1)) - 1
+                                    if 0 <= bidx < len(branches):
+                                        delivered_tok = int(branches[bidx].get("tokens", 0))
+                                    break
                 rec = {
                     "id": tid,
                     "category": task["category"],
@@ -312,6 +369,8 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     "solved": ok,
                     "round_1_passed": r1_pass,
                     "repaired": repaired,
+                    "escalated": escalated,
+                    "branches_run": len(rep.get("branches") or []),
                     "exit_code": proc.returncode,
                     "wall_ms": round(wall_ms, 2),
                     "prompt_tokens": prompt_tok,
@@ -535,7 +594,14 @@ def run_route_check(args: argparse.Namespace) -> int:
 
 def summarize_dir(summary_dir: Path) -> int:
     print(f"=== Objective 2 Summary ({summary_dir}) ===\n")
-    arm_order = ["arm1_v2_single", "arm2_q4km_single", "arm3_fission_bo3", "arm4_fission_1x1"]
+    arm_order = [
+        "arm1_v2_single",
+        "arm2_q4km_single",
+        "arm3_fission_bo3",
+        "arm4_fission_1x1",
+        "arm5_fission_adaptive",
+        "arm6_v2_think_single",
+    ]
     print("| Arm | Solved | Pass Rate | 95% Wilson CI | Mean Wall (s) | p95 Wall (s) | Eff. Delivered t/s | Gen t/s (all pred) | Pred Tok / Solved | Total Tok / Solved |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     summary = {"coding": {}, "tools": {}}
@@ -597,13 +663,26 @@ def main() -> int:
     p_val.add_argument("--workers", type=int, default=8)
 
     p_cod = sub.add_parser("coding", help="Run one coding benchmark arm against llama-server")
-    p_cod.add_argument("--arm", required=True, choices=["arm1_v2_single", "arm2_q4km_single", "arm3_fission_bo3", "arm4_fission_1x1"])
+    p_cod.add_argument(
+        "--arm",
+        required=True,
+        choices=[
+            "arm1_v2_single",
+            "arm2_q4km_single",
+            "arm3_fission_bo3",
+            "arm4_fission_1x1",
+            "arm5_fission_adaptive",
+            "arm6_v2_think_single",
+        ],
+    )
     p_cod.add_argument("--url", default="http://127.0.0.1:8080")
     p_cod.add_argument("--out", required=True)
     p_cod.add_argument("--verify-script", default=str(REPO_ROOT / "scripts/fission-verify.sh"))
     p_cod.add_argument("--fission-bin", default="")
     p_cod.add_argument("--max-tokens", type=int, default=1024)
     p_cod.add_argument("--enable-thinking", action="store_true")
+    p_cod.add_argument("--reasoning-budget", type=int, default=-1)
+    p_cod.add_argument("--repair-reasoning-budget", type=int, default=-2)
     p_cod.add_argument("--limit", type=int, default=0)
     p_cod.add_argument("--resume", action="store_true")
 

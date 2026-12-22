@@ -106,6 +106,58 @@ struct RankDecision {
     std::string error;
 };
 
+inline json build_chat_request_body(
+        const std::string & system_prompt,
+        const std::string & user_prompt,
+        double temperature,
+        double top_p,
+        int top_k,
+        double presence_penalty,
+        int max_tokens,
+        bool enable_thinking,
+        int seed = -1,
+        int reasoning_budget = -1) {
+    json messages = json::array();
+    if (!system_prompt.empty()) {
+        messages.push_back({ { "role", "system" }, { "content", system_prompt } });
+    }
+    messages.push_back({ { "role", "user" }, { "content", user_prompt } });
+
+    json body = {
+        { "messages", messages },
+        { "temperature", temperature },
+        { "top_p", top_p },
+        { "top_k", top_k },
+        { "presence_penalty", presence_penalty },
+        { "max_tokens", max_tokens },
+        { "cache_prompt", true },
+        { "stream", false }
+    };
+    if (seed >= 0) {
+        body["seed"] = seed;
+    }
+    if (!enable_thinking) {
+        body["chat_template_kwargs"] = { { "enable_thinking", false } };
+    } else {
+        body["chat_template_kwargs"] = { { "enable_thinking", true } };
+        if (reasoning_budget >= 0) {
+            body["reasoning_budget_tokens"] = reasoning_budget;
+        }
+    }
+    return body;
+}
+
+inline int parse_tokenize_count(const std::string & body) {
+    try {
+        const json j = json::parse(body);
+        if (j.contains("tokens") && j["tokens"].is_array()) {
+            return static_cast<int>(j["tokens"].size());
+        }
+    } catch (...) {
+    }
+    return -1;
+}
+
 class LlamaServerClient {
 public:
     explicit LlamaServerClient(std::string base_url, int timeout_sec = 300)
@@ -121,7 +173,8 @@ public:
             double presence_penalty,
             int max_tokens,
             bool enable_thinking,
-            int seed = -1) const {
+            int seed = -1,
+            int reasoning_budget = -1) const {
         ProposerInput res;
         res.model = label;
         res.temperature = temperature;
@@ -131,28 +184,9 @@ public:
         cli.set_read_timeout(timeout_sec_, 0);
         cli.set_write_timeout(30, 0);
 
-        json messages = json::array();
-        if (!system_prompt.empty()) {
-            messages.push_back({ { "role", "system" }, { "content", system_prompt } });
-        }
-        messages.push_back({ { "role", "user" }, { "content", user_prompt } });
-
-        json body = {
-            { "messages", messages },
-            { "temperature", temperature },
-            { "top_p", top_p },
-            { "top_k", top_k },
-            { "presence_penalty", presence_penalty },
-            { "max_tokens", max_tokens },
-            { "cache_prompt", true },
-            { "stream", false }
-        };
-        if (seed >= 0) {
-            body["seed"] = seed;
-        }
-        if (!enable_thinking) {
-            body["chat_template_kwargs"] = { { "enable_thinking", false } };
-        }
+        const json body = build_chat_request_body(
+            system_prompt, user_prompt, temperature, top_p, top_k,
+            presence_penalty, max_tokens, enable_thinking, seed, reasoning_budget);
 
         const auto http_res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
         if (!http_res) {
@@ -206,6 +240,28 @@ public:
         return res;
     }
 
+    // Count tokens in visible text via POST /tokenize (returns -1 on failure).
+    int count_tokens(const std::string & text) const {
+        if (text.empty()) {
+            return 0;
+        }
+        httplib::Client cli(base_url_);
+        cli.set_connection_timeout(5, 0);
+        cli.set_read_timeout(30, 0);
+        cli.set_write_timeout(15, 0);
+
+        const json body = {
+            { "content", text },
+            { "add_special", false },
+            { "parse_special", false }
+        };
+        const auto http_res = cli.Post("/tokenize", body.dump(), "application/json");
+        if (!http_res || http_res->status != 200) {
+            return -1;
+        }
+        return parse_tokenize_count(http_res->body);
+    }
+
     // Run N branches with configurable concurrency.
     // On sparse MoEs with SYCL Graph replay, concurrency=1 preserves unbroken
     // single-token graphs (~68 t/s) and avoids multi-sequence expert-read bloat;
@@ -217,11 +273,14 @@ public:
             int samples,
             int concurrency,
             int max_tokens,
-            bool enable_thinking) const {
+            bool enable_thinking,
+            int reasoning_budget = -1,
+            int start_index = 0) const {
         std::vector<ProposerInput> results;
-        results.reserve(static_cast<size_t>(samples));
-        const int step = std::max(1, std::min(samples, concurrency));
-        for (int start = 0; start < samples; start += step) {
+        const int count = std::max(0, samples - start_index);
+        results.reserve(static_cast<size_t>(count));
+        const int step = std::max(1, std::min(std::max(1, count), concurrency));
+        for (int start = start_index; start < samples; start += step) {
             const int end = std::min(samples, start + step);
             if (end - start == 1) {
                 const int i = start;
@@ -230,18 +289,18 @@ public:
                 results.push_back(chat_complete(
                     label, system_prompt, user_prompt,
                     temp, profile.top_p, profile.top_k, profile.presence_penalty,
-                    max_tokens, enable_thinking, 1001 + i * 97));
+                    max_tokens, enable_thinking, 1001 + i * 97, reasoning_budget));
             } else {
                 std::vector<std::future<ProposerInput>> futures;
                 for (int i = start; i < end; ++i) {
                     const double temp = profile.temperatures[static_cast<size_t>(i) % profile.temperatures.size()];
                     const std::string label = "branch#" + std::to_string(i + 1) + "(T=" + std::to_string(temp).substr(0, 4) + ")";
                     const int seed = 1001 + i * 97;
-                    futures.push_back(std::async(std::launch::async, [this, label, &system_prompt, &user_prompt, temp, &profile, max_tokens, enable_thinking, seed]() {
+                    futures.push_back(std::async(std::launch::async, [this, label, &system_prompt, &user_prompt, temp, &profile, max_tokens, enable_thinking, seed, reasoning_budget]() {
                         return chat_complete(
                             label, system_prompt, user_prompt,
                             temp, profile.top_p, profile.top_k, profile.presence_penalty,
-                            max_tokens, enable_thinking, seed);
+                            max_tokens, enable_thinking, seed, reasoning_budget);
                     }));
                 }
                 for (auto & f : futures) {
