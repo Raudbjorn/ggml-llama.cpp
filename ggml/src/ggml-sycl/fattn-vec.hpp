@@ -9,15 +9,39 @@
 #include "ggml.h"
 #include "fattn-common.hpp"
 #include <cmath>
+#include <cstdlib>
 #include <float.h>
 
 namespace syclex = sycl::ext::oneapi::experimental;
 
-static int ggml_sycl_fattn_vec_get_nthreads_device(gpu_arch arch) {
+static int ggml_sycl_fattn_vec_get_nthreads_device(gpu_arch arch, int sparse_v_mode) {
+    // Reuse the 128-thread sparse kernels on Xe2 without duplicating them for 256 threads.
+    if (sparse_v_mode) {
+        return 128;
+    }
     // Xe2 (Battlemage, Lunar Lake) runs the flash-attention vec kernel best with a 256-thread work group.
     return (arch == gpu_arch::intel_gpu_bmg_g21 ||
             arch == gpu_arch::intel_gpu_bmg_g31 ||
             arch == gpu_arch::intel_gpu_lnl_m) ? 256 : 128;
+}
+
+static constexpr bool ggml_sycl_can_skip_v(int type_V, int64_t ncols) {
+    return ncols == 1 && (type_V == GGML_TYPE_TURBO2_0 || type_V == GGML_TYPE_TURBO3_0 || type_V == GGML_TYPE_TURBO4_0);
+}
+
+inline int ggml_sycl_turbo_sparse_v_mode() {
+    static const int mode = [] {
+        const char * raw = std::getenv("GGML_SYCL_TURBO_SPARSE_V");
+        if (!raw) {
+            return 0;
+        }
+        if (raw[0] >= '0' && raw[0] <= '3' && raw[1] == '\0') {
+            return raw[0] - '0';
+        }
+        GGML_LOG_WARN("ignoring invalid GGML_SYCL_TURBO_SPARSE_V (expected 0, 1, 2 or 3)\n");
+        return 0;
+    }();
+    return mode;
 }
 
 static constexpr unsigned turbo3_v_index(unsigned low, unsigned signs, int offset, int j) {
@@ -69,7 +93,7 @@ template <int D,
           bool q8_quants_first,
           bool use_logit_softcap,
           int warp_size,
-          int nthreads, bool turbo_v4 = false>  // D == head size
+          int nthreads, bool turbo_v4 = false, bool use_sparse_v = false>  // D == head size
 static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const char* __restrict__ K,
                         const char* __restrict__ V,
@@ -107,7 +131,8 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const int32_t nb31,
                         const int32_t nb32,
                         const int64_t nb33,
-                        const fattn_bias_indexed bias) {
+                        const fattn_bias_indexed bias,
+                        const float sparse_v_threshold) {
     GGML_UNUSED(bias);
 
 #ifdef SYCL_FLASH_ATTN
@@ -495,7 +520,14 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             const float KQ_max_scale = sycl::native::exp((float) (KQ_max[j] - KQ_max_new[j]));
             KQ_max[j] = KQ_max_new[j];
 
-            KQ_reg[j]            = sycl::native::exp((float) (KQ_reg[j] - KQ_max[j]));
+            KQ_reg[j] = sycl::native::exp((float) (KQ_reg[j] - KQ_max[j]));
+            if constexpr (use_sparse_v) {
+                static_assert(V_is_turbo && ncols == 1);
+                // Use the stored weight for the cutoff so the sum and V use the same positions.
+                if (float(v_type(KQ_reg[j])) <= sparse_v_threshold) {
+                    KQ_reg[j] = 0.0f;
+                }
+            }
             KQ_sum[j] = KQ_sum[j]*KQ_max_scale + KQ_reg[j];
             KQ[j*nthreads + tid] = KQ_reg[j];
 
@@ -521,6 +553,11 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             const int k = item_ct1.get_local_id(1) * warp_size + k0 +
                           (nthreads_V == warp_size ? 0 : item_ct1.get_local_id(2) / nthreads_V);
 
+            if constexpr (use_sparse_v) {
+                if (float(KQ[k]) == 0.0f) {
+                    continue;
+                }
+            }
 #ifdef GGML_SYCL_F16
             sycl::half2 KQ_k[ncols];
 #pragma unroll
@@ -746,7 +783,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                  item_ct1.get_group(1)] = make_float2(KQ_max[tid], KQ_sum[tid]);
     }
 #else
-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
+    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale, sparse_v_threshold,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               nb01, nb02, nb03,
@@ -781,7 +818,9 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
     // D=512 does not fit the default register file; it spills up to 343 bytes per thread, against at most 57 for D <= 256. This kernel is decode only, so thread occupancy is not the limit. It is 1.9x faster at every KV depth on Battlemage.
     constexpr bool use_large_grf = D >= 512;
 
-    const int nthreads = ggml_sycl_fattn_vec_get_nthreads_device(arch);
+    constexpr bool can_skip_v = ggml_sycl_can_skip_v(type_V, cols_per_block);
+    const int sparse_v_mode = can_skip_v ? ggml_sycl_turbo_sparse_v_mode() : 0;
+    const int nthreads = ggml_sycl_fattn_vec_get_nthreads_device(arch, sparse_v_mode);
     // 256 threads would overflow the 64 KB work-group local memory at D == 512, so keep 128 there.
     // if constexpr, not a runtime if: a runtime guard still instantiates the D == 512
     // 256-thread kernel, and its local memory request fails the whole module build.
@@ -799,34 +838,42 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
 
     constexpr int nthreads_hw = 128;
     constexpr int nwarps = nthreads_hw / warp_size;
+    auto launch_with_sparse_v = [&](auto turbo_v4_tag) {
+        constexpr bool tv4 = decltype(turbo_v4_tag)::value;
+        if constexpr (can_skip_v) {
+            if (sparse_v_mode != 0) {
+                const float threshold = sparse_v_mode == 1 ? 1e-6f :
+                    type_V == GGML_TYPE_TURBO2_0 ? 1e-2f : sparse_v_mode == 2 ? 1e-3f : 5e-3f;
+                return launch_fattn<D, cols_per_block, 1,
+                    flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                                       warp_size, nthreads_hw, tv4, true>, warp_size, false, use_large_grf>(
+                        ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, threshold);
+            }
+        }
+        return launch_fattn<D, cols_per_block, 1,
+            flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
+                               warp_size, nthreads_hw, tv4>, warp_size, false, use_large_grf>(
+                ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+    };
     if constexpr (type_V == GGML_TYPE_TURBO3_0 && cols_per_block == 1) {
         static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO3_V4", D >= 256 ? 1 : 0) == 1;
         if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
             if (ggml_sycl_fattn_profile_enabled()) {
-                fprintf(stderr, "GGML_SYCL_TURBO3_V4: head_dim=%d\n", D);
+                fprintf(stderr, "GGML_SYCL_TURBO3_V4: head_dim=%d sparse_v=%d\n", D, sparse_v_mode);
             }
-            return launch_fattn<D, cols_per_block, 1,
-                flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
-                                   warp_size, nthreads_hw, true>, warp_size, false, use_large_grf>(
-                    ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            return launch_with_sparse_v(std::true_type{});
         }
     }
     if constexpr (type_V == GGML_TYPE_TURBO4_0 && cols_per_block == 1) {
         static const bool packed = ggml_sycl_get_env("GGML_SYCL_TURBO4_V4", D >= 256 ? 1 : 0) == 1;
         if (packed && arch == gpu_arch::intel_gpu_acm_g10) {
             if (ggml_sycl_fattn_profile_enabled()) {
-                fprintf(stderr, "GGML_SYCL_TURBO4_V4: head_dim=%d\n", D);
+                fprintf(stderr, "GGML_SYCL_TURBO4_V4: head_dim=%d sparse_v=%d\n", D, sparse_v_mode);
             }
-            return launch_fattn<D, cols_per_block, 1,
-                flash_attn_ext_vec<D, cols_per_block, type_K, type_V, q8_quants_first, use_logit_softcap,
-                                   warp_size, nthreads_hw, true>, warp_size, false, use_large_grf>(
-                    ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+            return launch_with_sparse_v(std::true_type{});
         }
     }
-    launch_fattn<D, cols_per_block, 1,
-                 flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
-                                    q8_quants_first, use_logit_softcap, warp_size, nthreads_hw>, warp_size, false, use_large_grf>(
-        ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+    launch_with_sparse_v(std::false_type{});
 }
 
 template <int D, int type_K, int type_V, bool q8_quants_first>

@@ -693,6 +693,9 @@ if (GGML_SYCL AND NOT GGML_SYCL_SEPARATE_BUILD)
     add_test(NAME test-sycl-turbo-correctness COMMAND test-sycl-turbo-correctness)
     set_property(TEST test-sycl-turbo-correctness PROPERTY LABELS sycl)
     set_property(TEST test-sycl-turbo-correctness PROPERTY TIMEOUT 180)
+    # Distinct multipliers catch both K/V tag mistakes and selection of the wrong V setting.
+    set_property(TEST test-sycl-turbo-correctness PROPERTY ENVIRONMENT
+                 "GGML_SYCL_TURBO_NORM_ALPHA_V=0.5;GGML_SYCL_TURBO4_NORM_ALPHA_V=2")
     # GGML_SYCL_FA_LARGE_GRF: the pure parse and launch decision, no GPU needed.
     add_executable(test-sycl-fa-large-grf test-sycl-fa-large-grf.cpp)
     target_link_libraries(test-sycl-fa-large-grf PRIVATE ggml ggml-sycl)

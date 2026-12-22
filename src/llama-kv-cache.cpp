@@ -2109,9 +2109,10 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     ggml_tensor * result = ggml_set_rows(ctx, k, k_cur, k_idxs);
 
     // With zero-padding, all groups are always full 128-element WHT groups.
+    // op_params[0] = WHT group size, op_params[1] = KV side (0 = K, 1 = V).
     if (k_is_turbo) {
-        int32_t wht_group = 128;  // always 128 with padding
-        memcpy(result->op_params, &wht_group, sizeof(int32_t));
+        const int32_t params[2] = { 128, 0 };
+        memcpy(result->op_params, params, sizeof(params));
     }
 
     return result;
@@ -2157,10 +2158,11 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         }
 
         ggml_tensor * result = ggml_set_rows(ctx, v, v_cur, v_idxs);
-        // With zero-padding, all groups are always full 128-element WHT groups
+        // With zero-padding, all groups are always full 128-element WHT groups.
+        // op_params[0] = WHT group size, op_params[1] = KV side (0 = K, 1 = V).
         if (v_is_turbo) {
-            int32_t wht_group = 128;  // always 128 with padding
-            memcpy(result->op_params, &wht_group, sizeof(int32_t));
+            const int32_t params[2] = { 128, 1 };
+            memcpy(result->op_params, params, sizeof(params));
         }
         return result;
     }

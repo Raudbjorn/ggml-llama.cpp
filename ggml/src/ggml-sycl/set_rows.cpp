@@ -5,7 +5,38 @@
 #include "convert.hpp"
 #include "ggml-quants.h"
 
+#include <cmath>
+#include <cstdlib>
 #include <vector>
+
+static float ggml_sycl_parse_turbo_alpha(const char * env_name) {
+    const char * raw = std::getenv(env_name);
+    if (raw == nullptr || raw[0] == '\0') {
+        return 1.0f;
+    }
+    char * end = nullptr;
+    const float val = std::strtof(raw, &end);
+    if (end == raw || *end != '\0' || !std::isfinite(val) || val <= 0.0f || val >= 10.0f) {
+        GGML_LOG_WARN("ggml_sycl_set_rows: ignoring invalid %s='%s' (expected 0 < alpha < 10)\n", env_name, raw);
+        return 1.0f;
+    }
+    if (val != 1.0f) {
+        GGML_LOG_INFO("ggml_sycl_set_rows: %s=%.4f enabled for V-cache blocks\n", env_name, val);
+    }
+    return val;
+}
+
+static float ggml_sycl_turbo_v_norm_alpha(ggml_type type, const ggml_tensor * dst) {
+    if (dst->op_params[1] != 1) {
+        return 1.0f;
+    }
+    if (type == GGML_TYPE_TURBO4_0) {
+        static const float alpha4 = ggml_sycl_parse_turbo_alpha("GGML_SYCL_TURBO4_NORM_ALPHA_V");
+        return alpha4;
+    }
+    static const float alpha = ggml_sycl_parse_turbo_alpha("GGML_SYCL_TURBO_NORM_ALPHA_V");
+    return alpha;
+}
 
 namespace utils {
 template<typename T>
@@ -50,6 +81,7 @@ static void k_set_rows_turbo_generic(
         const int64_t ne00,
         const int64_t n_indices,
         const int64_t s1,
+        const float norm_alpha,
         const sycl::nd_item<1> &item_ct1,
         float *shared_mem) {
 
@@ -124,7 +156,7 @@ static void k_set_rows_turbo_generic(
     }
     item_ct1.barrier(sycl::access::fence_space::local_space);
     recon_norm = sycl::sqrt(warp_accum[0]);
-    const float corrected_norm = (recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm;
+    const float corrected_norm = ((recon_norm > 1e-10f) ? grp_norm / recon_norm : grp_norm) * norm_alpha;
 
     const int elem_in_block = j % QK;
     if (elem_in_block == 0) blk->norm = (sycl::half)corrected_norm;
@@ -151,6 +183,7 @@ static void set_rows_sycl_turbo(
         const int64_t s1,
         const int64_t s2,
         const int64_t s3,
+        const float norm_alpha,
         queue_ptr stream) {
 
     const int64_t n_groups_per_row = ne00 / 128;
@@ -169,7 +202,7 @@ static void set_rows_sycl_turbo(
         h.parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item_ct1) {
             k_set_rows_turbo_generic<idx_t, 128, block_t, QK, quantize_fn, nearest_centroid_fn, CENTROIDS>(
                 src0, src1, dst,
-                ne00, n_indices, s1,
+                ne00, n_indices, s1, norm_alpha,
                 item_ct1,
                 shared_mem.get_multi_ptr<sycl::access::decorated::no>().get()
             );
@@ -772,6 +805,7 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
                 nb01, nb02, nb03,
                 nb10, nb11, nb12,
                 nb1, nb2, nb3,
+                ggml_sycl_turbo_v_norm_alpha(GGML_TYPE_TURBO2_0, dst),
                 stream
             );
             break;
@@ -783,6 +817,7 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
                 nb01, nb02, nb03,
                 nb10, nb11, nb12,
                 nb1, nb2, nb3,
+                ggml_sycl_turbo_v_norm_alpha(GGML_TYPE_TURBO3_0, dst),
                 stream
             );
             break;
@@ -794,6 +829,7 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
                 nb01, nb02, nb03,
                 nb10, nb11, nb12,
                 nb1, nb2, nb3,
+                ggml_sycl_turbo_v_norm_alpha(GGML_TYPE_TURBO4_0, dst),
                 stream
             );
             break;
