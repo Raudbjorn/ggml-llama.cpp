@@ -519,8 +519,18 @@ def collect_toolchain(cmake_cache: dict[str, str]) -> dict[str, Any]:
     """Inventory compilers, bundled oneAPI SPIR-V pipeline, AOT ocloc, and build tools."""
     tools: dict[str, dict[str, Any]] = {}
 
-    cc = cmake_cache.get("CMAKE_C_COMPILER") or shutil.which("icx") or shutil.which("cc")
-    cxx = cmake_cache.get("CMAKE_CXX_COMPILER") or shutil.which("icpx") or shutil.which("c++")
+    def find_tool(cache_key: str, *defaults: str) -> str | None:
+        cached = cmake_cache.get(cache_key)
+        if cached and not cached.endswith("-NOTFOUND"):
+            return cached if os.path.isfile(cached) else shutil.which(os.path.basename(cached))
+        for name in defaults:
+            path = shutil.which(name)
+            if path:
+                return path
+        return None
+
+    cc = find_tool("CMAKE_C_COMPILER", "icx", "cc")
+    cxx = find_tool("CMAKE_CXX_COMPILER", "icpx", "c++")
 
     candidates: list[tuple[str, str | None, str]] = [
         ("c_compiler", cc, "--version"),
@@ -542,7 +552,7 @@ def collect_toolchain(cmake_cache: dict[str, str]) -> dict[str, Any]:
             if rel.is_file():
                 candidates.append((tool_name, str(rel), flag))
 
-    sys_llvm_spirv = cmake_cache.get("GGML_SYCL_LLVM_SPIRV") or shutil.which("llvm-spirv")
+    sys_llvm_spirv = find_tool("GGML_SYCL_LLVM_SPIRV", "llvm-spirv")
     if sys_llvm_spirv:
         candidates.append(("system_llvm_spirv", sys_llvm_spirv, "--version"))
 
@@ -1349,7 +1359,7 @@ def detect_build_run_drift(
         cfg_ver = str(snap_comp.get(ver_field) or "").strip()
         live_tool = tools.get(tool_key) if isinstance(tools.get(tool_key), dict) else {}
         live_ver = str(live_tool.get("version") or "").strip()
-        if cfg_ver and live_ver and cfg_ver not in live_ver:
+        if cfg_ver and live_ver and not re.search(rf"(?<![\d.]){re.escape(cfg_ver)}(?![\d.])", live_ver):
             drift.append({
                 "severity": "CRITICAL" if tool_key in critical_tools else "WARN",
                 "field": f"toolchain.{tool_key}.version",
@@ -1364,12 +1374,12 @@ def detect_build_run_drift(
         cfg_sha = str(snap_hashes.get(tool_key) or "").strip()
         live_tool = tools.get(tool_key) if isinstance(tools.get(tool_key), dict) else {}
         live_sha = str(live_tool.get("sha256") or "").strip()
-        if cfg_sha and live_sha and cfg_sha != live_sha:
+        if cfg_sha and cfg_sha != live_sha:
             drift.append({
-                "severity": "CRITICAL" if tool_key in critical_tools else "WARN",
+                "severity": "CRITICAL" if live_sha and tool_key in critical_tools else "WARN",
                 "field": f"toolchain.{tool_key}.sha256",
                 "configured": _short_hash(cfg_sha),
-                "live": _short_hash(live_sha),
+                "live": _short_hash(live_sha) if live_sha else "missing",
             })
 
     # 3. oneDNN header version at configure time vs run time

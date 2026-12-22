@@ -525,6 +525,35 @@ class CollectSbomTest(unittest.TestCase):
         self.assertEqual(env["LLAMA_ARG_LOG_VERBOSITY"], "1")
         self.assertEqual(probe["sycl_compiled_macros"], {"GGML_SYCL_F16": "yes"})
 
+    def test_toolchain_relocates_cached_compilers_and_bundled_spirv(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "compiler").mkdir()
+            for name in ("icx", "icpx", "compiler/llvm-spirv"):
+                (root / name).touch()
+            cache = {"CMAKE_C_COMPILER": str(root / "old/icx"), "CMAKE_CXX_COMPILER": str(root / "old/icpx")}
+            paths = {name: str(root / name) for name in ("icx", "icpx")}
+            with mock.patch.object(SBOM.shutil, "which", side_effect=paths.get), \
+                 mock.patch.object(SBOM, "_run_cmd", return_value={"stdout": "2026.2.0"}):
+                tools = SBOM.collect_toolchain(cache)["tools"]
+            self.assertEqual(tools["c_compiler"]["path"], paths["icx"])
+            self.assertEqual(tools["cxx_compiler"]["path"], paths["icpx"])
+            self.assertEqual(tools["oneapi_llvm_spirv"]["path"], str(root.resolve() / "compiler/llvm-spirv"))
+
+    def test_drift_matches_complete_versions_and_warns_on_missing_tools(self) -> None:
+        snap = {
+            "compilers": {"cxx_compiler_version": "2024.1"},
+            "tool_hashes": {"oneapi_llvm_spirv": "a" * 64, "ocloc": ""},
+        }
+        tools = {"cxx_compiler": {"version": "icpx 2024.10.0"}}
+        drift = SBOM.detect_build_run_drift({"cmake_snapshot": snap}, {"tools": tools}, {})
+        self.assertEqual([(d["field"], d["severity"], d["live"]) for d in drift], [
+            ("toolchain.cxx_compiler.version", "CRITICAL", "icpx 2024.10.0"),
+            ("toolchain.oneapi_llvm_spirv.sha256", "WARN", "missing"),
+        ])
+
     def test_detect_build_run_drift_and_markdown_warning(self) -> None:
         compile_sec = {
             "cmake_snapshot": {
