@@ -1123,24 +1123,23 @@ for commands, counters, failed comparisons, and untested configurations.
 
 ### Intel Arc (A770 / DG2) flash-attention KV cache
 
-For flash attention (`-fa on`) with a quantized KV cache on Arc A770, prefer **`q8_0`**
-(`--cache-type-k q8_0 --cache-type-v q8_0`) for contexts **`<= 32k`** and **`q4_0`**
-(`--cache-type-k q4_0 --cache-type-v q4_0`) when VRAM requires **`64k`** context
-(`docs/research/sycl/standard-sycl-upstream-ab-2026-07-11.md`,
-`docs/research/sycl/ornith-kld-vram-depth-ab-2026-12-21.md`,
-`docs/research/sycl/ornith-turbo-d256-prefill-ab-2026-12-22.md`). Both `GGML_SYCL_F16=ON`
-and `OFF` builds work; `F16=ON` gives faster prompt processing.
+For Ornith-1.5-35B-A3B (Q3K_EXPS_Q6K_SENS_v2) on a 16 GiB Arc A770 with
+`-fa on`, start with **`-ctk q8_0 -ctv q8_0`** through 32k context. Use
+**`-ctk q4_0 -ctv q4_0`** to fit 64k. For cold starts at either limit, use
+`-ncmoe 0 -b 512 -ub 256` and set `-np 1` for single-slot serving. At 32k,
+`-ncmoe 1 -b 2048 -ub 512` also left room for weight reordering. With
+`-ncmoe 0` and the larger batches a cold 32k launch ran out of memory.
+See the [cold-start measurements](../research/sycl/ornith-kld-vram-depth-ab-2026-12-21.md)
+and [standard KV tests](../research/sycl/standard-sycl-upstream-ab-2026-07-11.md).
+Both `GGML_SYCL_F16=ON` and `OFF` builds work. `F16=ON` gives faster prompt processing.
 
-TurboQuant KV cache types (`turbo2`/`turbo3`/`turbo4`) reach `q8_0`/`q4_0` prefill parity
-via oneDNN SDPA (`GGML_SYCL_DNNL=1`, `Q->ne[1] >= 32`, `K->ne[1] >= 512`, including
-Turbo-K at `D = 256`), and `GGML_SYCL_TURBO3_V4`/`TURBO4_V4` improve `D >= 256` single-query
-decode by up to +15% on ACM-G10. However, single-query VEC decode on Turbo KV remains
-dequant-compute-bound and substantially slower than standard quantized KV at depth
-(on Ornith-1.5-35B-A3B `D = 256` at `d = 16384..32768`, Turbo decode is 33-44% slower than
-`q8_0` and 28-42% slower than `q4_0`), so `q8_0` (`<= 32k`) and `q4_0` (`64k`) remain the
-recommended production defaults on Arc A770. Arc validation and optimization currently cover
-`-fa on` only; the non-FA graph handles block-quantized V via a dequant-before-transpose
-and inverse-WHT sequence, which remains unqualified for production use with turbo KV.
+oneDNN SDPA supports Turbo-K prefill at `D = 256`. The
+[Ornith report](../research/sycl/ornith-turbo-d256-prefill-ab-2026-12-22.md)
+separates the routing and quality checks from the provisional depth sweep.
+Only `GGML_SYCL_TURBO3_V4` was toggled in that decode comparison.
+`GGML_SYCL_TURBO4_V4` provides the analogous four-value unpack for Turbo4.
+The non-FA graph handles block-quantized V via dequantization before transpose
+and inverse WHT. Arc validation covers `-fa on` only.
 
 `ggml_sycl_get_best_fattn_kernel()` (`ggml/src/ggml-sycl/fattn.cpp`) picks the kernel in
 this order:
