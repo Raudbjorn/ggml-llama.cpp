@@ -32,6 +32,7 @@ struct PreparedProposer {
     std::string prompt_content;
     bool truncated = false;
     double temperature = 0.0;
+    int predicted_tokens = 0;
 };
 
 // Strip UTF-8 zero-width watermark / BOM codepoints:
@@ -319,6 +320,7 @@ inline std::vector<PreparedProposer> prepare_proposers(
         p.prompt_content = escape_proposer_delimiters(prompt_content);
         p.truncated = truncated;
         p.temperature = r.temperature;
+        p.predicted_tokens = r.predicted_tokens;
         out.push_back(std::move(p));
     }
     return out;
