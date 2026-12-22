@@ -455,6 +455,27 @@ extern "C" {
     //                  memory when the weights are mmap-backed. Capped at GGML_SCHED_MAX_PREFETCH_SLOTS.
     GGML_API void                 ggml_backend_sched_set_prefetch_experts_slots(ggml_backend_sched_t sched, int slots);
 
+    // Kinds of host-resident weights ggml_backend_sched_set_prefetch() stages (bitmask)
+    #define GGML_SCHED_PREFETCH_EXPERTS 1u // MUL_MAT_ID weights, whole tensor, when the ubatch routes at least 2*n_expert ids
+    #define GGML_SCHED_PREFETCH_DENSE   2u // any other host weight consumed by an op offloaded to the device (dense models
+                                           // on partial offload, e.g. --n-cpu-ffn or -ngl below the layer count; prefill only,
+                                           // since op offload needs a batch of GGML_OP_OFFLOAD_MIN_BATCH rows)
+
+    // General form of ggml_backend_sched_set_prefetch_experts_slots(): the same slots, lookahead and
+    // private stream, for the given kinds. Each split stages at most one weight (the largest that
+    // qualifies). slots < 2 or kinds == 0 disables.
+    // Staging cost = slots * largest staged tensor on the committed device, plus the same in pinned
+    // host memory when the weights are mmap-backed; none of it is part of the compute buffer.
+    GGML_API void                 ggml_backend_sched_set_prefetch(ggml_backend_sched_t sched, int slots, uint32_t kinds);
+
+    // Effective number of active (allocated) staging slots for the requested kinds bitmask.
+    // Returns 0 when prefetch is disabled, when none of the requested kinds are enabled, or when
+    // no staging backend/slots have been initialized (including when the backend declined private-
+    // stream creation). Because staging initializes lazily on the first qualifying compute, query
+    // after at least one compute (e.g. warmup) to observe runtime capping, OOM slot reduction, or
+    // backend fallbacks.
+    GGML_API int                  ggml_backend_sched_get_prefetch_slots(ggml_backend_sched_t sched, uint32_t kinds);
+
     // EXPERIMENTAL, default off. Computes the splits of CPU-device backends on a worker thread
     // owned by the scheduler, so that a following split on another backend that neither reads
     // what the CPU split writes nor writes what it uses is launched while the CPU split runs.

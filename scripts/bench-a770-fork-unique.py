@@ -56,7 +56,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-from bench_submission import DMESG_RE, parse_graph_profile_records as _parse_graph_profile_records
+import gpu_faults as gf
+from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
 from gpu_tenancy import DEFAULT_NODE, TenancyProbeError, describe_holders, probe_holders
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
@@ -117,6 +118,9 @@ def _effective_env(env_extra: dict[str, str]) -> dict[str, str]:
         "GGML_SYCL_DEBUG",
         "GGML_SYCL_MEMTRACE",
         "GGML_SYCL_MEMTRACE_STEP",
+        "GGML_SYCL_TURBO_SPARSE_V",
+        "GGML_SYCL_TURBO_NORM_ALPHA_V",
+        "GGML_SYCL_TURBO4_NORM_ALPHA_V",
         "GGML_SYCL_Q8_KV_QUANTS_FIRST",
         "LLAMA_ENABLE_INNERQ",
         "TURBO_LAYER_ADAPTIVE",
@@ -450,142 +454,14 @@ def check_sole_tenancy(node: str = DEFAULT_NODE, **probe_options: Any) -> None:
         raise SoleTenancyViolation(describe_holders(holders))
 
 
-def _journalctl_since(since: str) -> str:
-    """Convert dmesg relative --since shorthand (e.g. -1h, -30m) for journalctl."""
-    m = re.fullmatch(r"-(\d+)([smhd])", since.strip())
-    if not m:
-        return since
-    amount = int(m.group(1))
-    unit_map = {
-        "s": ("second", "seconds"),
-        "m": ("minute", "minutes"),
-        "h": ("hour", "hours"),
-        "d": ("day", "days"),
-    }
-    singular, plural = unit_map[m.group(2)]
-    return f"{amount} {singular if amount == 1 else plural} ago"
-
-
-_JOURNALCTL_UNAVAILABLE_RE = re.compile(
-    r"no journal files were found|"
-    r"not seeing messages from other users and the system|"
-    r"permission denied|"
-    r"insufficient permissions|"
-    r"access denied|"
-    r"failed to open|"
-    r"not running",
-    re.IGNORECASE,
-)
-
-
-def _journalctl_real_lines(stdout: str) -> list[str]:
-    """Return kernel log lines excluding blank lines and journalctl status headers."""
-    lines: list[str] = []
-    for raw in stdout.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("-- ") and line.endswith(" --"):
-            continue
-        lines.append(line)
-    return lines
-
-
-def _journalctl_is_usable(proc: Any, runner=subprocess.run) -> tuple[bool, str]:
-    """Verify journalctl -k actually has readable kernel log coverage.
-
-    journalctl can exit 0 with 'No journal files were found.' on stderr and
-    '-- No entries --' on stdout when no journal is accessible; accepting that
-    would silently skip kernel fault gating. Reject access diagnostics on stderr
-    and, when the requested time window has no log lines, require a current-boot
-    probe (`journalctl -k -b -n 1 --no-pager`) to return at least one real entry.
-    """
-    stderr = (proc.stderr or "").strip()
-    if stderr and _JOURNALCTL_UNAVAILABLE_RE.search(stderr):
-        return False, f"journalctl: {stderr}"
-    if _journalctl_real_lines(proc.stdout or ""):
-        return True, ""
-    try:
-        probe = runner(
-            ["journalctl", "-k", "-b", "-n", "1", "--no-pager"],
-            check=False, capture_output=True, text=True, timeout=30,
-        )
-    except Exception as exc:
-        return False, f"journalctl probe failed: {exc}"
-    probe_err = (probe.stderr or "").strip()
-    if probe.returncode != 0:
-        detail = probe_err or (probe.stdout or "").strip() or f"exited {probe.returncode}"
-        return False, f"journalctl probe: {detail}"
-    if probe_err and _JOURNALCTL_UNAVAILABLE_RE.search(probe_err):
-        return False, f"journalctl probe: {probe_err}"
-    if not _journalctl_real_lines(probe.stdout or ""):
-        return False, "journalctl: no readable kernel journal entries available"
-    return True, ""
-
-
-def capture_dmesg(
-    out_path: Path,
-    since: str = "-1h",
-    runner=subprocess.run,
-) -> int:
-    """Capture i915/xe reset, hang, timeout, or device-loss lines.
-
-    Tries dmesg, sudo -n dmesg, and journalctl -k in order, failing closed
-    (-1) if all three sources are unavailable or lack readable kernel log coverage.
-    """
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    commands = (
-        ["dmesg", "-T", "--since", since],
-        ["sudo", "-n", "dmesg", "-T", "--since", since],
-        ["journalctl", "-k", "--since", _journalctl_since(since), "--no-pager"],
-    )
-    proc = None
-    last_error = "unknown dmesg error"
-    for cmd in commands:
-        try:
-            proc = runner(
-                cmd,
-                check=False, capture_output=True, text=True, timeout=30,
-            )
-        except Exception as exc:
-            last_error = f"{cmd[0]}: {exc}"
-            proc = None
-            continue
-        if proc.returncode == 0:
-            if cmd[0] == "journalctl":
-                usable, reason = _journalctl_is_usable(proc, runner=runner)
-                if not usable:
-                    last_error = reason
-                    proc = None
-                    continue
-            break
-        err = (proc.stderr or proc.stdout or f"{cmd[0]} exited {proc.returncode}").strip()
-        last_error = f"{cmd[0]}: {err}"
-    if proc is None or proc.returncode != 0:
-        out_path.write_text(f"dmesg failed: {last_error}\n", encoding="utf-8")
-        return -1
-    matches = [
-        line for line in (proc.stdout or "").splitlines() if DMESG_RE.search(line)
-    ]
-    out_path.write_text(
-        "\n".join(matches) + ("\n" if matches else ""), encoding="utf-8"
-    )
+def _write_fault_snapshot(path: Path, snapshot: gf.LogSnapshot, pci_bdf: str | None) -> int | None:
+    """Keep the campaign's fault-only evidence files separate from the unfiltered window."""
+    if snapshot.error:
+        path.write_text(f"kernel log unavailable: {snapshot.error}\n", encoding="utf-8")
+        return None
+    matches = gf.extract_gpu_faults(snapshot.lines, pci_bdf=pci_bdf)
+    path.write_text("".join(line + "\n" for line in matches[-gf.MAX_FAULT_LINES:]), encoding="utf-8")
     return len(matches)
-
-
-def _new_dmesg_lines(before_path: Path, after_path: Path) -> list[str]:
-    """Lines in the after capture with no unmatched counterpart in the before capture.
-
-    The capture window is rolling, so a line that merely aged out of it is not a new fault.
-    """
-    unmatched_before = before_path.read_text(encoding="utf-8").splitlines()
-    new_lines: list[str] = []
-    for line in after_path.read_text(encoding="utf-8").splitlines():
-        if line in unmatched_before:
-            unmatched_before.remove(line)
-        else:
-            new_lines.append(line)
-    return new_lines
 
 
 def _t_critical_95(df: int) -> float:
@@ -947,6 +823,8 @@ def _build_commit_diagnostics(
 
 
 def _write_product_summary_md(summary: dict[str, Any], md_path: Path) -> None:
+    after_hits = summary["dmesg_after_hits"]
+    new_hits = summary["dmesg_new_count"]
     lines = [
         f"# Product campaign: {summary['model_name']}",
         "",
@@ -960,7 +838,9 @@ def _write_product_summary_md(summary: dict[str, Any], md_path: Path) -> None:
         f"- campaign valid: {summary['all_cells_valid']}",
         f"- invalid diagnostics: {summary['invalid_diagnostics'] or 'none'}",
         f"- candidate env log assertions: {_format_candidate_env_log_assertions(summary['candidate_env_log_assertions'])}",
-        f"- dmesg fault hits before={summary['dmesg_before_hits']} after={summary['dmesg_after_hits']} new={len(summary['dmesg_new_matches'])}",
+        f"- kernel GPU fault gate: {summary['kernel_gpu_fault_status']} ({summary['kernel_gpu_fault_backend']})",
+        (f"- fault hits before={summary['dmesg_before_hits']} after={after_hits if after_hits is not None else 'unknown'} "
+         f"new={new_hits if new_hits is not None else 'unknown'}"),
         "",
         "| depth | kv | metric | valid | baseline median tok/s | baseline mean | baseline stddev | baseline 95% CI | candidate median tok/s | candidate mean | candidate stddev | candidate 95% CI | paired median % | paired mean % | paired stddev | paired 95% CI | effective KV B/step | baseline effective GB/s | candidate effective GB/s | n |",
         "|---:|---|---|:-:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -1366,9 +1246,10 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
         print("unset copy-engine overrides for the A770 comparison", file=sys.stderr)
         return 2
     check_sole_tenancy()
-    before = out / "dmesg.before.txt"
-    if capture_dmesg(before) < 0:
-        print("cannot read kernel log", file=sys.stderr)
+    pci_bdf = gf.render_bdf(DEFAULT_NODE)
+    before = gf.snapshot_kernel_log()
+    if _write_fault_snapshot(out / "dmesg.before.txt", before, pci_bdf) is None:
+        print(f"cannot read kernel log: {before.error}", file=sys.stderr)
         return 1
     provenance = collect_product_provenance(bin_dir, bin_dir, common, None)
     for name in ("libllama-bench-impl.so", "libllama-common.so", "libllama.so", "libggml-base.so", "libggml-cpu.so"):
@@ -1422,12 +1303,16 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
                 if rep == 0 and ns.fit_target:
                     peaks = re.findall(r"\[SYCL-MEMTRACE\].*? peak +(\d+) MiB", sample["stderr"])
                     sample["sycl_tracked_peak_mib"] = max(map(int, peaks), default=None)
+                after = gf.snapshot_kernel_log(before=before)
+                _write_fault_snapshot(out / "dmesg.after.txt", after, pci_bdf)
+                report = gf.check_faults_since(before, after, pci_bdf=pci_bdf)
+                sample.update(report.metadata(), new_gpu_faults=report.saved_faults())
                 path = out / f"{tag}.json"
                 path.write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
-                after = out / "dmesg.after.txt"
-                if capture_dmesg(after) < 0 or _new_dmesg_lines(before, after):
-                    print(f"kernel fault log changed or unavailable after {tag}", file=sys.stderr)
+                if not report.is_clean:
+                    print(f"kernel fault gate after {tag}: {report.reason or report.status.value}", file=sys.stderr)
                     return 1
+                before = after
                 check_sole_tenancy()
                 rows = parse_bench(sample["stdout"])
                 row = _select_prompt_row(rows, prompt, gen)
@@ -1457,6 +1342,7 @@ def run_compare_campaign(ns: argparse.Namespace, bin_dir: Path, model: Path, dep
     summary = {
         "experiment": ns.experiment,
         "discarded_diagnostic_rep": 0,
+        **report.metadata(),
         "provenance": {
             "repository_commit": head,
             "driver": driver,
@@ -1550,9 +1436,11 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
         (out_dir / "sole-tenancy-violation.txt").write_text("\n".join(exc.holder_lines) + "\n", encoding="utf-8")
         return SOLE_TENANCY_EXIT
 
-    dmesg_before_n = capture_dmesg(dmesg_before_path)
-    if dmesg_before_n < 0:
-        print("unable to capture pre-run dmesg; campaign is not gateable", file=sys.stderr)
+    pci_bdf = gf.render_bdf(DEFAULT_NODE)
+    before = gf.snapshot_kernel_log()
+    dmesg_before_n = _write_fault_snapshot(dmesg_before_path, before, pci_bdf)
+    if dmesg_before_n is None:
+        print(f"cannot read pre-run kernel log: {before.error}", file=sys.stderr)
         return 1
     provenance = collect_product_provenance(
         bin_dir, candidate_bin_dir, baseline_env, candidate_env, model_path=model
@@ -1587,7 +1475,9 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
         (out_dir / "sole-tenancy-violation.txt").write_text("\n".join(exc.holder_lines) + "\n", encoding="utf-8")
         return SOLE_TENANCY_EXIT
 
-    dmesg_after_n = capture_dmesg(dmesg_after_path)
+    after = gf.snapshot_kernel_log(before=before)
+    dmesg_after_n = _write_fault_snapshot(dmesg_after_path, after, pci_bdf)
+    report = gf.check_faults_since(before, after, pci_bdf=pci_bdf)
     expected_pairs = repetitions - 1
     invalid_cell_ids: list[int] = []
     invalid_diagnostics: list[str] = []
@@ -1619,13 +1509,10 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
             if not assertion["valid"]:
                 invalid_diagnostics.append(f"candidate env log mismatch for {key}: {assertion}")
 
-    dmesg_new_matches: list[str] = []
-    if dmesg_after_n < 0:
-        invalid_diagnostics.append("unable to capture post-run dmesg")
-    else:
-        dmesg_new_matches = _new_dmesg_lines(dmesg_before_path, dmesg_after_path)
-        if dmesg_new_matches:
-            invalid_diagnostics.append(f"{len(dmesg_new_matches)} new i915/xe fault line(s) after campaign")
+    if report.status == gf.FaultStatus.UNKNOWN:
+        invalid_diagnostics.append(f"kernel fault gate unavailable: {report.reason}")
+    if report.faults:
+        invalid_diagnostics.append(f"{len(report.faults)} new i915/xe fault line(s) after campaign")
 
     build_commit_diagnostics = _build_commit_diagnostics(
         cells,
@@ -1638,8 +1525,7 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
         not invalid_cell_ids
         and env_logs_valid
         and not build_commit_diagnostics
-        and not dmesg_new_matches
-        and dmesg_after_n >= 0
+        and report.is_clean
     )
     summary = {
         "model_name": model.name, "model_path": str(model), "bin_dir": str(bin_dir),
@@ -1652,7 +1538,9 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
         "provenance": provenance,
         "dmesg_before_hits": dmesg_before_n, "dmesg_after_hits": dmesg_after_n,
         "dmesg_before_path": str(dmesg_before_path), "dmesg_after_path": str(dmesg_after_path),
-        "dmesg_new_matches": dmesg_new_matches,
+        **report.metadata(),
+        "dmesg_new_count": None if report.status == gf.FaultStatus.UNKNOWN else len(report.faults),
+        "dmesg_new_matches": report.saved_faults(),
         "depths": list(depths), "kv_types": [list(kv) for kv in kv_types],
         "repetitions": repetitions, "expected_retained_per_arm": expected_pairs,
         "all_cells_valid": all_valid, "invalid_cell_ids": invalid_cell_ids,

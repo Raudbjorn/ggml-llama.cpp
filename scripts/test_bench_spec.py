@@ -25,6 +25,7 @@ if SPEC is None or SPEC.loader is None:
 BENCH_SPEC = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = BENCH_SPEC
 SPEC.loader.exec_module(BENCH_SPEC)
+gf = BENCH_SPEC.gf
 
 
 class BenchSpecEvidenceTests(unittest.TestCase):
@@ -119,10 +120,14 @@ class BenchSpecEvidenceTests(unittest.TestCase):
             path = BENCH_SPEC.curve_path(arm["name"])
             for launch, faults, valid in cases:
                 path.write_text("stale evidence", encoding="utf-8")
-                with mock.patch.multiple(BENCH_SPEC, run_arm=mock.Mock(return_value=launch),
-                                         dmesg_lines=mock.Mock(return_value=["boot"]),
-                                         new_gpu_faults=mock.Mock(return_value=faults)):
+                before = gf.LogSnapshot("dmesg", ("boot",))
+                after = gf.LogSnapshot("dmesg", ("boot", *faults) if faults is not None else ("wrapped",))
+                with mock.patch.object(BENCH_SPEC, "run_arm", return_value=launch), \
+                        mock.patch.object(gf, "render_bdf", return_value=None), \
+                        mock.patch.object(gf, "snapshot_kernel_log", side_effect=[before, after]):
                     result = BENCH_SPEC.run_arm_curve(arm, [{"id": "p"}])
+                expected_status = "unknown" if faults is None else "fault" if faults else "clean"
+                self.assertEqual(result["kernel_gpu_fault_status"], expected_status)
                 self.assertEqual(result["error"] is None, valid)
                 self.assertEqual(path.exists(), valid)
                 if valid:
@@ -184,8 +189,9 @@ class BenchSpecEvidenceTests(unittest.TestCase):
                                     start_server=mock.Mock(), stop_server=mock.Mock(),
                                     wait_health=mock.Mock(return_value=True),
                                     apply_chat_template=mock.Mock(side_effect=lambda messages: messages[0]["content"]),
-                                    scan_log=mock.Mock(return_value={}),
-                                    dmesg_lines=mock.Mock(return_value=["boot"])), \
+                                    scan_log=mock.Mock(return_value={})), \
+                mock.patch.object(gf, "render_bdf", return_value=None), \
+                mock.patch.object(gf, "snapshot_kernel_log", return_value=gf.LogSnapshot("dmesg", ("boot",))), \
                 mock.patch.object(BENCH_SPEC, "post_completion", return_value=response) as post, \
                 mock.patch.object(BENCH_SPEC.time, "sleep"):
             result = BENCH_SPEC.run_arm_curve(arm, prompts)
@@ -747,8 +753,50 @@ if sys.argv[1] == "start":
             with mock.patch.object(BENCH_SPEC, "LAUNCHES", 2), \
                     mock.patch.object(BENCH_SPEC, "resolved_libraries", return_value={}), \
                     mock.patch.object(BENCH_SPEC, "render_driver", return_value=driver), \
-                    mock.patch.object(BENCH_SPEC, "dmesg_lines", side_effect=AssertionError("ran past the driver check")):
+                    mock.patch.object(gf, "snapshot_kernel_log", side_effect=AssertionError("ran past the driver check")):
                 self.assertEqual(BENCH_SPEC.run_ab(arms, []), BENCH_SPEC.EXIT_USAGE, driver)
+
+    def test_run_ab_rejects_unreadable_baseline_before_launch(self) -> None:
+        arms = [{"name": name, "server_bin": f"/nonexistent/{name}/llama-server"} for name in ("a", "b")]
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.multiple(BENCH_SPEC, LAUNCHES=2, RESULTS=Path(root), OUT_TAG="",
+                                    resolved_libraries=mock.Mock(return_value={}),
+                                    render_driver=mock.Mock(return_value="xe"),
+                                    gpu_holders=mock.Mock(side_effect=AssertionError("ran past the baseline"))), \
+                mock.patch.object(gf, "render_bdf", return_value=None), \
+                mock.patch.object(gf, "snapshot_kernel_log",
+                                  return_value=gf.LogSnapshot("unavailable", error="unreadable_log")):
+            self.assertEqual(BENCH_SPEC.run_ab(arms, []), 1)
+            summary = json.loads((Path(root) / "summary_ab.json").read_text())
+            self.assertEqual(summary["kernel_gpu_fault_status"], "unknown")
+            self.assertIsNone(summary["dmesg_new_gpu_faults"])
+
+    def test_fault_artifacts_exclude_unrelated_logs_and_bound_evidence(self) -> None:
+        before = gf.LogSnapshot("dmesg", ("private baseline",))
+        faults = ("xe reset",) * (gf.MAX_FAULT_LINES + 1)
+        after = gf.LogSnapshot("dmesg", (*before.lines, "private endpoint", *faults))
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(gf, "render_bdf", return_value=None), \
+                mock.patch.object(gf, "snapshot_kernel_log", side_effect=[before, after]) as capture:
+            log = Path(root) / "arm.log"
+            report = BENCH_SPEC.finish_fault_window(BENCH_SPEC.start_fault_window(log), log)
+            capture.assert_called_with(before=before)
+            self.assertEqual(report.faults, faults)
+            self.assertNotIn("private", log.with_suffix(".dmesg-before.txt").read_text())
+            text = log.with_suffix(".dmesg-after.txt").read_text()
+            self.assertNotIn("private", text)
+            self.assertEqual(len(json.loads(text)["faults"]), gf.MAX_FAULT_LINES)
+
+    def test_unknown_fault_artifact_keeps_partial_matches_separate(self) -> None:
+        before = gf.LogSnapshot("dmesg", ("old context",))
+        after = gf.LogSnapshot("dmesg", ("new context", "xe reset"))
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(gf, "render_bdf", return_value=None), \
+                mock.patch.object(gf, "snapshot_kernel_log", return_value=after):
+            log = Path(root) / "arm.log"
+            BENCH_SPEC.finish_fault_window(before, log)
+            saved = json.loads(log.with_suffix(".dmesg-after.txt").read_text())
+            self.assertEqual(saved["kernel_gpu_fault_status"], "unknown")
+            self.assertIsNone(saved["faults"])
+            self.assertEqual(saved["kernel_gpu_fault_observed_lines"], ["xe reset"])
 
     def test_launch_order_is_balanced_only_for_an_even_count(self) -> None:
         self.assertEqual(BENCH_SPEC.launch_order(4), [(0, 1), (1, 0), (0, 1), (1, 0)])

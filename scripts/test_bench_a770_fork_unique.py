@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +21,7 @@ HARNESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(HARNESS)
 
 import bench_submission
+import gpu_faults as gf
 
 GRAPH_LOG = (
     "GGML_SYCL_GRAPH_PROFILE: graph_calls=2 replay_calls=7 gen_rerecords=0 direct_calls=1 "
@@ -227,8 +227,8 @@ class ProductCampaignTests(unittest.TestCase):
     def test_gpu_fault_gate_handles_both_driver_orders(self) -> None:
         for line in ("Fence expiration time out i915-0000:03:00.0", "xe: Timedout job",
                      "xe: page fault", "fault response: unsuccessful (xe)", "i915 hung"):
-            self.assertRegex(line, HARNESS.DMESG_RE)
-        self.assertNotRegex("fixed a page fault", HARNESS.DMESG_RE)
+            self.assertTrue(gf.is_gpu_fault(line), line)
+        self.assertFalse(gf.is_gpu_fault("fixed a page fault"))
 
     def test_compare_rotates_fa_and_rejects_incomplete_campaigns(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -239,11 +239,17 @@ class ProductCampaignTests(unittest.TestCase):
             provenance = {"repository_commit": {"returncode": 0, "stdout": "a" * 40},
                           "sycl_ls": {"returncode": 0, "stdout": "Intel Arc A770"}}
 
-            def dmesg(path):
-                # "aged": a pre-existing fault line leaves the rolling window mid-campaign.
-                path.write_text("xe: Timedout job" if failure == "fault" and calls else
-                                "xe: Timedout job" if failure == "aged" and not calls else "")
-                return 0
+            def snapshot(*, before=None):
+                if failure == "aged":
+                    # Each adjacent pair overlaps, but the startup record ages out by launch two.
+                    n = len(calls)
+                    first = f"context {n - 1}" if n else "xe: Timedout job"
+                    return gf.LogSnapshot("dmesg", (first, f"context {n}"))
+                if failure == "fault" and before is not None:
+                    return gf.LogSnapshot("dmesg", ("context", "xe: Timedout job"))
+                if failure == "wrapped" and before is not None:
+                    return gf.LogSnapshot("dmesg", ("no overlap",))
+                return gf.LogSnapshot("dmesg", ("context",))
 
             def simulate(argv, env, timeout_s):
                 parallel = int(env.get("GGML_SYCL_MKL_FA_PARALLEL", "0"))
@@ -276,7 +282,7 @@ class ProductCampaignTests(unittest.TestCase):
                 ok = not (failure == "nonzero" and len(calls) == 6)
                 return dict(ok=ok, returncode=0 if ok else 1, stdout=json.dumps([row]), stderr=log if "-v" in argv else "")
 
-            for failure in ("none", "fit", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault", "aged"):
+            for failure in ("none", "fit", "unavailable", "nonzero", "prefix", "placement", "revision", "skipped", "fault", "aged", "wrapped"):
                 out = root / failure
                 argv = [str(SCRIPT_PATH), "--campaign", "compare", "--experiment", "fa", "--bin-dir", td,
                         "--model", str(root / "model.gguf"), "--out-dir", str(out), "--depths", "8192"]
@@ -289,7 +295,8 @@ class ProductCampaignTests(unittest.TestCase):
                      mock.patch.dict(HARNESS.os.environ, environ, clear=True), \
                      mock.patch.object(HARNESS, "check_sole_tenancy"), \
                      mock.patch.object(HARNESS, "_capture_command", return_value={"stdout": "/drivers/xe"}), \
-                     mock.patch.object(HARNESS, "capture_dmesg", side_effect=dmesg), \
+                     mock.patch.object(gf, "render_bdf", return_value=None), \
+                     mock.patch.object(gf, "snapshot_kernel_log", side_effect=snapshot), \
                      mock.patch.object(HARNESS, "collect_product_provenance", return_value=provenance), \
                      mock.patch.object(HARNESS, "run", side_effect=simulate):
                     rc = HARNESS.main()
@@ -301,13 +308,18 @@ class ProductCampaignTests(unittest.TestCase):
                             self.assertEqual(diag["sycl_tracked_peak_mib"], 456)
                         self.assertEqual(calls[:6], ["serial", "parallel", "tile", "parallel", "tile", "serial"])
                         self.assertEqual(len(calls), 21)
-                        cell = json.loads(summary.read_text())["cells"][0]
+                        result = json.loads(summary.read_text())
+                        self.assertEqual(result["kernel_gpu_fault_status"], "clean")
+                        cell = result["cells"][0]
                         self.assertEqual(cell["paired"]["parallel"]["n"], 6)
                         self.assertAlmostEqual(cell["paired"]["parallel"]["pct_mean"], 10)
                         self.assertEqual(cell["tokens_per_second"]["serial"], [100] * 6)
                     else:
                         self.assertEqual(rc, 1)
                         self.assertFalse(summary.exists())
+                        if failure in ("fault", "wrapped"):
+                            sample = json.loads((out / "d8192-serial-rep0.json").read_text())
+                            self.assertEqual(sample["kernel_gpu_fault_status"], "fault" if failure == "fault" else "unknown")
 
     def test_compare_requires_profile_evidence(self) -> None:
         decode = ("GGML_SYCL_FA_ROUTE: route=VEC phase=decode q_tokens=1 head_dim=128 gqa=4 "
@@ -405,6 +417,9 @@ class ProductCampaignTests(unittest.TestCase):
             "GGML_SYCL_FA_Q8_GQA_TILE",
             "GGML_SYCL_FA_Q8_GQA_DIRECT",
             "GGML_SYCL_FA_PROFILE",
+            "GGML_SYCL_TURBO_SPARSE_V",
+            "GGML_SYCL_TURBO_NORM_ALPHA_V",
+            "GGML_SYCL_TURBO4_NORM_ALPHA_V",
             "GGML_SYCL_Q8_KV_QUANTS_FIRST",
             "LLAMA_ENABLE_INNERQ",
             "TURBO_LAYER_ADAPTIVE",
@@ -1064,14 +1079,10 @@ class ProductCampaignTests(unittest.TestCase):
                 result["stderr"] = f"TEST_ARM: {env_extra['TEST_ARM']}\n"
                 return result
 
-            def clean_dmesg(path, *args, **kwargs):
-                del args, kwargs
-                path.write_text("", encoding="utf-8")
-                return 0
-
             with mock.patch.object(HARNESS, "check_sole_tenancy"), \
                  mock.patch.object(HARNESS, "run", side_effect=fake_run), \
-                 mock.patch.object(HARNESS, "capture_dmesg", side_effect=clean_dmesg), \
+                 mock.patch.object(gf, "render_bdf", return_value=None), \
+                 mock.patch.object(gf, "snapshot_kernel_log", return_value=gf.LogSnapshot("dmesg", ("context",))), \
                  mock.patch.object(HARNESS, "collect_product_provenance", return_value={}):
                 rc = HARNESS.run_product_campaign_main(ns)
 
@@ -1090,177 +1101,64 @@ class ProductCampaignTests(unittest.TestCase):
                 summary["candidate_env_log_assertions"]["TEST_ARM"]["valid"]
             )
 
-    def test_new_i915_dmesg_fault_invalidates_campaign(self) -> None:
+    def test_product_fault_gate(self) -> None:
+        # Reader fallback is covered in test_gpu_faults.py. Exercise the real window
+        # comparison here, including a reset re-emitted after its first copy aged out.
+        fault = "[now] i915 GPU HANG detected"
+        before = gf.LogSnapshot("dmesg", (fault, "private context"))
+        denied = gf.LogSnapshot("unavailable", error="unreadable_log")
+        for expected, after in (
+            ("fault", gf.LogSnapshot("dmesg", ("private context", fault))),
+            ("unknown", gf.LogSnapshot("dmesg", ("no overlap",))),
+            ("unknown", denied),
+        ):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "llama-bench").touch(mode=0o755)
+                model = root / "model.gguf"
+                model.write_bytes(b"gguf")
+                out = root / "output"
+                ns = self.make_namespace(root, model, out)
+                provenance = {"repository_commit": {"returncode": 0, "stdout": "a" * 40}}
+                with mock.patch.object(HARNESS, "check_sole_tenancy"), \
+                     mock.patch.object(HARNESS, "run", return_value=bench_result(100.0, 20.0, "aaaaaaaaa")), \
+                     mock.patch.object(gf, "render_bdf", return_value=None), \
+                     mock.patch.object(gf, "snapshot_kernel_log", side_effect=[before, after]) as reader, \
+                     mock.patch.object(HARNESS, "collect_product_provenance", return_value=provenance):
+                    self.assertEqual(HARNESS.run_product_campaign_main(ns), 1)
+
+                reader.assert_called_with(before=before)
+                summary = json.loads((out / "product.json").read_text())
+                self.assertFalse(summary["all_cells_valid"])
+                self.assertEqual(summary["invalid_cell_ids"], [])
+                self.assertEqual(summary["kernel_gpu_fault_status"], expected)
+                self.assertEqual((out / "dmesg.before.txt").read_text(), fault + "\n")
+                self.assertNotIn("private context", (out / "dmesg.after.txt").read_text())
+                if expected == "fault":
+                    self.assertEqual(summary["dmesg_new_matches"], [fault])
+                else:
+                    self.assertIsNone(summary["dmesg_new_matches"])
+                    self.assertIsNone(summary["dmesg_new_count"])
+                    self.assertTrue(summary["kernel_gpu_fault_reason"])
+                    self.assertIn("new=unknown", (out / "product.md").read_text())
+
+    def test_unreadable_baseline_prevents_product_launches(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            bench = bin_dir / "llama-bench"
-            bench.write_text("#!/bin/sh\n", encoding="utf-8")
-            bench.chmod(0o755)
+            (root / "llama-bench").touch(mode=0o755)
             model = root / "model.gguf"
             model.write_bytes(b"gguf")
-            out_dir = root / "output"
-            ns = self.make_namespace(bin_dir, model, out_dir)
-            ns.repetitions = 3
-            captures = 0
-
-            def capture(path, *args, **kwargs):
-                nonlocal captures
-                del args, kwargs
-                captures += 1
-                line = (
-                    "[now] i915 GPU HANG detected\n" if captures == 2 else ""
-                )
-                path.write_text(line, encoding="utf-8")
-                return 1 if line else 0
-
+            out = root / "output"
+            denied = gf.LogSnapshot("unavailable", error="unreadable_log")
             with mock.patch.object(HARNESS, "check_sole_tenancy"), \
-                 mock.patch.object(HARNESS, "run", return_value=bench_result(100.0, 20.0, "aaaaaaaaa")), \
-                 mock.patch.object(HARNESS, "capture_dmesg", side_effect=capture), \
-                 mock.patch.object(
-                     HARNESS,
-                     "collect_product_provenance",
-                     return_value={
-                         "repository_commit": {
-                             "returncode": 0,
-                             "stdout": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-                         }
-                     },
-                 ):
-                rc = HARNESS.run_product_campaign_main(ns)
-
-            self.assertEqual(rc, 1)
-            summary = json.loads((out_dir / "product.json").read_text())
-            self.assertFalse(summary["all_cells_valid"])
-            self.assertEqual(
-                summary["dmesg_new_matches"], ["[now] i915 GPU HANG detected"]
-            )
-
-    def test_capture_dmesg_falls_back_to_journalctl_k(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_path = Path(td) / "dmesg.txt"
-            seen_cmds: list[list[str]] = []
-
-            def fake_runner(cmd, **kwargs):
-                del kwargs
-                seen_cmds.append(list(cmd))
-                if cmd[0] in ("dmesg", "sudo"):
-                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
-                return subprocess.CompletedProcess(
-                    cmd,
-                    0,
-                    "Dec 20 12:00:00 host kernel: xe 0000:03:00.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs\n",
-                    "",
-                )
-
-            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
-            self.assertEqual(count, 1)
-            self.assertEqual(
-                seen_cmds,
-                [
-                    ["dmesg", "-T", "--since", "-1h"],
-                    ["sudo", "-n", "dmesg", "-T", "--since", "-1h"],
-                    ["journalctl", "-k", "--since", "1 hour ago", "--no-pager"],
-                ],
-            )
-            self.assertIn("Engine reset: engine_class=bcs", out_path.read_text(encoding="utf-8"))
-
-    def test_capture_dmesg_falls_back_when_sudo_missing(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_path = Path(td) / "dmesg.txt"
-
-            def fake_runner(cmd, **kwargs):
-                del kwargs
-                if cmd[0] == "dmesg":
-                    return subprocess.CompletedProcess(cmd, 1, "", "dmesg: read kernel buffer failed")
-                if cmd[0] == "sudo":
-                    raise FileNotFoundError("sudo")
-                return subprocess.CompletedProcess(cmd, 0, "Dec 20 12:00:00 host kernel: normal log\n", "")
-
-            count = HARNESS.capture_dmesg(out_path, since="-30m", runner=fake_runner)
-            self.assertEqual(count, 0)
-            self.assertEqual(out_path.read_text(encoding="utf-8"), "")
-
-    def test_capture_dmesg_all_sources_fail_closed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_path = Path(td) / "dmesg.txt"
-
-            def fake_runner(cmd, **kwargs):
-                del kwargs
-                return subprocess.CompletedProcess(cmd, 1, "", f"{cmd[0]} denied")
-
-            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
-            self.assertEqual(count, -1)
-            self.assertIn("journalctl denied", out_path.read_text(encoding="utf-8"))
-
-    def test_capture_dmesg_rejects_missing_journal_files_on_zero_exit(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_path = Path(td) / "dmesg.txt"
-
-            def fake_runner(cmd, **kwargs):
-                del kwargs
-                if cmd[0] in ("dmesg", "sudo"):
-                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
-                return subprocess.CompletedProcess(
-                    cmd, 0, "-- No entries --\n", "No journal files were found.\n"
-                )
-
-            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
-            self.assertEqual(count, -1)
-            self.assertIn("No journal files were found.", out_path.read_text(encoding="utf-8"))
-
-    def test_capture_dmesg_rejects_unprivileged_journal_hint(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_path = Path(td) / "dmesg.txt"
-
-            def fake_runner(cmd, **kwargs):
-                del kwargs
-                if cmd[0] in ("dmesg", "sudo"):
-                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
-                return subprocess.CompletedProcess(
-                    cmd,
-                    0,
-                    "Dec 20 12:00:00 host kernel: user-only line\n",
-                    "Hint: You are currently not seeing messages from other users and the system.\n",
-                )
-
-            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner)
-            self.assertEqual(count, -1)
-            self.assertIn("not seeing messages", out_path.read_text(encoding="utf-8"))
-
-    def test_capture_dmesg_probes_boot_journal_when_window_is_empty(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            out_path = Path(td) / "dmesg.txt"
-            seen_cmds: list[list[str]] = []
-
-            def fake_runner_no_boot_entries(cmd, **kwargs):
-                del kwargs
-                seen_cmds.append(list(cmd))
-                if cmd[0] in ("dmesg", "sudo"):
-                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
-                return subprocess.CompletedProcess(cmd, 0, "-- No entries --\n", "")
-
-            count = HARNESS.capture_dmesg(out_path, since="-1h", runner=fake_runner_no_boot_entries)
-            self.assertEqual(count, -1)
-            self.assertIn(["journalctl", "-k", "-b", "-n", "1", "--no-pager"], seen_cmds)
-            self.assertIn("no readable kernel journal entries", out_path.read_text(encoding="utf-8"))
-
-            def fake_runner_quiet_window_with_boot_coverage(cmd, **kwargs):
-                del kwargs
-                if cmd[0] in ("dmesg", "sudo"):
-                    return subprocess.CompletedProcess(cmd, 1, "", "Operation not permitted")
-                if "-b" in cmd:
-                    return subprocess.CompletedProcess(
-                        cmd, 0, "Dec 20 01:00:00 host kernel: Linux version 7.3\n", ""
-                    )
-                return subprocess.CompletedProcess(cmd, 0, "-- No entries --\n", "")
-
-            count_ok = HARNESS.capture_dmesg(
-                out_path, since="-1h", runner=fake_runner_quiet_window_with_boot_coverage
-            )
-            self.assertEqual(count_ok, 0)
-            self.assertEqual(out_path.read_text(encoding="utf-8"), "")
+                 mock.patch.object(gf, "render_bdf", return_value=None), \
+                 mock.patch.object(gf, "snapshot_kernel_log", return_value=denied), \
+                 mock.patch.object(HARNESS, "collect_product_provenance") as provenance, \
+                 mock.patch.object(HARNESS, "run") as run:
+                self.assertEqual(HARNESS.run_product_campaign_main(self.make_namespace(root, model, out)), 1)
+            provenance.assert_not_called()
+            run.assert_not_called()
+            self.assertIn("unreadable_log", (out / "dmesg.before.txt").read_text())
 
     def test_collect_product_provenance_records_sha256_driver_and_model_identity(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -358,9 +358,8 @@ def run_arm(bench, args, prompts: list[dict], enabled: bool, command: list[str])
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, cancel)
         result["preflight"] = preflight(bench, result["preflight_observations"], lambda: result["cancelled"])
-        before = bench.dmesg_lines()
-        log.with_suffix(".dmesg-before.txt").write_text("\n".join(before) if before is not None else "UNAVAILABLE")
-        require(before is not None, "kernel log unavailable")
+        before = bench.start_fault_window(log)
+        require(not before.error, f"kernel log unavailable: {before.error}")
         started = time.monotonic()
         proc = start_server(bench, command, env, server_log)
         result["pid"] = proc.pid
@@ -432,10 +431,10 @@ def run_arm(bench, args, prompts: list[dict], enabled: bool, command: list[str])
             result["cancelled"] |= isinstance(error, (SystemExit, KeyboardInterrupt))
         finally:
             try:
-                after = bench.dmesg_lines()
-                log.with_suffix(".dmesg-after.txt").write_text("\n".join(after) if after is not None else "UNAVAILABLE")
-                result["new_gpu_faults"] = bench.new_gpu_faults(before, after)
-                require(result["new_gpu_faults"] == [], "new GPU faults or unreadable kernel delta")
+                report = bench.finish_fault_window(before, log)
+                result.update(report.metadata())
+                result["new_gpu_faults"] = report.saved_faults()
+                require(report.is_clean, "new GPU faults or unreadable kernel delta")
                 result["postflight"] = preflight(bench, result["postflight_observations"],
                                                  lambda: result["cancelled"] or bool(result.get("error")))
             except Exception as error:

@@ -315,6 +315,17 @@ function(llama_sbom_json_escape out_var raw_val_var)
     set(${out_var} "${_val}" PARENT_SCOPE)
 endfunction()
 
+function(llama_sbom_file_sha256 out_var raw_path)
+    set(_sha "")
+    if (raw_path AND EXISTS "${raw_path}" AND NOT IS_DIRECTORY "${raw_path}")
+        get_filename_component(_rp "${raw_path}" REALPATH)
+        if (EXISTS "${_rp}" AND NOT IS_DIRECTORY "${_rp}")
+            file(SHA256 "${_rp}" _sha)
+        endif()
+    endif()
+    set(${out_var} "${_sha}" PARENT_SCOPE)
+endfunction()
+
 string(TIMESTAMP LLAMA_SBOM_CONFIGURE_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _sbom_bt_upper)
 if (_sbom_bt_upper)
@@ -323,6 +334,24 @@ if (_sbom_bt_upper)
 else()
     set(LLAMA_SBOM_C_FLAGS_CONFIG "")
     set(LLAMA_SBOM_CXX_FLAGS_CONFIG "")
+endif()
+
+llama_sbom_file_sha256(LLAMA_SBOM_SHA_C_COMPILER "${CMAKE_C_COMPILER}")
+llama_sbom_file_sha256(LLAMA_SBOM_SHA_CXX_COMPILER "${CMAKE_CXX_COMPILER}")
+set(LLAMA_SBOM_SHA_ONEAPI_LLVM_SPIRV "")
+set(LLAMA_SBOM_SHA_SYSTEM_LLVM_SPIRV "")
+set(LLAMA_SBOM_SHA_OCLOC "")
+if (GGML_SYCL)
+    if (CMAKE_CXX_COMPILER AND EXISTS "${CMAKE_CXX_COMPILER}")
+        get_filename_component(_sbom_cxx_rp "${CMAKE_CXX_COMPILER}" REALPATH)
+        get_filename_component(_sbom_cxx_dir "${_sbom_cxx_rp}" DIRECTORY)
+        llama_sbom_file_sha256(LLAMA_SBOM_SHA_ONEAPI_LLVM_SPIRV "${_sbom_cxx_dir}/compiler/llvm-spirv")
+    endif()
+    llama_sbom_file_sha256(LLAMA_SBOM_SHA_SYSTEM_LLVM_SPIRV "${GGML_SYCL_LLVM_SPIRV}")
+    find_program(_sbom_ocloc_exe NAMES ocloc)
+    if (_sbom_ocloc_exe)
+        llama_sbom_file_sha256(LLAMA_SBOM_SHA_OCLOC "${_sbom_ocloc_exe}")
+    endif()
 endif()
 set(_sbom_fields
     "LLAMA_BUILD_COMMIT_FULL"
@@ -333,6 +362,12 @@ set(_sbom_fields
     "CMAKE_BUILD_TYPE"
     "CMAKE_SYSTEM_NAME"
     "CMAKE_SYSTEM_PROCESSOR"
+    "CMAKE_HOST_SYSTEM_VERSION"
+    "LLAMA_SBOM_SHA_C_COMPILER"
+    "LLAMA_SBOM_SHA_CXX_COMPILER"
+    "LLAMA_SBOM_SHA_ONEAPI_LLVM_SPIRV"
+    "LLAMA_SBOM_SHA_SYSTEM_LLVM_SPIRV"
+    "LLAMA_SBOM_SHA_OCLOC"
     "CMAKE_C_COMPILER"
     "CMAKE_C_COMPILER_ID"
     "CMAKE_C_COMPILER_VERSION"
@@ -381,7 +416,7 @@ endforeach()
 
 file(GENERATE
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/build-sbom-compile.json"
-    CONTENT "{\n  \"schema_version\": 1,\n  \"configure_time_utc\": \"${LLAMA_SBOM_CONFIGURE_UTC}\",\n  \"source\": {\n    \"sha\": \"${_SBOM_ESC_LLAMA_BUILD_COMMIT_FULL}\",\n    \"ref\": \"${_SBOM_ESC_LLAMA_GIT_HEAD_REF}\",\n    \"llama_version\": \"${_SBOM_ESC_LLAMA_VERSION}\"\n  },\n  \"cmake\": {\n    \"version\": \"${_SBOM_ESC_CMAKE_VERSION}\",\n    \"generator\": \"${_SBOM_ESC_CMAKE_GENERATOR}\",\n    \"build_type\": \"${_SBOM_ESC_CMAKE_BUILD_TYPE}\",\n    \"system_name\": \"${_SBOM_ESC_CMAKE_SYSTEM_NAME}\",\n    \"system_processor\": \"${_SBOM_ESC_CMAKE_SYSTEM_PROCESSOR}\"\n  },\n  \"compilers\": {\n    \"c_compiler\": \"${_SBOM_ESC_CMAKE_C_COMPILER}\",\n    \"c_compiler_id\": \"${_SBOM_ESC_CMAKE_C_COMPILER_ID}\",\n    \"c_compiler_version\": \"${_SBOM_ESC_CMAKE_C_COMPILER_VERSION}\",\n    \"c_flags\": \"${_SBOM_ESC_CMAKE_C_FLAGS}\",\n    \"c_flags_config\": \"${_SBOM_ESC_LLAMA_SBOM_C_FLAGS_CONFIG}\",\n    \"cxx_compiler\": \"${_SBOM_ESC_CMAKE_CXX_COMPILER}\",\n    \"cxx_compiler_id\": \"${_SBOM_ESC_CMAKE_CXX_COMPILER_ID}\",\n    \"cxx_compiler_version\": \"${_SBOM_ESC_CMAKE_CXX_COMPILER_VERSION}\",\n    \"cxx_flags\": \"${_SBOM_ESC_CMAKE_CXX_FLAGS}\",\n    \"cxx_flags_config\": \"${_SBOM_ESC_LLAMA_SBOM_CXX_FLAGS_CONFIG}\"\n  },\n  \"sycl\": {\n    \"enabled\": \"${_SBOM_ESC_GGML_SYCL}\",\n    \"target\": \"${_SBOM_ESC_GGML_SYCL_TARGET}\",\n    \"build_mode\": \"${_SBOM_ESC_LLAMA_SYCL_BUILD_MODE}\",\n    \"device_arch\": \"${_SBOM_ESC_GGML_SYCL_DEVICE_ARCH}\",\n    \"f16\": \"${_SBOM_ESC_GGML_SYCL_F16}\",\n    \"graph\": \"${_SBOM_ESC_GGML_SYCL_GRAPH}\",\n    \"device_code_split\": \"${_SBOM_ESC_GGML_SYCL_DEVICE_CODE_SPLIT}\",\n    \"level_zero_api\": \"${_SBOM_ESC_GGML_SYCL_SUPPORT_LEVEL_ZERO_API}\",\n    \"dnn_requested\": \"${_SBOM_ESC_GGML_SYCL_DNN}\",\n    \"dnn_effective\": \"${_SBOM_ESC_GGML_SYCL_DNNL_EFFECTIVE}\",\n    \"dnnl_lib\": \"${_SBOM_ESC_GGML_SYCL_DNNL_LIB}\",\n    \"dnnl_version\": \"${_SBOM_ESC_GGML_SYCL_DNNL_VERSION}\",\n    \"fa_large_grf\": \"${_SBOM_ESC_GGML_SYCL_FA_LARGE_GRF}\",\n    \"turbo_quant\": \"${_SBOM_ESC_GGML_SYCL_TURBO_QUANT}\",\n    \"xmx_gather_requested\": \"${_SBOM_ESC_GGML_SYCL_XMX_GATHER}\",\n    \"xmx_gather_effective\": \"${_SBOM_ESC_GGML_SYCL_XMX_GATHER_EFFECTIVE}\",\n    \"compiler_version\": \"${_SBOM_ESC_SYCL_COMPILER_VERSION}\",\n    \"package_dir\": \"${_SBOM_ESC_SYCL_PACKAGE_DIR}\",\n    \"library\": \"${_SBOM_ESC_SYCL_LIBRARY}\",\n    \"mkl_version\": \"${_SBOM_ESC_GGML_SYCL_MKL_VERSION}\",\n    \"mkl_dir\": \"${_SBOM_ESC_MKL_DIR}\",\n    \"mkl_interface\": \"${_SBOM_ESC_MKL_INTERFACE_FULL}\",\n    \"mkl_link\": \"${_SBOM_ESC_MKL_LINK}\",\n    \"mkl_threading\": \"${_SBOM_ESC_MKL_THREADING}\",\n    \"level_zero_version\": \"${_SBOM_ESC_LEVEL_ZERO_VERSION}\",\n    \"llvm_spirv\": \"${_SBOM_ESC_GGML_SYCL_LLVM_SPIRV}\",\n    \"opencl_clang\": \"${_SBOM_ESC_GGML_SYCL_OPENCL_CLANG}\"\n  },\n  \"cpu\": {\n    \"enabled\": \"${_SBOM_ESC_GGML_CPU}\",\n    \"native\": \"${_SBOM_ESC_GGML_NATIVE}\",\n    \"openmp\": \"${_SBOM_ESC_GGML_OPENMP}\",\n    \"repack\": \"${_SBOM_ESC_GGML_CPU_REPACK}\"\n  }\n}\n"
+    CONTENT "{\n  \"schema_version\": 1,\n  \"configure_time_utc\": \"${LLAMA_SBOM_CONFIGURE_UTC}\",\n  \"source\": {\n    \"sha\": \"${_SBOM_ESC_LLAMA_BUILD_COMMIT_FULL}\",\n    \"ref\": \"${_SBOM_ESC_LLAMA_GIT_HEAD_REF}\",\n    \"llama_version\": \"${_SBOM_ESC_LLAMA_VERSION}\"\n  },\n  \"cmake\": {\n    \"version\": \"${_SBOM_ESC_CMAKE_VERSION}\",\n    \"generator\": \"${_SBOM_ESC_CMAKE_GENERATOR}\",\n    \"build_type\": \"${_SBOM_ESC_CMAKE_BUILD_TYPE}\",\n    \"system_name\": \"${_SBOM_ESC_CMAKE_SYSTEM_NAME}\",\n    \"system_processor\": \"${_SBOM_ESC_CMAKE_SYSTEM_PROCESSOR}\"\n  },\n  \"compilers\": {\n    \"c_compiler\": \"${_SBOM_ESC_CMAKE_C_COMPILER}\",\n    \"c_compiler_id\": \"${_SBOM_ESC_CMAKE_C_COMPILER_ID}\",\n    \"c_compiler_version\": \"${_SBOM_ESC_CMAKE_C_COMPILER_VERSION}\",\n    \"c_flags\": \"${_SBOM_ESC_CMAKE_C_FLAGS}\",\n    \"c_flags_config\": \"${_SBOM_ESC_LLAMA_SBOM_C_FLAGS_CONFIG}\",\n    \"cxx_compiler\": \"${_SBOM_ESC_CMAKE_CXX_COMPILER}\",\n    \"cxx_compiler_id\": \"${_SBOM_ESC_CMAKE_CXX_COMPILER_ID}\",\n    \"cxx_compiler_version\": \"${_SBOM_ESC_CMAKE_CXX_COMPILER_VERSION}\",\n    \"cxx_flags\": \"${_SBOM_ESC_CMAKE_CXX_FLAGS}\",\n    \"cxx_flags_config\": \"${_SBOM_ESC_LLAMA_SBOM_CXX_FLAGS_CONFIG}\"\n  },\n  \"sycl\": {\n    \"enabled\": \"${_SBOM_ESC_GGML_SYCL}\",\n    \"target\": \"${_SBOM_ESC_GGML_SYCL_TARGET}\",\n    \"build_mode\": \"${_SBOM_ESC_LLAMA_SYCL_BUILD_MODE}\",\n    \"device_arch\": \"${_SBOM_ESC_GGML_SYCL_DEVICE_ARCH}\",\n    \"f16\": \"${_SBOM_ESC_GGML_SYCL_F16}\",\n    \"graph\": \"${_SBOM_ESC_GGML_SYCL_GRAPH}\",\n    \"device_code_split\": \"${_SBOM_ESC_GGML_SYCL_DEVICE_CODE_SPLIT}\",\n    \"level_zero_api\": \"${_SBOM_ESC_GGML_SYCL_SUPPORT_LEVEL_ZERO_API}\",\n    \"dnn_requested\": \"${_SBOM_ESC_GGML_SYCL_DNN}\",\n    \"dnn_effective\": \"${_SBOM_ESC_GGML_SYCL_DNNL_EFFECTIVE}\",\n    \"dnnl_lib\": \"${_SBOM_ESC_GGML_SYCL_DNNL_LIB}\",\n    \"dnnl_version\": \"${_SBOM_ESC_GGML_SYCL_DNNL_VERSION}\",\n    \"fa_large_grf\": \"${_SBOM_ESC_GGML_SYCL_FA_LARGE_GRF}\",\n    \"turbo_quant\": \"${_SBOM_ESC_GGML_SYCL_TURBO_QUANT}\",\n    \"xmx_gather_requested\": \"${_SBOM_ESC_GGML_SYCL_XMX_GATHER}\",\n    \"xmx_gather_effective\": \"${_SBOM_ESC_GGML_SYCL_XMX_GATHER_EFFECTIVE}\",\n    \"compiler_version\": \"${_SBOM_ESC_SYCL_COMPILER_VERSION}\",\n    \"package_dir\": \"${_SBOM_ESC_SYCL_PACKAGE_DIR}\",\n    \"library\": \"${_SBOM_ESC_SYCL_LIBRARY}\",\n    \"mkl_version\": \"${_SBOM_ESC_GGML_SYCL_MKL_VERSION}\",\n    \"mkl_dir\": \"${_SBOM_ESC_MKL_DIR}\",\n    \"mkl_interface\": \"${_SBOM_ESC_MKL_INTERFACE_FULL}\",\n    \"mkl_link\": \"${_SBOM_ESC_MKL_LINK}\",\n    \"mkl_threading\": \"${_SBOM_ESC_MKL_THREADING}\",\n    \"level_zero_version\": \"${_SBOM_ESC_LEVEL_ZERO_VERSION}\",\n    \"llvm_spirv\": \"${_SBOM_ESC_GGML_SYCL_LLVM_SPIRV}\",\n    \"opencl_clang\": \"${_SBOM_ESC_GGML_SYCL_OPENCL_CLANG}\"\n  },\n  \"cpu\": {\n    \"enabled\": \"${_SBOM_ESC_GGML_CPU}\",\n    \"native\": \"${_SBOM_ESC_GGML_NATIVE}\",\n    \"openmp\": \"${_SBOM_ESC_GGML_OPENMP}\",\n    \"repack\": \"${_SBOM_ESC_GGML_CPU_REPACK}\"\n  },\n  \"host\": {\n    \"kernel_release\": \"${_SBOM_ESC_CMAKE_HOST_SYSTEM_VERSION}\"\n  },\n  \"tool_hashes\": {\n    \"c_compiler\": \"${_SBOM_ESC_LLAMA_SBOM_SHA_C_COMPILER}\",\n    \"cxx_compiler\": \"${_SBOM_ESC_LLAMA_SBOM_SHA_CXX_COMPILER}\",\n    \"oneapi_llvm_spirv\": \"${_SBOM_ESC_LLAMA_SBOM_SHA_ONEAPI_LLVM_SPIRV}\",\n    \"system_llvm_spirv\": \"${_SBOM_ESC_LLAMA_SBOM_SHA_SYSTEM_LLVM_SPIRV}\",\n    \"ocloc\": \"${_SBOM_ESC_LLAMA_SBOM_SHA_OCLOC}\"\n  }\n}\n"
 )
 
 if (LLAMA_STANDALONE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/scripts/collect-sbom.py")

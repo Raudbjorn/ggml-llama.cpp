@@ -33,6 +33,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
+#include "../ggml/src/ggml-sycl/ggml-sycl-test.h"
 #include "ggml-innerq.h"   // P3.2.2: minimal host state machine (see header for surface)
 
 
@@ -523,11 +524,8 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
         ggml_set_name(ids, "ids");
         ggml_tensor * result = ggml_set_rows(ctx, dst, src, ids);
-        // op_params[0] carries the WHT group size for turbo types (see cpy_k
-        // in llama-kv-cache.cpp, which always writes 128: with zero-padding
-        // all groups are full 128-element WHT groups); mirror that wiring.
-        int32_t wht_group = 128;
-        memcpy(result->op_params, &wht_group, sizeof(int32_t));
+        result->op_params[0] = 128; // Full WHT groups, as in llama_kv_cache::cpy_k.
+        result->op_params[1] = 0;
         return result;
     };
     auto set_inputs = [=](ggml_context * ctx) {
@@ -560,15 +558,25 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
     ggml_context * ctx_sycl = ggml_init(p);
     ggml_tensor  * out_sycl = build(ctx_sycl);
     sycl_ok = ggml_backend_supports_op(sycl, out_sycl);
-    std::vector<char> sycl_bytes;
+    std::vector<char> sycl_bytes, v_bytes;
     if (sycl_ok) {
         ggml_cgraph * gf = ggml_new_graph(ctx_sycl);
         ggml_build_forward_expand(gf, out_sycl);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_sycl, sycl);
         set_inputs(ctx_sycl);
-        ggml_backend_graph_compute(sycl, gf);
-        sycl_bytes.resize(ggml_nbytes(out_sycl));
-        ggml_backend_tensor_get(out_sycl, sycl_bytes.data(), 0, sycl_bytes.size());
+        for (int side : {0, 1}) {
+            out_sycl->op_params[1] = side;
+            if (ggml_backend_graph_compute(sycl, gf) != GGML_STATUS_SUCCESS) {
+                printf("  [FAIL] %s side=%d graph computation failed\n", label, side);
+                g_failures++;
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx_sycl);
+                return;
+            }
+            auto & bytes = side == 0 ? sycl_bytes : v_bytes;
+            bytes.resize(ggml_nbytes(out_sycl));
+            ggml_backend_tensor_get(out_sycl, bytes.data(), 0, bytes.size());
+        }
         ggml_backend_buffer_free(buf);
     }
     ggml_free(ctx_sycl);
@@ -582,6 +590,18 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
     tt->to_float(sycl_bytes.data(), test.data(), K * rows);
 
     verdict(label, compare(test, ref), Tol::LOSSY, Exp::GATE);
+
+    // The same input written as V must differ from K only by the configured norm multiplier.
+    const char * raw = getenv(type == GGML_TYPE_TURBO4_0 ? "GGML_SYCL_TURBO4_NORM_ALPHA_V" : "GGML_SYCL_TURBO_NORM_ALPHA_V");
+    char * end = nullptr;
+    const float val = raw ? strtof(raw, &end) : 1.0f;
+    const float alpha = raw && *end == '\0' && val > 0 && val < 10 ? val : 1.0f;
+    tt->to_float(v_bytes.data(), ref.data(), K * rows);
+    const auto stats = compare(ref, test);
+    const bool ok = stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - alpha) < 0.001 * alpha;
+    printf("  [%s] set_rows %s K=%d V/K=%.5f expected=%.5f cosine=%.6f\n",
+           ok ? "PASS" : "FAIL", name, (int) K, stats.norm_ratio, alpha, stats.cosine);
+    if (!ok) g_failures++;
 }
 
 // (3) mmvq path: y = W_turbo @ x   (single column -> mat-vec kernel).
@@ -673,10 +693,17 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
     auto build = [=](ggml_context * ctx, ggml_type kvt) -> ggml_tensor * {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, n_q, nh_q, 1);
         ggml_set_name(q, "q");
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, kvt, d, n_kv, nh_kv, 1);
-        ggml_set_name(k, "k");
-        ggml_tensor * v = ggml_new_tensor_4d(ctx, kvt, d, n_kv, nh_kv, 1);
-        ggml_set_name(v, "v");
+        auto kv = [&](const char * tensor_name) {
+            if (nh_kv == 1) {
+                return ggml_set_name(ggml_new_tensor_4d(ctx, kvt, d, n_kv, 1, 1), tensor_name);
+            }
+            // Interleave heads per token as in llama-graph so multiple heads exercise strided staging.
+            ggml_tensor * t = ggml_new_tensor_4d(ctx, kvt, d, nh_kv, n_kv, 1);
+            ggml_set_name(t, tensor_name);
+            return ggml_permute(ctx, t, 0, 2, 1, 3);
+        };
+        ggml_tensor * k = kv("k");
+        ggml_tensor * v = kv("v");
         if (q8_quants_first && kvt == GGML_TYPE_Q8_0) {
             k->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
             v->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
@@ -699,6 +726,18 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_tensor * qq = turbo ? ggml_turbo_wht(ctx, q, 0, 0, innerq_scale) : q;  // forward, auto group
         ggml_tensor * o  = ggml_flash_attn_ext(ctx, qq, k, v, m, scale, 0.0f, 0.0f);
         if (turbo) {
+            // Check the FA node before inverse WHT. VEC also passes the numerical gate.
+            if (strcmp(path, "prefill") == 0) {
+                const bool expected = ggml_backend_sycl_test_onednn_enabled(0, n_kv);
+                const bool selected = ggml_backend_sycl_test_uses_onednn(0, o);
+                const size_t scratch = ggml_backend_buft_get_alloc_size(ggml_backend_sycl_buffer_type(0), o) - ggml_nbytes(o);
+                const size_t halves = 2 * ggml_nelements(qq) + ggml_nelements(k) + ggml_nelements(v) + 1;
+                if (selected != expected || (expected ? scratch < halves * sizeof(ggml_fp16_t) : scratch != 0)) {
+                    printf("  [FAIL] %s d=%lld oneDNN expected=%d selected=%d scratch=%zu\n",
+                           name, (long long) d, expected, selected, scratch);
+                    g_failures++;
+                }
+            }
             const int group = (d % 128 == 0) ? 128 : 64;
             o = ggml_turbo_wht(ctx, o, 1, group, innerq_scale);  // inverse
         }
@@ -767,6 +806,60 @@ static void probe_flash_attn(ggml_backend_t cpu, ggml_backend_t sycl,
     }
     // Turbo/quantized KV compared against an f16 reference -> LOSSY (cosine-only).
     verdict(label, compare(test, ref), Tol::LOSSY, exp);
+}
+
+static void probe_sparse_v(ggml_backend_t sycl) {
+    constexpr int d = 128, n_kv = 2048;
+    const char * raw = getenv("GGML_SYCL_TURBO_SPARSE_V");
+    const std::string mode = raw ? raw : "0";
+    const bool sparse = mode == "1" || mode == "2" || mode == "3";
+    const float tail = mode == "1" ? -14.0f : mode == "2" ? -7.0f : -5.5f;
+    // Each 16-lane subgroup tracks its own running maximum, including across split-K tiles.
+    std::vector<ggml_fp16_t> mask(n_kv, ggml_fp32_to_fp16(tail));
+    const auto row = gen_normal(d, 0x5A17);
+    std::vector<float> values(2 * n_kv * d);
+    for (int k = 0; k < n_kv; ++k) {
+        const bool peak = k % 16 == 0;
+        if (peak) mask[k] = ggml_fp32_to_fp16(0.0f);
+        for (int i = 0; i < d; ++i) {
+            // Constant V catches a stale denominator. Amplified tails catch a silently disabled skip.
+            values[k*d + i] = row[i];
+            values[(n_kv + k)*d + i] = peak ? row[i] : 1024.0f * row[i];
+        }
+    }
+    const auto v = quantize_host(GGML_TYPE_TURBO3_0, values, d, 2 * n_kv);
+    bool supported = true;
+    const auto test = run_on_backend(sycl, [](ggml_context * ctx) {
+        auto * q = ggml_set_name(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 1, 2), "q");
+        auto * k = ggml_set_name(ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d, n_kv, 2), "k");
+        auto * v = ggml_set_name(ggml_new_tensor_3d(ctx, GGML_TYPE_TURBO3_0, d, n_kv, 2), "v");
+        auto * m = ggml_set_name(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, 1), "m");
+        return ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f, 0.0f, 0.0f);
+    }, [&](ggml_context * ctx) {
+        for (const char * name : {"q", "k"}) {
+            auto * t = ggml_get_tensor(ctx, name);
+            ggml_backend_tensor_memset(t, 0, 0, ggml_nbytes(t));
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"), v.data(), 0, v.size());
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "m"), mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+    }, &supported);
+    if (!supported) { skip("sparse V", "SYCL lacks f16/turbo3 VEC"); return; }
+    if (test.size() != 2*d) { printf("  [FAIL] sparse V output size\n"); g_failures++; return; }
+
+    std::vector<float> ref(d);
+    ggml_get_type_traits(GGML_TYPE_TURBO3_0)->to_float(v.data(), ref.data(), d);
+    for (int h = 0; h < 2; ++h) {
+        if (h == 1 && !sparse) {
+            const float mass = 15 * std::exp(tail);
+            for (float & x : ref) x *= (1 + 1024 * mass) / (1 + mass);
+        }
+        const auto stats = compare({test.begin() + h*d, test.begin() + (h+1)*d}, ref);
+        // Even the mode-2 denominator bug loses 1.35% of the norm despite perfect cosine.
+        const bool ok = stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - 1.0) < 0.003;
+        printf("  [%s] sparse V %s tail=%g cosine=%.6f |t|/|r|=%.5f\n",
+               ok ? "PASS" : "FAIL", h == 0 ? "constant" : "amplified", tail, stats.cosine, stats.norm_ratio);
+        if (!ok) g_failures++;
+    }
 }
 
 // (4b) Non-FA attention path: mul_mat(k,q) -> softmax -> mul_mat(v,kq).
@@ -1195,6 +1288,7 @@ int main() {
     // XFAIL because its 2-bit precision is below the lossy cosine floor.
     if (turbo_fa_enabled()) {
         printf("\n[5] flash attention turbo KV - GATE/XFAIL (LLAMA_TEST_TURBO_FA=1, d=128 + d=256 turbo3/turbo4)\n");
+        probe_sparse_v(sycl);
         for (int64_t n_q : {8, 1}) {
             const char * path = (n_q == 8) ? "tile" : "vec";
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO2_0, "turbo2_0", 128, n_q, path, Exp::XFAIL, /*force=*/false);
@@ -1212,11 +1306,12 @@ int main() {
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", 256, n_q, path, Exp::GATE, /*force=*/false);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 256, n_q, path, Exp::GATE, /*force=*/false);
         }
-        // [5c] Turbo prefill (n_q=64, n_kv=512, GQA 4:1): oneDNN SDPA at d=128, VEC guard at d=256 for Turbo K.
+        // [5c] Turbo prefill: check oneDNN selection and scratch for dense and interleaved KV.
         for (int64_t d : {128, 256}) {
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
             probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", d, 64, "prefill", Exp::GATE, /*force=*/false, 4, 1, 512);
         }
+        probe_flash_attn(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 256, 64, "prefill", Exp::GATE, /*force=*/false, 8, 2, 512);
     } else {
         printf("\n[5] flash attention turbo KV - SKIPPED (set LLAMA_TEST_TURBO_FA=1 to run; gated so a regressed kernel cannot wedge the A770)\n");
     }

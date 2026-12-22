@@ -489,6 +489,11 @@ if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL AND NOT LLAMA_USE_SYSTEM_GGML)
         GGML_SCHED_COPY_SYNC=1 $<TARGET_FILE:test-sched-stream-ordered> --expect-sync)
     set_tests_properties(test-sched-stream-ordered-default test-sched-stream-ordered-sync
         PROPERTIES TIMEOUT 30 LABELS "main;backend")
+
+    add_executable(test-sched-prefetch test-sched-prefetch.cpp)
+    target_link_libraries(test-sched-prefetch PRIVATE ggml ggml-cpu)
+    llama_test(test-sched-prefetch LABEL "main;backend")
+    set_tests_properties(test-sched-prefetch PROPERTIES TIMEOUT 30)
 endif()
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -700,6 +705,9 @@ if (GGML_SYCL AND NOT GGML_SYCL_SEPARATE_BUILD)
     add_test(NAME test-sycl-turbo-correctness COMMAND test-sycl-turbo-correctness)
     set_property(TEST test-sycl-turbo-correctness PROPERTY LABELS sycl)
     set_property(TEST test-sycl-turbo-correctness PROPERTY TIMEOUT 180)
+    # Distinct multipliers catch both K/V tag mistakes and selection of the wrong V setting.
+    set_property(TEST test-sycl-turbo-correctness PROPERTY ENVIRONMENT
+                 "GGML_SYCL_TURBO_NORM_ALPHA_V=0.5;GGML_SYCL_TURBO4_NORM_ALPHA_V=2")
     # GGML_SYCL_FA_LARGE_GRF: the pure parse and launch decision, no GPU needed.
     add_executable(test-sycl-fa-large-grf test-sycl-fa-large-grf.cpp)
     target_link_libraries(test-sycl-fa-large-grf PRIVATE ggml ggml-sycl)

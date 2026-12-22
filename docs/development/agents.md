@@ -259,8 +259,8 @@ card for every user, including production services.
   unreadable log makes the fault gate unavailable, never clean. Filter each saved log with
   `grep -iE '\b(i915|xe)\b' <log> | grep -iE 'reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|\b(page.?)?fault|device.?lost'`.
   This matches either driver and a failure term in either order, as in
-  `scripts/perf/bench_spec.py:is_gpu_fault`. Compare before/after results; filter errors are
-  not a clean result. A silent xe stall is still possible, so timeout completion matters too.
+  `scripts/perf/gpu_faults.py:is_gpu_fault`. Use the shared detector to compare unfiltered
+  snapshots before matching events. Reject both `fault` and `unknown`. A silent xe stall is still possible, so timeout completion matters too.
 - Never kill a process you did not start, never stop or start a service
   (`llama-sycl.cpp.service`, `llama-gpu@*`, `llama-vulkan.cpp.service`, `plexmediaserver`), and
   never run `fuser -k`. The service-stop recipes in AGENTS.md and some harness messages are

@@ -464,6 +464,11 @@ extern "C" {
         // backend with a private stream (SYCL on Level Zero v1); elsewhere it stays off.
         int prefetch_experts_slots;  // set via llama_context_default_params() / llama_context_from_params
 
+        // --prefetch-weights-slots: the same lookahead prefetch for host-resident dense weights that an op
+        // offloaded to the device consumes (dense models on partial offload, prefill). Shares the staging
+        // slots with prefetch_experts_slots; the larger count wins. 0 = off.
+        int prefetch_weights_slots;
+
         // [EXPERIMENTAL] diagnostic for llama-moe-trace: where the architecture supports it (qwen3moe,
         // qwen35moe), every MoE layer also evaluates its router on the layer input before attention and
         // exposes the top k ids as "ffn_moe_spec_topk-<il>" to the eval callback. Nothing consumes them,
@@ -665,6 +670,11 @@ extern "C" {
     // sched_async_cpu, or false when the context keeps them synchronous (an eval callback,
     // LLAMA_ENABLE_INNERQ, a MoE cache provider session, or a worker that did not start)
     LLAMA_API bool llama_get_sched_async_cpu(const struct llama_context * ctx);
+
+    // Effective active staging slot count for dense weight prefetch (--prefetch-weights-slots):
+    // returns 0 when disabled, capped/reduced on OOM, or when no private-stream staging slots have
+    // been initialized yet. Query after warmup/compute to observe lazy initialization outcomes.
+    LLAMA_API int llama_get_prefetch_weights_slots(const struct llama_context * ctx);
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);

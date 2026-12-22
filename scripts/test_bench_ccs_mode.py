@@ -470,6 +470,9 @@ class CompareTests(unittest.TestCase):
         with self.assertRaises(CCS.HarnessError):
             CCS.compare_results(make_run(ccs_mode=1, dmesg_faults=["xe Engine reset"]), make_run(ccs_mode=2))
         bad_cand = make_run(ccs_mode=2)
+        # Explicit unknown status overrides even a legacy empty fault list.
+        with self.assertRaises(CCS.HarnessError):
+            CCS.compare_results(make_run(ccs_mode=1), {**bad_cand, "kernel_gpu_fault_status": "unknown"})
         bad_cand["dmesg_faults"] = None
         with self.assertRaises(CCS.HarnessError):
             CCS.compare_results(make_run(ccs_mode=1), bad_cand)
@@ -582,8 +585,9 @@ class MeasurePreflightTests(FakeSysfsCase):
                 return_value={"node": "/dev/dri/renderD128", "pdev": PDEV, "driver": "xe", "ccs_mode": 1, "num_cslices": 4},
             ), mock.patch.object(CCS, "require_sole_tenancy"), \
                mock.patch.object(CCS, "require_port_available"), \
-               mock.patch.object(CCS.bench_spec, "dmesg_lines", return_value=[]), \
-               mock.patch.object(CCS.bench_spec, "new_gpu_faults", return_value=[]), \
+               mock.patch.object(CCS.bench_spec.gf, "snapshot_kernel_log",
+                                 return_value=CCS.bench_spec.gf.LogSnapshot("dmesg", ("boot",))), \
+               mock.patch.object(CCS.bench_spec.gf, "probe_devcoredump", return_value=False) as dump, \
                mock.patch.object(CCS, "read_boot_id", return_value="boot-1"), \
                mock.patch.object(CCS.subprocess, "Popen", side_effect=fake_popen), \
                mock.patch.object(CCS, "wait_health", side_effect=fake_wait_health), \
@@ -604,6 +608,10 @@ class MeasurePreflightTests(FakeSysfsCase):
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(events, ["popen:a", "health:a", "popen:b", "health:b"])
+            dump.assert_called_once_with(PDEV)
+            payload = json.loads((root / "out/result.json").read_text())
+            self.assertEqual(payload["kernel_gpu_fault_status"], "clean")
+            self.assertEqual(payload["dmesg_faults"], [])
 
     def test_sigterm_terminates_detached_server_session(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -628,7 +636,7 @@ class MeasurePreflightTests(FakeSysfsCase):
                 "with mock.patch.object(CCS, 'read_xe_ccs_state', return_value={'node': '/dev/dri/renderD128', 'pdev': '0000:03:00.0', 'driver': 'xe', 'ccs_mode': 1, 'num_cslices': 4}), \\\n"
                 "     mock.patch.object(CCS, 'require_sole_tenancy'), \\\n"
                 "     mock.patch.object(CCS, 'require_port_available'), \\\n"
-                "     mock.patch.object(CCS.bench_spec, 'dmesg_lines', return_value=[]), \\\n"
+                "     mock.patch.object(CCS.bench_spec.gf, 'snapshot_kernel_log', return_value=CCS.bench_spec.gf.LogSnapshot('dmesg', ('boot',))), \\\n"
                 "     mock.patch.object(CCS, 'read_boot_id', return_value='boot-1'):\n"
                 f"    sys.exit(CCS.main(['measure', '--scenario', 'single', '--out-dir', {str(root / 'out')!r}, '--server-bin-a', {str(fake_bin)!r}, '--model-a', {str(fake_model)!r}, '--prompts', {str(pfile)!r}, '--setvars', '', '--health-timeout', '30']))\n",
                 encoding="utf-8",

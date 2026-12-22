@@ -23,9 +23,9 @@ Examples:
   # Paste-ready Markdown summary for a test/benchmark note:
   python3 scripts/collect-sbom.py --build-dir build-sycl-fixes --format markdown
 
-  # Write both sbom.json and sbom.md into a results directory:
+  # Write sbom.json, sbom.md, and CycloneDX 1.5 sbom.cdx.json into a results directory:
   python3 scripts/collect-sbom.py --build-dir build-sycl-fixes \\
-      --model /path/to/model.gguf --format both --out-dir results/run-01
+      --model /path/to/model.gguf --format all --out-dir results/run-01
 
   # Wrap a benchmark/test command and save SBOM + run metadata alongside it:
   python3 scripts/collect-sbom.py --build-dir build-sycl-fixes \\
@@ -52,8 +52,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+import gpu_faults as gf
 
 SCHEMA_VERSION = 1
 
@@ -139,17 +144,6 @@ PACKAGE_RELEVANT_PATTERNS = (
     re.compile(r"^(glibc|libc6|gcc-libs|libstdc\+\+|openssl|curl|zlib|zstd)$"),
     re.compile(r"^(cmake|ninja|ccache)$"),
 )
-
-GPU_FAULT_DRIVER_RE = re.compile(r"\b(i915|xe)\b", re.IGNORECASE)
-GPU_FAULT_EVENT_RE = re.compile(
-    r"reset|hang|hung|timed?[ _-]?out|GuC|wedged|banned|CAT error|\b(page.?)?fault|device.?lost|Fault response: Unsuccessful",
-    re.IGNORECASE,
-)
-GPU_BENIGN_BOOT_RE = re.compile(
-    r"Using GuC firmware from|GuC submission enabled|GuC communication enabled|Finished loading DMC firmware",
-    re.IGNORECASE,
-)
-
 
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -517,8 +511,18 @@ def collect_toolchain(cmake_cache: dict[str, str]) -> dict[str, Any]:
     """Inventory compilers, bundled oneAPI SPIR-V pipeline, AOT ocloc, and build tools."""
     tools: dict[str, dict[str, Any]] = {}
 
-    cc = cmake_cache.get("CMAKE_C_COMPILER") or shutil.which("icx") or shutil.which("cc")
-    cxx = cmake_cache.get("CMAKE_CXX_COMPILER") or shutil.which("icpx") or shutil.which("c++")
+    def find_tool(cache_key: str, *defaults: str) -> str | None:
+        cached = cmake_cache.get(cache_key)
+        if cached and not cached.endswith("-NOTFOUND"):
+            return cached if os.path.isfile(cached) else shutil.which(os.path.basename(cached))
+        for name in defaults:
+            path = shutil.which(name)
+            if path:
+                return path
+        return None
+
+    cc = find_tool("CMAKE_C_COMPILER", "icx", "cc")
+    cxx = find_tool("CMAKE_CXX_COMPILER", "icpx", "c++")
 
     candidates: list[tuple[str, str | None, str]] = [
         ("c_compiler", cc, "--version"),
@@ -540,7 +544,7 @@ def collect_toolchain(cmake_cache: dict[str, str]) -> dict[str, Any]:
             if rel.is_file():
                 candidates.append((tool_name, str(rel), flag))
 
-    sys_llvm_spirv = cmake_cache.get("GGML_SYCL_LLVM_SPIRV") or shutil.which("llvm-spirv")
+    sys_llvm_spirv = find_tool("GGML_SYCL_LLVM_SPIRV", "llvm-spirv")
     if sys_llvm_spirv:
         candidates.append(("system_llvm_spirv", sys_llvm_spirv, "--version"))
 
@@ -626,6 +630,35 @@ def _parse_ldd(binary: Path, env: dict[str, str]) -> tuple[list[str], list[str]]
     return resolved, missing
 
 
+def parse_sycl_device_probe_banner(text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Parse ggml-sycl startup `Build with Macros:` and `Running with Environment Variables:` blocks."""
+    macros: dict[str, str] = {}
+    effective_env: dict[str, str] = {}
+    target: dict[str, str] | None = None
+    for raw_ln in text.splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", raw_ln)
+        line = re.sub(r"^(?:\d+\.\d{2}\.\d{3}\.\d{3} )?[IWED] ", "", line)
+        stripped = line.strip()
+        if stripped == "Build with Macros:":
+            target = macros
+        elif stripped == "Running with Environment Variables:":
+            target = effective_env
+        elif not line.startswith("  "):
+            target = None
+        elif target is not None and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            key = key.strip()
+            if not key or (target is effective_env and any(sec in key.upper() for sec in ENV_SECRET_MARKERS)):
+                continue
+            target[key] = val.strip()
+    return macros, effective_env
+
+
+def _binary_probe_env(env: dict[str, str]) -> dict[str, str]:
+    # CLI options can truncate the caller's log or initialize SYCL before verbosity is set.
+    return {k: v for k, v in env.items() if not k.startswith("LLAMA_ARG_") and k != "MTMD_BACKEND_DEVICE"}
+
+
 def _probe_runtime_dlopen(
     binary: Path,
     env: dict[str, str],
@@ -633,9 +666,16 @@ def _probe_runtime_dlopen(
     """Run `<binary> --list-devices` with LD_DEBUG=libs to capture all dlopen'd DSOs."""
     with tempfile.TemporaryDirectory(prefix="llama-sbom-lddbg-") as td:
         out_prefix = os.path.join(td, "ld")
-        probe_env = env.copy()
-        probe_env["LD_DEBUG"] = "libs"
-        probe_env["LD_DEBUG_OUTPUT"] = out_prefix
+        probe_env = _binary_probe_env(env)
+        probe_env.update({
+            "LD_DEBUG": "libs",
+            "LD_DEBUG_OUTPUT": out_prefix,
+            "LLAMA_ARG_LOG_VERBOSITY": "4",
+            "LLAMA_ARG_LOG_PREFIX": "0",
+            "LLAMA_ARG_LOG_TIMESTAMPS": "0",
+            "LLAMA_ARG_LOG_COLORS": "0",
+            "LLAMA_ARG_LOG_JSONL": "0",
+        })
         resolved_bin = str(binary.resolve())
         res = _run_cmd([resolved_bin, "--list-devices"], env=probe_env, timeout_s=25)
         loaded: list[str] = []
@@ -648,12 +688,15 @@ def _probe_runtime_dlopen(
                     if lib_path.startswith("/") and lib_path not in seen:
                         seen.add(lib_path)
                         loaded.append(lib_path)
+        sycl_macros, sycl_env = parse_sycl_device_probe_banner(res["stdout"] + "\n" + res["stderr"])
         return {
             "binary": str(binary),
             "ok": res["ok"],
             "returncode": res["returncode"],
             "devices_stdout": res["stdout"].strip(),
             "devices_stderr": res["stderr"].strip(),
+            "sycl_compiled_macros": sycl_macros,
+            "sycl_effective_env": sycl_env,
             "loaded_paths": loaded,
         }
 
@@ -703,7 +746,7 @@ def collect_artifacts_and_libraries(
             "runpath": _elf_runpath(rp),
         }
         if ap.name in ("llama-cli", "llama-server", "llama-perplexity", "llama-completion"):
-            vres = _run_cmd([str(rp), "--version"], env=env, timeout_s=10)
+            vres = _run_cmd([str(rp), "--version"], env=_binary_probe_env(env), timeout_s=10)
             vtxt = (vres["stdout"] or vres["stderr"]).strip()
             vlines = [ln.strip() for ln in vtxt.splitlines() if ln.strip()]
             info["version"] = " | ".join(vlines[:2])
@@ -739,6 +782,8 @@ def collect_artifacts_and_libraries(
         "ok": False,
         "devices_stdout": "",
         "devices_stderr": "",
+        "sycl_compiled_macros": {},
+        "sycl_effective_env": {},
         "missing_linked_libs": missing_libs,
     }
     dlopen_set: set[str] = set()
@@ -750,6 +795,8 @@ def collect_artifacts_and_libraries(
             "returncode": probe["returncode"],
             "devices_stdout": probe["devices_stdout"],
             "devices_stderr": probe["devices_stderr"],
+            "sycl_compiled_macros": probe.get("sycl_compiled_macros") or {},
+            "sycl_effective_env": probe.get("sycl_effective_env") or {},
         })
         dlopen_set.update(probe["loaded_paths"])
 
@@ -818,39 +865,11 @@ def _find_firmware_blob(relpath: str) -> dict[str, Any]:
     return {"path": "", "size_bytes": 0, "sha256": None}
 
 
-def _collect_kernel_gpu_logs() -> str:
-    """Read boot kernel logs via journalctl -k -b with dmesg fallback."""
-    if shutil.which("journalctl"):
-        res = _run_cmd(["journalctl", "-k", "-b", "--no-pager"], timeout_s=15)
-        if res["ok"] and res["stdout"].strip():
-            return res["stdout"]
-    if shutil.which("dmesg"):
-        res = _run_cmd(["dmesg"], timeout_s=15)
-        if res["ok"] and res["stdout"].strip():
-            return res["stdout"]
-    return ""
-
-
 def count_gpu_fault_lines(log_text: str) -> list[str]:
-    """Return kernel log lines matching both i915/xe driver and GPU fault terms."""
-    hits: list[str] = []
-    for line in log_text.splitlines():
-        if GPU_FAULT_DRIVER_RE.search(line) and GPU_FAULT_EVENT_RE.search(line):
-            if GPU_BENIGN_BOOT_RE.search(line):
-                continue
-            hits.append(line.strip())
-    return hits
+    return gf.extract_gpu_faults(log_text.splitlines())
 
 
-def kmsg_lines_since(before: list[str], after: list[str]) -> list[str]:
-    """Return newly appended kernel log lines via suffix overlap (handles ring wrap)."""
-    if not before:
-        return list(after)
-    for dropped in range(len(before)):
-        kept = len(before) - dropped
-        if kept <= len(after) and after[:kept] == before[dropped:]:
-            return after[kept:]
-    return list(after)
+kmsg_lines_since = gf.kmsg_lines_since
 
 
 def parse_gpu_firmware_from_logs(log_text: str) -> dict[str, Any]:
@@ -1105,8 +1124,9 @@ def collect_driver_and_hardware(
 
     uname = platform.uname()
     cmdline_raw = _read_text(Path("/proc/cmdline")) or ""
-    klogs = _collect_kernel_gpu_logs()
-    firmware = parse_gpu_firmware_from_logs(klogs)
+    boot = gf.snapshot_kernel_log(boot_scan=True)
+    report = gf.scan_boot_faults(boot, pci_bdf=gf.render_bdf(render_node))
+    firmware = parse_gpu_firmware_from_logs("\n".join(boot.lines))
     gpus = collect_pci_gpus()
 
     sycl_ls_exe = sycl_ls_path or shutil.which("sycl-ls")
@@ -1127,7 +1147,8 @@ def collect_driver_and_hardware(
         "sycl_ls": sycl_ls_lines,
         "render_node": check_render_node_tenancy(render_node),
         "host": collect_cpu_and_memory(),
-        "kernel_gpu_fault_count_this_boot": len(count_gpu_fault_lines(klogs)),
+        **report.metadata(),
+        "kernel_gpu_fault_count_this_boot": None if report.status is gf.FaultStatus.UNKNOWN else len(report.faults),
     }
 
 
@@ -1257,6 +1278,7 @@ def compute_stack_fingerprint(sbom: dict[str, Any]) -> str:
         "sycl_device_arch": (sbom.get("compile") or {}).get("sycl_device_arch"),
         "sycl_xmx_gather_effective": (sbom.get("compile") or {}).get("sycl_xmx_gather_effective"),
         "compile_options": extract_effective_compile_options(sbom.get("compile") or {}),
+        "sycl_compiled_macros": (sbom.get("runtime_probe") or {}).get("sycl_compiled_macros") or {},
         "cxx_compiler_version": (((sbom.get("toolchain") or {}).get("tools") or {}).get("cxx_compiler") or {}).get("version"),
         "kernel_release": (sbom.get("driver_and_hardware") or {}).get("kernel_release"),
         "gpus": intel_gpus,
@@ -1266,6 +1288,84 @@ def compute_stack_fingerprint(sbom: dict[str, Any]) -> str:
     }
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def detect_build_run_drift(
+    compile_section: dict[str, Any] | None,
+    toolchain: dict[str, Any] | None,
+    driver_hw: dict[str, Any] | None,
+) -> list[dict[str, str]]:
+    """Detect host kernel, toolchain, or SDK drift between configure time and run time."""
+    if not isinstance(compile_section, dict):
+        return []
+    snap = compile_section.get("cmake_snapshot")
+    if not isinstance(snap, dict) or not snap:
+        return []
+
+    drift: list[dict[str, str]] = []
+    tools = (toolchain.get("tools") if isinstance(toolchain, dict) else None) or {}
+    if not isinstance(tools, dict):
+        tools = {}
+
+    # 1. Host kernel release at configure time vs run time
+    snap_host = snap.get("host") if isinstance(snap.get("host"), dict) else {}
+    cfg_kernel = str(snap_host.get("kernel_release") or "").strip()
+    live_kernel = str((driver_hw.get("kernel_release") if isinstance(driver_hw, dict) else "") or "").strip()
+    if cfg_kernel and live_kernel and cfg_kernel != live_kernel:
+        drift.append({
+            "severity": "CRITICAL",
+            "field": "host.kernel_release",
+            "configured": cfg_kernel,
+            "live": live_kernel,
+        })
+
+    # 2. Compiler versions & stamped tool binary SHA-256 hashes
+    snap_comp = snap.get("compilers") if isinstance(snap.get("compilers"), dict) else {}
+    snap_hashes = snap.get("tool_hashes") if isinstance(snap.get("tool_hashes"), dict) else {}
+    critical_tools = {"cxx_compiler", "oneapi_llvm_spirv", "ocloc"}
+    version_flagged: set[str] = set()
+
+    for tool_key, ver_field in (("cxx_compiler", "cxx_compiler_version"), ("c_compiler", "c_compiler_version")):
+        cfg_ver = str(snap_comp.get(ver_field) or "").strip()
+        live_tool = tools.get(tool_key) if isinstance(tools.get(tool_key), dict) else {}
+        live_ver = str(live_tool.get("version") or "").strip()
+        if cfg_ver and live_ver and not re.search(rf"(?<![\d.]){re.escape(cfg_ver)}(?![\d.])", live_ver):
+            drift.append({
+                "severity": "CRITICAL" if tool_key in critical_tools else "WARN",
+                "field": f"toolchain.{tool_key}.version",
+                "configured": cfg_ver,
+                "live": live_ver,
+            })
+            version_flagged.add(tool_key)
+
+    for tool_key in ("cxx_compiler", "c_compiler", "oneapi_llvm_spirv", "system_llvm_spirv", "ocloc"):
+        if tool_key in version_flagged:
+            continue
+        cfg_sha = str(snap_hashes.get(tool_key) or "").strip()
+        live_tool = tools.get(tool_key) if isinstance(tools.get(tool_key), dict) else {}
+        live_sha = str(live_tool.get("sha256") or "").strip()
+        if cfg_sha and cfg_sha != live_sha:
+            drift.append({
+                "severity": "CRITICAL" if live_sha and tool_key in critical_tools else "WARN",
+                "field": f"toolchain.{tool_key}.sha256",
+                "configured": _short_hash(cfg_sha),
+                "live": _short_hash(live_sha) if live_sha else "missing",
+            })
+
+    # 3. oneDNN header version at configure time vs run time
+    snap_sycl = snap.get("sycl") if isinstance(snap.get("sycl"), dict) else {}
+    cfg_dnnl = str(snap_sycl.get("dnnl_version") or "").strip()
+    hvs = compile_section.get("header_versions") if isinstance(compile_section.get("header_versions"), dict) else {}
+    live_dnnl = str(hvs.get("dnnl_header") or "").strip()
+    if cfg_dnnl and live_dnnl and cfg_dnnl != live_dnnl:
+        drift.append({
+            "severity": "CRITICAL",
+            "field": "sdk.dnnl_version",
+            "configured": cfg_dnnl,
+            "live": live_dnnl,
+        })
+
+    return drift
 
 
 def collect_sbom(
@@ -1359,11 +1459,14 @@ def collect_sbom(
         sycl_ls_path=sycl_ls_tool,
     )
 
+    drift = detect_build_run_drift(compile_section, toolchain, driver_hw)
+
     sbom: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "collected_at_utc": _utc_now_iso(),
         "source": source,
         "compile": compile_section,
+        "build_vs_run_drift": drift,
         "toolchain": toolchain,
         "artifacts": artifacts,
         "runtime_probe": runtime_probe,
@@ -1377,8 +1480,219 @@ def collect_sbom(
     return sbom
 
 
+def _detect_purl_prefix() -> str:
+    if shutil.which("pacman"):
+        return "pkg:alpm/arch"
+    if shutil.which("dpkg-query"):
+        return "pkg:deb/debian"
+    if shutil.which("rpm"):
+        return "pkg:rpm/generic"
+    return "pkg:generic"
+
+
+def to_cyclonedx(sbom: dict[str, Any], purl_prefix: str | None = None) -> dict[str, Any]:
+    """Export a collected SBOM dictionary as CycloneDX 1.5 JSON."""
+    src = sbom.get("source") if isinstance(sbom.get("source"), dict) else {}
+    comp = sbom.get("compile") if isinstance(sbom.get("compile"), dict) else {}
+    dh = sbom.get("driver_and_hardware") if isinstance(sbom.get("driver_and_hardware"), dict) else {}
+    rp = sbom.get("runtime_probe") if isinstance(sbom.get("runtime_probe"), dict) else {}
+    prefix = purl_prefix or _detect_purl_prefix()
+
+    components: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
+
+    # 1. Installed OS stack packages
+    pkgs = sbom.get("packages") if isinstance(sbom.get("packages"), dict) else {}
+    for pname, pver in sorted(pkgs.items()):
+        ver_str = str(pver or "unknown")
+        ref = f"pkg:{pname}@{ver_str}"
+        if ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        ctype = "operating-system" if pname.startswith("linux-firmware") else "library"
+        purl = f"{prefix}/{urllib.parse.quote(pname, safe='')}@{urllib.parse.quote(ver_str, safe='')}"
+        components.append({
+            "bom-ref": ref,
+            "type": ctype,
+            "name": pname,
+            "version": ver_str,
+            "purl": purl,
+            "properties": [
+                {"name": "llama:scope", "value": "os-package"},
+            ],
+        })
+
+    # 2. Runtime libraries not already covered by built artifacts
+    arts = sbom.get("artifacts") if isinstance(sbom.get("artifacts"), dict) else {}
+    artifact_paths = {
+        str(info.get("realpath") or info.get("path") or "")
+        for info in arts.values() if isinstance(info, dict)
+    }
+    libs = sbom.get("runtime_libraries") if isinstance(sbom.get("runtime_libraries"), list) else []
+    for lib in libs:
+        if not isinstance(lib, dict):
+            continue
+        rpath = str(lib.get("realpath") or lib.get("path") or lib.get("name") or "")
+        if lib.get("category") == "project" and rpath in artifact_paths:
+            continue
+        ref = f"lib:{rpath}"
+        if not rpath or ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        pkg_str = str(lib.get("package") or "").strip()
+        pkg_parts = pkg_str.split()
+        lib_ver = pkg_parts[1] if len(pkg_parts) >= 2 else (pkg_parts[0] if pkg_parts else "unpackaged")
+        entry: dict[str, Any] = {
+            "bom-ref": ref,
+            "type": "library",
+            "name": str(lib.get("name") or os.path.basename(rpath)),
+            "version": lib_ver,
+            "properties": [
+                {"name": "llama:scope", "value": "runtime-library"},
+                {"name": "llama:category", "value": str(lib.get("category") or "other")},
+                {"name": "llama:load_mechanism", "value": str(lib.get("load_mechanism") or "")},
+                {"name": "llama:realpath", "value": rpath},
+                {"name": "llama:package", "value": pkg_str or "unpackaged"},
+            ],
+        }
+        if lib.get("sha256"):
+            entry["hashes"] = [{"alg": "SHA-256", "content": str(lib["sha256"])}]
+        components.append(entry)
+
+    # 3. Loaded GPU firmware blobs
+    fw = dh.get("firmware") if isinstance(dh.get("firmware"), dict) else {}
+    for kind in ("guc", "huc", "dmc"):
+        finfo = fw.get(kind)
+        if not isinstance(finfo, dict):
+            continue
+        fname = str(finfo.get("name") or kind)
+        fver = str(finfo.get("version") or "unknown")
+        ref = f"fw:{kind}:{fname}"
+        if ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        entry = {
+            "bom-ref": ref,
+            "type": "firmware",
+            "name": fname,
+            "version": fver,
+            "properties": [
+                {"name": "llama:firmware_kind", "value": kind},
+                {"name": "llama:blob_path", "value": str(finfo.get("path") or "")},
+            ],
+        }
+        package = str(finfo.get("package") or "").strip()
+        if package:
+            entry["properties"].append({"name": "llama:package", "value": package})
+        if finfo.get("sha256"):
+            entry["hashes"] = [{"alg": "SHA-256", "content": str(finfo["sha256"])}]
+        components.append(entry)
+
+    # 4. Built project artifacts
+    for aname, ainfo in sorted(arts.items()):
+        if not isinstance(ainfo, dict):
+            continue
+        ref = f"artifact:{aname}"
+        if ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        ctype = "library" if ".so" in aname else "application"
+        entry = {
+            "bom-ref": ref,
+            "type": ctype,
+            "name": aname,
+            "version": str(src.get("commit_short") or "unknown"),
+            "properties": [
+                {"name": "llama:scope", "value": "built-artifact"},
+                {"name": "llama:realpath", "value": str(ainfo.get("realpath") or ainfo.get("path") or "")},
+            ],
+        }
+        if ainfo.get("sha256"):
+            entry["hashes"] = [{"alg": "SHA-256", "content": str(ainfo["sha256"])}]
+        components.append(entry)
+
+    # 5. Optional workload inputs (models / datasets)
+    inputs = sbom.get("inputs") if isinstance(sbom.get("inputs"), list) else []
+    for item in inputs:
+        if not isinstance(item, dict):
+            continue
+        iname = str(item.get("name") or item.get("path") or "")
+        rpath = str(item.get("realpath") or item.get("path") or "")
+        ref = f"input:{rpath or iname}"
+        if not iname or ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        entry = {
+            "bom-ref": ref,
+            "type": "data",
+            "name": iname,
+            "properties": [
+                {"name": "llama:scope", "value": "workload-input"},
+                {"name": "llama:realpath", "value": rpath},
+                {"name": "llama:size_bytes", "value": str(item.get("size_bytes", 0))},
+            ],
+        }
+        if item.get("sha256"):
+            entry["hashes"] = [{"alg": "SHA-256", "content": str(item["sha256"])}]
+        components.append(entry)
+
+    meta_props = [
+        {"name": "llama:git_branch", "value": str(src.get("branch") or "")},
+        {"name": "llama:git_commit", "value": str(src.get("commit") or "")},
+        {"name": "llama:git_dirty", "value": str(bool(src.get("dirty"))).lower()},
+        {"name": "llama:sbom_fingerprint", "value": str(sbom.get("sbom_fingerprint") or "")},
+        {"name": "llama:build_mode", "value": str(comp.get("build_mode") or "")},
+        {"name": "llama:sycl_device_arch", "value": str(comp.get("sycl_device_arch") or "JIT")},
+        {"name": "llama:kernel_release", "value": str(dh.get("kernel_release") or "")},
+    ]
+    for scope, fields, count_key in (("boot", dh, "kernel_gpu_fault_count_this_boot"),
+                                     ("command", sbom.get("command"), "new_gpu_fault_lines")):
+        if not isinstance(fields, dict):
+            continue
+        for key in ("kernel_gpu_fault_status", "kernel_gpu_fault_backend", "kernel_gpu_fault_reason", count_key):
+            value = fields.get(key)
+            if value is None and key == "kernel_gpu_fault_reason":
+                continue
+            meta_props.append({"name": f"llama:{scope}:{key}", "value": "unknown" if value is None else str(value)})
+    sycl_macros = rp.get("sycl_compiled_macros") if isinstance(rp.get("sycl_compiled_macros"), dict) else {}
+    for mk, mv in sorted(sycl_macros.items()):
+        meta_props.append({"name": f"llama:sycl_macro:{mk}", "value": str(mv)})
+
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": str(sbom.get("collected_at_utc") or _utc_now_iso()),
+            "tools": [
+                {
+                    "name": "llama.cpp/scripts/collect-sbom.py",
+                    "version": str(SCHEMA_VERSION),
+                }
+            ],
+            "component": {
+                "type": "application",
+                "name": "llama.cpp",
+                "version": str(src.get("commit_short") or "unknown"),
+                "properties": meta_props,
+            },
+        },
+        "components": components,
+    }
+
+
 def _short_hash(h: str | None) -> str:
     return h[:12] if h else "-"
+
+
+def _fault_summary(fields: dict[str, Any], count_key: str) -> str:
+    count = fields.get(count_key)
+    reason = fields.get("kernel_gpu_fault_reason")
+    return (f"`{fields.get('kernel_gpu_fault_status', 'unknown')}` "
+            f"({fields.get('kernel_gpu_fault_backend', 'unknown')}, "
+            f"{count_key}=`{count if count is not None else 'unknown'}`)"
+            + (f" - {reason}" if reason else ""))
 
 
 def render_markdown(sbom: dict[str, Any]) -> str:
@@ -1426,6 +1740,15 @@ def render_markdown(sbom: dict[str, Any]) -> str:
         lines.append(
             f"- **WARNING (Stale Build)**: build configured at `{meta_sha[:12]}` != current repo HEAD `{src.get('commit', '')[:12]}`"
         )
+    drift_items = sbom.get("build_vs_run_drift") or []
+    if drift_items:
+        drift_summary = "; ".join(
+            f"{d.get('severity', 'WARN')} {d.get('field', '')}: {d.get('configured', '')} -> {d.get('live', '')}"
+            for d in drift_items
+            if isinstance(d, dict)
+        )
+        if drift_summary:
+            lines.append(f"- **WARNING (Build-vs-Run Drift)**: `{drift_summary}`")
     if fw:
         fw_parts = []
         for k in ("guc", "huc", "dmc"):
@@ -1454,14 +1777,16 @@ def render_markdown(sbom: dict[str, Any]) -> str:
             tenancy = f"shared ({rn.get('holder_count', '?')} holders)"
         else:
             tenancy = "unknown (DRM client list unreadable)"
-        lines.append(
-            f"- **GPU Tenancy & Faults**: `{rn.get('node', '')}` = {tenancy}; "
-            f"boot kernel GPU fault lines = `{dh.get('kernel_gpu_fault_count_this_boot', 0)}`"
-        )
+        lines.append(f"- **GPU Tenancy**: `{rn.get('node', '')}` = {tenancy}")
+    lines.append(f"- **Retained boot GPU faults**: {_fault_summary(dh, 'kernel_gpu_fault_count_this_boot')}")
     if rp.get("devices_stdout"):
         dev_summary = " ; ".join(ln.strip() for ln in rp["devices_stdout"].splitlines() if ln.strip() and not ln.startswith("Available"))
         if dev_summary:
             lines.append(f"- **Visible Devices**: `{dev_summary}`")
+    sycl_macros = rp.get("sycl_compiled_macros") if isinstance(rp.get("sycl_compiled_macros"), dict) else {}
+    if sycl_macros:
+        macro_str = ", ".join(f"{k}={v}" for k, v in sorted(sycl_macros.items()))
+        lines.append(f"- **Compiled SYCL Macros (binary)**: `{macro_str}`")
 
     # Toolchain table
     lines.append("")
@@ -1565,7 +1890,7 @@ def render_markdown(sbom: dict[str, Any]) -> str:
         lines.append(f"- **Command**: `{' '.join(cmd.get('argv', []))}`")
         lines.append(
             f"- **Result**: exit=`{cmd.get('returncode')}`, elapsed=`{cmd.get('elapsed_s')}s`, "
-            f"new_gpu_fault_lines=`{cmd.get('new_gpu_fault_lines', 0)}`"
+            f"GPU faults {_fault_summary(cmd, 'new_gpu_fault_lines')}"
         )
 
     return "\n".join(lines) + "\n"
@@ -1689,6 +2014,13 @@ def diff_sboms(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         if (a_arts[name] or {}).get("sha256") != (b_arts[name] or {}).get("sha256"):
             add("INFO", "artifact", name, _short_hash((a_arts[name] or {}).get("sha256")), _short_hash((b_arts[name] or {}).get("sha256")))
 
+    # Compiled SYCL macros parsed from --list-devices (covers builds without --build-dir)
+    a_macros = ((a.get("runtime_probe") or {}).get("sycl_compiled_macros")) or {}
+    b_macros = ((b.get("runtime_probe") or {}).get("sycl_compiled_macros")) or {}
+    if isinstance(a_macros, dict) and isinstance(b_macros, dict):
+        for mkey in sorted(set(a_macros) | set(b_macros)):
+            add("CRITICAL", "runtime_probe_macro", mkey, a_macros.get(mkey), b_macros.get(mkey))
+
     # Runtime env
     a_env = a.get("runtime_env") or {}
     b_env = b.get("runtime_env") or {}
@@ -1746,9 +2078,11 @@ def redact_home_paths(obj: Any, home_dir: str | None = None) -> Any:
 def _run_wrapped_command(
     argv: list[str],
     sbom: dict[str, Any],
+    render_node: str,
 ) -> int:
     """Execute a wrapped test/benchmark command and attach run telemetry + fault delta."""
-    before_lines = _collect_kernel_gpu_logs().splitlines()
+    pci_bdf = gf.render_bdf(render_node)
+    before = gf.snapshot_kernel_log()
     t0 = time.monotonic()
     started = _utc_now_iso()
     try:
@@ -1759,9 +2093,7 @@ def _run_wrapped_command(
         returncode = 127
     elapsed_s = round(time.monotonic() - t0, 3)
     finished = _utc_now_iso()
-    after_lines = _collect_kernel_gpu_logs().splitlines()
-    delta_lines = kmsg_lines_since(before_lines, after_lines)
-    new_faults = count_gpu_fault_lines("\n".join(delta_lines))
+    report = gf.check_faults_since(before, pci_bdf=pci_bdf)
 
     sbom["command"] = {
         "argv": argv,
@@ -1769,8 +2101,9 @@ def _run_wrapped_command(
         "finished_at_utc": finished,
         "elapsed_s": elapsed_s,
         "returncode": returncode,
-        "new_gpu_fault_lines": len(new_faults),
-        "new_gpu_faults": new_faults[:20],
+        **report.metadata(),
+        "new_gpu_fault_lines": None if report.status is gf.FaultStatus.UNKNOWN else len(report.faults),
+        "new_gpu_faults": report.saved_faults(),
     }
     return returncode
 
@@ -1794,9 +2127,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-input-hash", action="store_true", help="Record input file sizes without computing SHA-256")
     parser.add_argument("--no-runtime-probe", action="store_true", help="Skip live LD_DEBUG=libs --list-devices probe")
     parser.add_argument("--render-node", default="/dev/dri/renderD128", help="DRI render node for tenancy check")
-    parser.add_argument("--format", choices=("markdown", "json", "both"), default="markdown")
+    parser.add_argument("--format", choices=("markdown", "json", "cyclonedx", "both", "all"), default="markdown",
+                        help="both (JSON and Markdown) and all (also CycloneDX) require --out-dir")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Write single-format output to this file")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write sbom.json and/or sbom.md")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Directory to write sbom.json, sbom.md, and/or sbom.cdx.json")
+    parser.add_argument("--cyclonedx", type=Path, default=None, help="Also write CycloneDX 1.5 JSON SBOM to this path")
     parser.add_argument("--diff", nargs=2, metavar=("BASELINE_JSON", "CANDIDATE_JSON"), type=Path, help="Diff two SBOM JSON files")
     parser.add_argument("--fail-on-diff", action="store_true", help="With --diff, exit 2 if any CRITICAL difference is found")
     parser.add_argument("--redact-home", action="store_true", help="Replace user home directory prefix with $HOME for shareable artifacts")
@@ -1804,6 +2139,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
 
     if args.diff:
+        if args.format in ("cyclonedx", "both", "all") or args.cyclonedx is not None:
+            sys.stderr.write("error: --diff only supports --format markdown or --format json\n")
+            return 2
         a = json.loads(args.diff[0].read_text(encoding="utf-8"))
         b = json.loads(args.diff[1].read_text(encoding="utf-8"))
         d = diff_sboms(a, b)
@@ -1816,12 +2154,30 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return 0
 
-    if args.output is not None and args.format == "both":
-        sys.stderr.write("error: --output cannot be combined with --format both (use --out-dir instead)\n")
+    if args.format in ("both", "all") and (args.out_dir is None or args.output is not None):
+        sys.stderr.write(f"error: --format {args.format} requires --out-dir and cannot be combined with --output\n")
         return 2
 
-    if wrapped_cmd and args.out_dir is None and args.output is None:
-        sys.stderr.write("error: wrapper mode (-- <cmd>) requires --out-dir or --output so SBOM telemetry is not discarded\n")
+    outputs: list[tuple[Path, str]] = []
+    if args.out_dir is not None:
+        if wrapped_cmd or args.format in ("json", "both", "all"):
+            outputs.append((args.out_dir / "sbom.json", "json"))
+        if wrapped_cmd or args.format in ("markdown", "both", "all"):
+            outputs.append((args.out_dir / "sbom.md", "markdown"))
+        if args.format in ("cyclonedx", "all"):
+            outputs.append((args.out_dir / "sbom.cdx.json", "cyclonedx"))
+    if args.output is not None:
+        outputs.append((args.output, args.format))
+    if args.cyclonedx is not None:
+        outputs.append((args.cyclonedx, "cyclonedx"))
+
+    formats: dict[Path, str] = {}
+    for path, fmt in outputs:
+        if formats.setdefault(path.resolve(), fmt) != fmt:
+            sys.stderr.write(f"error: multiple output formats would overwrite {path}\n")
+            return 2
+    if wrapped_cmd and not any(fmt in ("json", "markdown") for fmt in formats.values()):
+        sys.stderr.write("error: wrapper mode requires --out-dir or a JSON or Markdown --output to save run telemetry\n")
         return 2
 
     sbom = collect_sbom(
@@ -1837,29 +2193,23 @@ def main(argv: list[str] | None = None) -> int:
 
     exit_code = 0
     if wrapped_cmd:
-        exit_code = _run_wrapped_command(wrapped_cmd, sbom)
+        exit_code = _run_wrapped_command(wrapped_cmd, sbom, args.render_node)
 
     if args.redact_home:
         sbom = redact_home_paths(sbom)
 
-    wrote_file = False
-    if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        if wrapped_cmd or args.format in ("json", "both"):
-            (args.out_dir / "sbom.json").write_text(json.dumps(sbom, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-        if wrapped_cmd or args.format in ("markdown", "both"):
-            (args.out_dir / "sbom.md").write_text(render_markdown(sbom), encoding="utf-8")
-        wrote_file = True
+    def _render_single(fmt: str) -> str:
+        if fmt == "json":
+            return json.dumps(sbom, indent=2, sort_keys=False) + "\n"
+        if fmt == "cyclonedx":
+            return json.dumps(to_cyclonedx(sbom), indent=2, sort_keys=False) + "\n"
+        return render_markdown(sbom)
 
-    if args.output is not None:
-        text = json.dumps(sbom, indent=2, sort_keys=False) + "\n" if args.format == "json" else render_markdown(sbom)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(text, encoding="utf-8")
-        wrote_file = True
-
-    if not wrote_file and not wrapped_cmd:
-        text = json.dumps(sbom, indent=2, sort_keys=False) + "\n" if args.format == "json" else render_markdown(sbom)
-        sys.stdout.write(text)
+    for path, fmt in outputs:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_render_single(fmt), encoding="utf-8")
+    if args.out_dir is None and args.output is None:
+        sys.stdout.write(_render_single(args.format))
 
     return exit_code
 

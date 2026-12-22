@@ -11,9 +11,8 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
 // FA scratch buffer, and a size that depends on runtime state can come out smaller than a later call needs.
 bool ggml_sycl_flash_attn_ext_onednn_failed(int device);
 
-// True when the oneDNN path binds an F16 KV cache in place instead of staging a dense copy of
-// it. Depends only on the types and strides of K and V, so the answer holds for every call.
-bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V);
+// K and V can bind independently for mixed-type caches.
+bool ggml_sycl_fattn_onednn_can_bind(const ggml_tensor * t);
 
 // Run flash attention through oneDNN's fused xmx SDPA
 // execute the cached SDPA partition, write the f32 dst. Falls back to the TILE kernel on any failure.
