@@ -1519,6 +1519,10 @@ struct ggml_backend_sched_split {
     int inputs_capacity;
     // graph view of this split
     struct ggml_cgraph graph;
+    // prefetch: index into inputs of the host weight this split stages (-1: none, see
+    // ggml_backend_sched_prefetch_scan) and whether its previous launch read a staging slot
+    int  prefetch_input;
+    bool prefetch_staged_last;
 };
 
 static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
@@ -1741,14 +1745,18 @@ struct ggml_backend_sched {
     // for it. Whether it was still computing then is timing, which this count does not measure
     uint64_t n_async_cpu_overlaps;
 
-    // mindcontrol-port of --prefetch-experts-slots: full-tensor lookahead prefetch of
-    // offloaded MUL_MAT_ID weights (MoE experts resident in CPU/host memory, i.e. ncmoe).
+    // Lookahead prefetch of host-resident weights (--prefetch-experts-slots, a port of
+    // ggml-org#28414, and --prefetch-weights-slots for dense weights, after ggml-org#21067).
     // While split[i] computes, a private-stream backend instance on the same device uploads
     // split[i+1+LOOKAHEAD]'s weight tensor into rotating staging slots; the consuming
     // split waits on the slot's ready event right before launch (per-split wait mode 1,
     // the only mode that preserves tool_choice semantics). Staging cost = n_slots x
-    // max_expert_tensor; lazy-allocated at first fire, gracefully disabled on any failure.
-    bool prefetch_experts;
+    // largest staged tensor; lazy-allocated at first fire, gracefully disabled on any failure.
+    // prefetch_kinds selects what is staged: GGML_SCHED_PREFETCH_EXPERTS (MUL_MAT_ID weights,
+    // only when the ubatch routes to most experts) and/or GGML_SCHED_PREFETCH_DENSE (any other
+    // weight an offloaded op consumes).
+    bool prefetch_enabled;
+    uint32_t prefetch_kinds;
     ggml_backend_t prefetch_backend;   // private-stream backend instance on the same device
     ggml_backend_dev_t prefetch_dev;   // device prefetch_backend/slots/events were built for
     int prefetch_n_slots;
@@ -1758,15 +1766,28 @@ struct ggml_backend_sched {
     ggml_backend_event_t  prefetch_ready[GGML_SCHED_MAX_PREFETCH_SLOTS];
     ggml_backend_event_t  prefetch_free [GGML_SCHED_MAX_PREFETCH_SLOTS];
     bool prefetch_used[GGML_SCHED_MAX_PREFETCH_SLOTS];
-    // high-water mark of real bytes ever staged in this slot; a later, smaller tensor
-    // reusing the slot needs everything past its own size re-zeroed up to this mark
-    size_t prefetch_slot_bytes[GGML_SCHED_MAX_PREFETCH_SLOTS];
+    // per-graph selection and per-device sizing, cached on prefetch_graph_gen, which
+    // ggml_backend_sched_split_graph() bumps: largest slot allocation, largest mmap-backed
+    // source (pinned bounce size) and largest padding tail (allocation size - nbytes) among
+    // the splits targeting prefetch_sized_dev
+    uint64_t           prefetch_graph_gen;
+    uint64_t           prefetch_sized_gen;
+    uint64_t           prefetch_sized_dev_gen;
+    ggml_backend_dev_t prefetch_sized_dev;
+    size_t             prefetch_max_slot;
+    size_t             prefetch_max_host;
+    size_t             prefetch_max_tail;
+    // host zeros for the padding tail of a staged tensor, uploaded on the private stream
+    ggml_backend_buffer_t prefetch_zero;
+    size_t                prefetch_zero_failed_size;
     // pinned host bounce per slot for mmap-backed (CPU_Mapped) sources: a driver copy straight
     // from file-backed pages is staged on the host thread and measured ~3.4x slower than a
     // memcpy into pinned memory followed by an async copy (see ggml_backend_sched_prefetch_stage)
     ggml_backend_buffer_t prefetch_host[GGML_SCHED_MAX_PREFETCH_SLOTS];
-    bool prefetch_host_pending[GGML_SCHED_MAX_PREFETCH_SLOTS]; // an async copy may still read it
-    int prefetch_cur;
+    bool                  prefetch_host_pending[GGML_SCHED_MAX_PREFETCH_SLOTS]; // an async copy may still read it
+    size_t                prefetch_host_failed_size;
+    bool                  prefetch_backend_unsupported[GGML_SCHED_MAX_BACKENDS];
+    int                   prefetch_cur;
 
     char * context_buffer;
     size_t context_buffer_size;
@@ -2337,6 +2358,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->prefetch_input = -1;
+        split->prefetch_staged_last = false;
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
         for (; i < graph->n_nodes; i++) {
@@ -2400,6 +2423,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->backend_id = node_backend_id;
                 split->i_start = i;
                 split->n_inputs = 0;
+                split->prefetch_input = -1;
+                split->prefetch_staged_last = false;
                 cur_backend_id = node_backend_id;
             }
             split_has_nodes = true;
@@ -2720,6 +2745,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+
+    // prefetch sizing (ggml_backend_sched_prefetch_scan) is cached per split graph
+    sched->prefetch_graph_gen++;
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -2815,7 +2843,6 @@ static void ggml_backend_sched_prefetch_free_slot(ggml_backend_sched_t sched, in
     sched->prefetch_free[i] = NULL;
     sched->prefetch_used[i] = false;
     sched->prefetch_host_pending[i] = false;
-    sched->prefetch_slot_bytes[i] = 0;
 }
 
 // Frees every prefetch resource (slots, host bounces, events, the private-stream backend) and
@@ -2827,64 +2854,196 @@ static void ggml_backend_sched_prefetch_free(ggml_backend_sched_t sched) {
     for (int i = 0; i < GGML_SCHED_MAX_PREFETCH_SLOTS; i++) {
         ggml_backend_sched_prefetch_free_slot(sched, i);
     }
+    ggml_backend_buffer_free(sched->prefetch_zero);
+    sched->prefetch_zero             = NULL;
+    sched->prefetch_zero_failed_size = 0;
+    sched->prefetch_host_failed_size = 0;
+    sched->prefetch_sized_dev_gen    = 0;
+    sched->prefetch_sized_dev        = NULL;
     ggml_backend_free(sched->prefetch_backend);
-    sched->prefetch_backend = NULL;
-    sched->prefetch_dev     = NULL;
-    sched->prefetch_cur     = 0;
+    sched->prefetch_backend          = NULL;
+    sched->prefetch_dev              = NULL;
+    sched->prefetch_cur              = 0;
 }
 
 // Full teardown that also turns the feature off for the rest of this scheduler's life.
 static void ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched) {
-    sched->prefetch_experts = false;
+    sched->prefetch_enabled = false;
+    sched->prefetch_n_slots = 0;
     ggml_backend_sched_prefetch_free(sched);
 }
 
-// Largest slot needed for this graph's prefetchable weights, in the destination buffer type's
-// allocation size. *host_size receives the largest ggml_nbytes() among mmap-backed sources
-// (0 if none), which is what the pinned host bounce has to hold.
-static size_t ggml_backend_sched_prefetch_max_size(ggml_backend_sched_t sched, ggml_backend_buffer_type_t buft, size_t * host_size) {
-    size_t max_size = 0;
-    *host_size = 0;
+static bool ggml_backend_sched_backend_can_prefetch(ggml_backend_sched_t sched, int backend_id) {
+    if (backend_id < 0 || backend_id >= sched->n_backends || sched->prefetch_backend_unsupported[backend_id]) {
+        return false;
+    }
+    ggml_backend_dev_t dev = sched->backends[backend_id]->device;
+    if (dev == NULL) {
+        return false;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    ggml_backend_init_private_stream_t init_private_stream = reg == NULL ? NULL :
+        (ggml_backend_init_private_stream_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_init_private_stream");
+    return props.caps.async && props.caps.events && init_private_stream != NULL;
+}
+
+// Selects, once per split graph (keyed on prefetch_graph_gen, not on the split uids, which
+// change on staged launches), the one host weight each split stages.
+//
+// A split input qualifies when it is a per-split host-resident weight copy (is_split_copy, so
+// every split reading a shared weight gets its own tensor copy in split->inputs[i].copy) and
+// its computed consumers in the split match prefetch_kinds:
+// - GGML_SCHED_PREFETCH_EXPERTS: any computed MUL_MAT_ID consumer requires experts prefetch,
+//   src[0], and ids routing at least twice as many (token, expert) pairs as there are experts,
+//   i.e. large batches where virtually every expert is used and the whole tensor is worth moving;
+// - GGML_SCHED_PREFETCH_DENSE: no computed MUL_MAT_ID consumer, any other computed op. The op
+//   only runs on the GPU because op offload moved it there, which already requires a large batch.
+// Inactive nodes (without GGML_TENSOR_FLAG_COMPUTE, e.g. unselected branches of
+// ggml_build_forward_select) are skipped, and all computed consumers of input_cpy are checked.
+// If several inputs qualify, the largest wins; the others take the ordinary copy path.
+static void ggml_backend_sched_prefetch_scan(ggml_backend_sched_t sched) {
+    if (sched->prefetch_sized_gen == sched->prefetch_graph_gen && sched->prefetch_graph_gen != 0) {
+        return;
+    }
+    auto is_host_weight = [](const ggml_tensor * t) {
+        return !(t->flags & GGML_TENSOR_FLAG_INPUT) && t->buffer != NULL &&
+            ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            ggml_backend_buffer_is_host(t->buffer);
+    };
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &sched->splits[split_id];
-        if (split->graph.n_nodes == 0 || split->graph.nodes[0]->op != GGML_OP_MUL_MAT_ID) {
-            continue;
-        }
+        split->prefetch_input = -1;
+        size_t best_bytes = 0;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            const ggml_tensor * input = split->inputs[input_id].tensor;
-            if (input->buffer &&
-                ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                ggml_backend_buffer_is_host(input->buffer)) {
-                // buft-aware size: a quantized tensor's backend allocation can be larger
-                // than ggml_nbytes() to satisfy block/row alignment; undersizing the
-                // staging slot lets MUL_MAT_ID kernels read past the allocation.
-                max_size = std::max(max_size, ggml_backend_buft_get_alloc_size(buft, input));
-                if (input->buffer->buft == ggml_backend_cpu_buffer_from_ptr_type()) {
-                    *host_size = std::max(*host_size, ggml_nbytes(input));
+            if (!split->inputs[input_id].is_split_copy || !split->inputs[input_id].requires_copy) {
+                continue;
+            }
+            ggml_tensor * input = split->inputs[input_id].tensor;
+            if (!is_host_weight(input)) {
+                continue;
+            }
+            const ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+            bool has_consumer = false;
+            bool has_mul_mat_id = false;
+            bool mul_mat_id_qualifies = true;
+            for (int i = 0; i < split->graph.n_nodes; i++) {
+                const ggml_tensor * node = split->graph.nodes[i];
+                if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
                 }
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    if (node->src[j] != input_cpy) {
+                        continue;
+                    }
+                    has_consumer = true;
+                    if (node->op == GGML_OP_MUL_MAT_ID) {
+                        has_mul_mat_id = true;
+                        const ggml_tensor * ids = node->src[2];
+                        if (!(sched->prefetch_kinds & GGML_SCHED_PREFETCH_EXPERTS) || j != 0 ||
+                            ids == NULL || ids->ne[0]*ids->ne[1] < 2*input->ne[2]) {
+                            mul_mat_id_qualifies = false;
+                        }
+                    }
+                }
+            }
+            if (!has_consumer) {
+                continue;
+            }
+            if (has_mul_mat_id) {
+                if (!mul_mat_id_qualifies) {
+                    continue;
+                }
+            } else if (!(sched->prefetch_kinds & GGML_SCHED_PREFETCH_DENSE)) {
+                continue;
+            }
+            if (ggml_nbytes(input) > best_bytes) {
+                best_bytes = ggml_nbytes(input);
+                split->prefetch_input = input_id;
             }
         }
     }
-    return max_size;
+    sched->prefetch_sized_gen     = sched->prefetch_graph_gen;
+    sched->prefetch_sized_dev_gen = 0;
+}
+
+// Sizes the staging resources (prefetch_max_slot, prefetch_max_host, prefetch_max_tail) using
+// only splits targeting the committed device and buffer type, so heterogeneous multi-device
+// runs do not oversize slots for weights belonging to another device.
+static void ggml_backend_sched_prefetch_size_for_dev(
+        ggml_backend_sched_t sched, ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    if (sched->prefetch_sized_dev_gen == sched->prefetch_graph_gen &&
+        sched->prefetch_graph_gen != 0 &&
+        sched->prefetch_sized_dev == dev) {
+        return;
+    }
+    size_t max_size = 0;
+    size_t host_size = 0;
+    size_t max_tail = 0;
+    for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        const struct ggml_backend_sched_split * split = &sched->splits[split_id];
+        if (split->prefetch_input < 0) {
+            continue;
+        }
+        if (sched->backends[split->backend_id]->device != dev || sched->bufts[split->backend_id] != buft) {
+            continue;
+        }
+        const ggml_tensor * input = split->inputs[split->prefetch_input].tensor;
+        // buft-aware size: a quantized tensor's backend allocation can be larger than
+        // ggml_nbytes() to satisfy block/row alignment; undersizing the staging slot lets
+        // kernels read past the allocation.
+        const size_t alloc = ggml_backend_buft_get_alloc_size(buft, input);
+        max_size = std::max(max_size, alloc);
+        max_tail = std::max(max_tail, alloc - std::min(alloc, ggml_nbytes(input)));
+        if (input->buffer->buft == ggml_backend_cpu_buffer_from_ptr_type()) {
+            host_size = std::max(host_size, ggml_nbytes(input));
+        }
+    }
+    sched->prefetch_max_slot      = max_size;
+    sched->prefetch_max_host      = host_size;
+    sched->prefetch_max_tail      = max_tail;
+    sched->prefetch_sized_dev     = dev;
+    sched->prefetch_sized_dev_gen = sched->prefetch_graph_gen;
 }
 
 static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, int backend_id, size_t size) {
     ggml_backend_t split_backend = sched->backends[backend_id];
     ggml_backend_dev_t dev = split_backend->device;
+    ggml_backend_buffer_type_t buft = sched->bufts[backend_id];
 
     // Prefetch resources (the private-stream backend, its events, the staging buffers) are
     // all tied to one device, and switching them to a second device mid-run is not safe: a
     // still-pending lookahead entry primed for an earlier, not-yet-consumed split on the
     // first device would be left holding a slot/event that tearing down for the switch just
     // freed. Simplest correct rule: never switch devices within one scheduler run. A graph
-    // that alternates devices for its MUL_MAT_ID splits (mixed CPU/GPU via --n-cpu-moe, or
-    // multiple GPUs) only gets prefetch on whichever device claims it first; every other
-    // device falls back to the ordinary copy path.
-    if (sched->prefetch_backend != NULL && sched->prefetch_dev != dev) {
-        return false;
-    }
+    // that alternates devices for its splits (mixed CPU/GPU via --n-cpu-moe, or multiple GPUs)
+    // only gets prefetch on whichever capable device claims it first; every other device falls
+    // back to the ordinary copy path.
+    if (sched->prefetch_backend != NULL) {
+        if (sched->prefetch_dev != dev || buft != ggml_backend_get_default_buffer_type(sched->prefetch_backend)) {
+            return false;
+        }
+    } else {
+        if (sched->prefetch_backend_unsupported[backend_id]) {
+            return false;
+        }
+        auto decline_backend = [&]() {
+            sched->prefetch_backend_unsupported[backend_id] = true;
+            bool any_other = false;
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (ggml_backend_sched_backend_can_prefetch(sched, b)) {
+                    any_other = true;
+                    break;
+                }
+            }
+            if (!any_other) {
+                sched->prefetch_enabled = false;
+            }
+            return false;
+        };
 
-    if (sched->prefetch_backend == NULL) {
         // The upload only overlaps compute if it runs on a stream of its own. A plain second
         // backend instance does not guarantee that (SYCL and Vulkan hand every instance on a
         // device the same queue), and a serialized upload is a pure loss: a full-tensor copy
@@ -2896,42 +3055,72 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, int bac
         ggml_backend_init_private_stream_t init_private_stream = reg == NULL ? NULL :
             (ggml_backend_init_private_stream_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_init_private_stream");
         if (!props.caps.async || !props.caps.events || init_private_stream == NULL) {
-            GGML_LOG_WARN("%s: --prefetch-experts-slots disabled: %s cannot run the prefetch upload on its own stream\n",
+            GGML_LOG_WARN("%s: weight prefetch unavailable on %s: cannot run the prefetch upload on its own stream\n",
                           __func__, ggml_backend_dev_name(dev));
-            sched->prefetch_experts = false;
-            return false;
+            return decline_backend();
         }
-        sched->prefetch_backend = init_private_stream(dev);
-        if (sched->prefetch_backend == NULL) {
-            GGML_LOG_WARN("%s: --prefetch-experts-slots disabled: no private stream on %s\n",
+        ggml_backend_t pb = init_private_stream(dev);
+        if (pb == NULL) {
+            GGML_LOG_WARN("%s: weight prefetch unavailable on %s: no private stream\n",
                           __func__, ggml_backend_dev_name(dev));
-            sched->prefetch_experts = false;
-            return false;
+            return decline_backend();
         }
+        // A slot stands in for the tensor copy the scheduler allocated from its own buffer type for
+        // this backend, so it must come from that buffer type, and the private-stream backend must
+        // be able to upload into it.
+        if (buft != ggml_backend_get_default_buffer_type(pb)) {
+            GGML_LOG_WARN("%s: weight prefetch unavailable on %s: scheduler buffer type %s is not the default\n",
+                          __func__, ggml_backend_dev_name(dev), ggml_backend_buft_name(buft));
+            ggml_backend_free(pb);
+            return decline_backend();
+        }
+        sched->prefetch_backend = pb;
         sched->prefetch_dev = dev;
         for (int i = 0; i < sched->prefetch_n_slots; i++) {
             sched->prefetch_ready[i] = ggml_backend_event_new(dev);
             sched->prefetch_free[i]  = ggml_backend_event_new(dev);
             if (sched->prefetch_ready[i] == NULL || sched->prefetch_free[i] == NULL) {
-                ggml_backend_sched_prefetch_disable(sched);
-                return false;
+                ggml_backend_sched_prefetch_free(sched);
+                return decline_backend();
             }
         }
     }
 
-    // A slot stands in for the tensor copy the scheduler allocated from its own buffer type for
-    // this backend, so it must come from that buffer type, and the private-stream backend must
-    // be able to upload into it.
-    ggml_backend_buffer_type_t buft = sched->bufts[backend_id];
-    if (buft != ggml_backend_get_default_buffer_type(sched->prefetch_backend)) {
-        GGML_LOG_WARN("%s: --prefetch-experts-slots disabled: scheduler buffer type %s is not the default of %s\n",
-                      __func__, ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
-        ggml_backend_sched_prefetch_disable(sched);
-        return false;
-    }
-    size_t host_size = 0;
-    size = std::max(size, ggml_backend_sched_prefetch_max_size(sched, buft, &host_size));
+    ggml_backend_sched_prefetch_scan(sched);
+    ggml_backend_sched_prefetch_size_for_dev(sched, dev, buft);
+    size = std::max(size, sched->prefetch_max_slot);
+    const size_t host_size = sched->prefetch_max_host;
     ggml_backend_buffer_type_t host_buft = host_size > 0 ? ggml_backend_dev_host_buffer_type(dev) : NULL;
+
+    bool allocated = false;
+
+    // Zeros for the padding tail of a staged tensor (see ggml_backend_sched_prefetch_stage).
+    // Optional: falls back from pinned host memory to plain CPU memory, and only falls back
+    // to clearing the whole slot if both allocations fail.
+    const size_t tail_size = sched->prefetch_max_tail;
+    if (tail_size > 0 &&
+        (sched->prefetch_zero_failed_size == 0 || tail_size < sched->prefetch_zero_failed_size) &&
+        (sched->prefetch_zero == NULL || ggml_backend_buffer_get_size(sched->prefetch_zero) < tail_size)) {
+        if (sched->prefetch_zero != NULL) {
+            ggml_backend_sched_prefetch_sync(sched);
+            ggml_backend_buffer_free(sched->prefetch_zero);
+            sched->prefetch_zero = NULL;
+        }
+        ggml_backend_buffer_type_t zero_buft = ggml_backend_dev_host_buffer_type(dev);
+        ggml_backend_buffer_t zero = zero_buft != NULL ? ggml_backend_buft_alloc_buffer(zero_buft, tail_size) : NULL;
+        if (zero == NULL || !ggml_backend_buffer_is_host(zero)) {
+            ggml_backend_buffer_free(zero);
+            zero = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), tail_size);
+        }
+        if (zero != NULL && ggml_backend_buffer_is_host(zero)) {
+            memset(ggml_backend_buffer_get_base(zero), 0, tail_size);
+            sched->prefetch_zero = zero;
+            allocated = true;
+        } else {
+            ggml_backend_buffer_free(zero);
+            sched->prefetch_zero_failed_size = tail_size;
+        }
+    }
 
     for (int i = 0; i < sched->prefetch_n_slots; i++) {
         if (sched->prefetch_slots[i] == NULL || ggml_backend_buffer_get_size(sched->prefetch_slots[i]) < size) {
@@ -2947,7 +3136,8 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, int bac
                     }
                     sched->prefetch_n_slots = i;
                     sched->prefetch_cur = 0;
-                    return true;
+                    allocated = true;
+                    break;
                 }
                 ggml_backend_sched_prefetch_disable(sched);
                 return false;
@@ -2965,45 +3155,67 @@ static bool ggml_backend_sched_prefetch_init(ggml_backend_sched_t sched, int bac
             }
             sched->prefetch_slots[i] = new_buf;
             sched->prefetch_used[i] = false;
-            sched->prefetch_slot_bytes[i] = 0;
+            allocated = true;
         }
-        // optional: a missing host buffer type or a failed allocation keeps the direct copy
-        if (host_buft != NULL &&
+        // optional: a missing host buffer type or a failed allocation keeps the direct copy;
+        // latch failed sizes so subsequent slots/splits do not spin-retry in the hot path
+        const bool try_host = host_buft != NULL &&
+            (sched->prefetch_host_failed_size == 0 || host_size < sched->prefetch_host_failed_size);
+        if (try_host &&
             (sched->prefetch_host[i] == NULL || ggml_backend_buffer_get_size(sched->prefetch_host[i]) < host_size)) {
             if (sched->prefetch_host[i] != NULL) {
                 ggml_backend_sched_prefetch_sync(sched);
                 ggml_backend_buffer_free(sched->prefetch_host[i]);
+                sched->prefetch_host[i] = NULL;
                 sched->prefetch_host_pending[i] = false;
             }
             sched->prefetch_host[i] = ggml_backend_buft_alloc_buffer(host_buft, host_size);
+            if (sched->prefetch_host[i] != NULL) {
+                allocated = true;
+            } else {
+                sched->prefetch_host_failed_size = host_size;
+            }
         }
+    }
+    if (allocated) {
+        // none of this is in the compute buffer or in --fit's estimate
+        size_t host_bytes = 0;
+        for (int i = 0; i < sched->prefetch_n_slots; i++) {
+            host_bytes += sched->prefetch_host[i] ? ggml_backend_buffer_get_size(sched->prefetch_host[i]) : 0;
+        }
+        GGML_LOG_INFO("%s: weight prefetch staging on %s: %d slots x %.2f MiB device, %.2f MiB pinned host bounce, "
+                      "%zu B zero tail (not in the compute buffer or --fit estimate)\n", __func__,
+                      ggml_backend_dev_name(dev), sched->prefetch_n_slots,
+                      ggml_backend_buffer_get_size(sched->prefetch_slots[0]) / 1048576.0, host_bytes / 1048576.0,
+                      sched->prefetch_zero ? ggml_backend_buffer_get_size(sched->prefetch_zero) : (size_t) 0);
     }
     return true;
 }
 
-// Repoints input_cpy at the slot, re-zeroing any stale padding a smaller tensor would
-// otherwise inherit from a larger one that previously used this slot (the one-time clear in
-// ggml_backend_sched_prefetch_init() only covers the buffer's initial state), then fires the
-// async H2D upload and records its ready event. Shared by both prefetch call sites (lookahead
-// and inline) so they can't drift out of sync on this.
+// Repoints input_cpy at the slot, fires the async H2D upload, zeroes the tensor's padding tail
+// and records the slot's ready event. Kernels may read up to the buffer type's allocation size,
+// which for a quantized tensor can exceed ggml_nbytes(); the bytes between the two are whatever
+// an earlier, larger tensor left in this slot, so they are overwritten with zeros from a host
+// buffer. Both writes go to the private stream, which the caller has already ordered after the
+// slot's previous consumer (device-side wait on prefetch_free), so nothing blocks the host or the
+// compute queue. Shared by both prefetch call sites (lookahead and inline) so they can't drift
+// out of sync on this.
 static void ggml_backend_sched_prefetch_stage(
         ggml_backend_sched_t sched, int slot, ggml_tensor * input, ggml_tensor * input_cpy) {
     const size_t nbytes = ggml_nbytes(input);
-    if (nbytes < sched->prefetch_slot_bytes[slot]) {
-        // The caller's own event_wait() on prefetch_free[slot] is queue-side and returns on
-        // the host immediately; it does not mean the previous consumer's compute is actually
-        // done reading this slot yet. A host-side clear here needs a real host-blocking wait
-        // first, or it can race ahead and hand that still-running kernel zeros mid-read.
+    ggml_backend_buffer_t slot_buf = sched->prefetch_slots[slot];
+    const size_t alloc = ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(slot_buf), input);
+    const size_t tail  = alloc > nbytes ? alloc - nbytes : 0;
+    const bool tail_async = tail == 0 ||
+        (sched->prefetch_zero != NULL && ggml_backend_buffer_get_size(sched->prefetch_zero) >= tail);
+    if (!tail_async) {
+        // no zero source (allocation failed): clear the whole slot from the host, which needs a
+        // real host-blocking wait for the previous consumer first
         if (sched->prefetch_used[slot]) {
             ggml_backend_event_synchronize(sched->prefetch_free[slot]);
         }
-        ggml_backend_buffer_clear(sched->prefetch_slots[slot], 0);
+        ggml_backend_buffer_clear(slot_buf, 0);
     }
-    // Either branch leaves everything past nbytes zero (never touched since the initial
-    // clear, or just re-cleared above), so nbytes - not a running max - is what the next
-    // upload needs to compare against; keeping a stale max would re-clear (and re-sync)
-    // every smaller upload after the first shrink for no reason.
-    sched->prefetch_slot_bytes[slot] = nbytes;
 
     // An async copy straight from mmap-backed (file) pages is staged by the driver on this
     // thread; on Arc A770 / SYCL that measured ~120 ms per 512 MiB against ~35 ms for a memcpy
@@ -3022,11 +3234,41 @@ static void ggml_backend_sched_prefetch_stage(
         sched->prefetch_host_pending[slot] = true;
     }
 
-    input_cpy->buffer = sched->prefetch_slots[slot];
-    input_cpy->data   = ggml_backend_buffer_get_base(sched->prefetch_slots[slot]);
-    GGML_LOG_DEBUG("%s: staging %s (%zu bytes%s) into prefetch slot %d\n", __func__, input->name, nbytes,
-                   src != input->data ? ", via pinned bounce" : "", slot);
+    input_cpy->buffer = slot_buf;
+    input_cpy->data   = ggml_backend_buffer_get_base(slot_buf);
+    GGML_LOG_DEBUG("%s: staging %s (%zu bytes%s, tail %zu) into prefetch slot %d\n", __func__, input->name, nbytes,
+                   src != input->data ? ", via pinned bounce" : "", tail, slot);
     ggml_backend_tensor_set_async(sched->prefetch_backend, input_cpy, src, 0, nbytes);
+
+    if (tail > 0 && tail_async) {
+        // ggml_backend_tensor_set_async() bounds writes by ggml_nbytes(), so the tail gets a
+        // byte-typed descriptor of its own over [nbytes, alloc) in the same slot
+        ggml_tensor tail_view = {};
+        tail_view.type   = GGML_TYPE_I8;
+        tail_view.ne[0]  = (int64_t) tail;
+        tail_view.ne[1]  = tail_view.ne[2] = tail_view.ne[3] = 1;
+        tail_view.nb[0]  = 1;
+        tail_view.nb[1]  = tail_view.nb[2] = tail_view.nb[3] = tail;
+        tail_view.buffer = slot_buf;
+        tail_view.data   = (char *) ggml_backend_buffer_get_base(slot_buf) + nbytes;
+        ggml_backend_tensor_set_async(sched->prefetch_backend, &tail_view,
+                                      ggml_backend_buffer_get_base(sched->prefetch_zero), 0, tail);
+
+        // GGML_SCHED_PREFETCH_CHECK_TAIL=1: read the tail back and abort unless it is zero
+        static const bool check_tail = [] {
+            const char * v = getenv("GGML_SCHED_PREFETCH_CHECK_TAIL");
+            return v != NULL && atoi(v) != 0;
+        }();
+        if (check_tail) {
+            ggml_backend_synchronize(sched->prefetch_backend);
+            std::vector<uint8_t> back(tail);
+            ggml_backend_tensor_get(&tail_view, back.data(), 0, tail);
+            for (size_t i = 0; i < tail; i++) {
+                GGML_ASSERT(back[i] == 0 && "prefetch slot padding tail is not zero");
+            }
+            GGML_LOG_INFO("%s: padding tail of %s (%zu bytes) verified zero in slot %d\n", __func__, input->name, tail, slot);
+        }
+    }
     ggml_backend_event_record(sched->prefetch_ready[slot], sched->prefetch_backend);
 }
 
@@ -3244,7 +3486,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // mindcontrol-port of --prefetch-experts-slots. Lookahead depth (1) and cross-stream
     // wait mode (1 = per-split, the only mode that preserves tool_choice semantics) are
     // hardcoded to their measured-optimal safe values; the only user-visible knob is the
-    // slot count, set via ggml_backend_sched_set_prefetch_experts_slots(). LOOKAHEAD must
+    // slot count, set via ggml_backend_sched_set_prefetch(). LOOKAHEAD must
     // stay < prefetch_n_slots. Modes 0 and 2 are internal-only debug values.
     const int LOOKAHEAD = sched->prefetch_lookahead;
     const int prefetch_wait_mode = sched->prefetch_wait_mode;
@@ -3261,29 +3503,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     };
     std::vector<prefetch_pending> lookahead(LOOKAHEAD > 0 ? sched->n_splits : 0);
 
+    // GGML_SCHED_PREFETCH_STATS=1: one line per compute with staged uploads, host drains,
+    // and non-staged input copy calls (which may be sync, stream-ordered, or handled via
+    // callback_copy / MoE cache; tensor MiB is logical ggml_nbytes(input))
+    static const bool prefetch_stats = [] {
+        const char * v = getenv("GGML_SCHED_PREFETCH_STATS");
+        return v != NULL && atoi(v) != 0;
+    }();
+    int     st_staged = 0, st_drain = 0, st_copy_w = 0, st_copy_o = 0;
+    size_t  st_staged_bytes = 0, st_copy_w_bytes = 0, st_copy_o_bytes = 0;
+    int64_t st_drain_us = 0, st_copy_w_us = 0, st_copy_o_us = 0;
+
     auto try_fire_prefetch = [&](int target_id) {
         if (target_id >= sched->n_splits) return;
-        if (!sched->prefetch_experts || sched->callback_eval || lookahead[target_id].slot != -1) return;
+        if (!sched->prefetch_enabled || sched->callback_eval) return;
+        if (lookahead[target_id].slot != -1) return;
         struct ggml_backend_sched_split * s = &splits[target_id];
-        if (s->graph.n_nodes == 0 || s->n_inputs == 0) return;
-        ggml_tensor * node = s->graph.nodes[0];
-        if (node->op != GGML_OP_MUL_MAT_ID) return;
-
-        ggml_tensor * input = NULL;
-        ggml_tensor * input_cpy = NULL;
-        for (int i = 0; i < s->n_inputs; i++) {
-            if (!s->inputs[i].is_split_copy || !s->inputs[i].requires_copy) continue;
-            ggml_tensor * cand = s->inputs[i].tensor;
-            if (cand->flags & GGML_TENSOR_FLAG_INPUT) continue;
-            ggml_tensor * cand_cpy = ggml_backend_sched_split_input_copy(sched, s, i);
-            if (node->src[0] == cand_cpy) { input = cand; input_cpy = cand_cpy; break; }
-        }
-        if (!input || !input->buffer) return;
-        if (ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            !ggml_backend_buffer_is_host(input->buffer)) return;
-        const ggml_tensor * ids = node->src[2];
-        const int64_t n_expert = input->ne[2];
-        if (ids->ne[0]*ids->ne[1] < 2*n_expert) return;
+        if (s->prefetch_input < 0) return;
+        ggml_tensor * input = s->inputs[s->prefetch_input].tensor;
+        ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, s, s->prefetch_input);
 
         // prefetch_init() declines (does not tear anything down) if this split's device
         // differs from whichever device prefetch is already committed to for this run
@@ -3299,7 +3537,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         lookahead[target_id].saved_buffer = input_cpy->buffer;
         lookahead[target_id].saved_data = input_cpy->data;
         ggml_backend_sched_prefetch_stage(sched, slot, input, input_cpy);
+        st_staged++;
+        st_staged_bytes += ggml_nbytes(input);
     };
+
+    // Per-graph selection of what each split stages (cached until the graph is re-split).
+    // Restarting the slot cursor each compute gives every split the same slot on every
+    // execution of a reused graph, so a backend graph recorded with a slot address stays
+    // replayable; correctness does not depend on it (see the uid bump before each launch).
+    if (sched->prefetch_enabled && !sched->callback_eval) {
+        ggml_backend_sched_prefetch_scan(sched);
+        sched->prefetch_cur = 0;
+    }
 
     // Prime the pipeline: fire prefetch for splits [0, LOOKAHEAD]
     if (LOOKAHEAD > 0) {
@@ -3391,12 +3640,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                const int64_t t0 = prefetch_stats ? ggml_time_us() : 0;
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                if (prefetch_stats) {
+                    st_copy_o++;
+                    st_copy_o_bytes += ggml_nbytes(input);
+                    st_copy_o_us += ggml_time_us() - t0;
+                }
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
+            const int64_t t0 = prefetch_stats ? ggml_time_us() : 0;
             ggml_backend_sched_synchronize_backend(sched, split_backend);
+            if (prefetch_stats) {
+                st_drain++;
+                st_drain_us += ggml_time_us() - t0;
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
@@ -3405,7 +3665,33 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (input_id == lookahead_input_id) continue;
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                // Inline staging of the split's selected weight (see ggml_backend_sched_prefetch_scan)
+                // when no lookahead fire handled it.
+                if (sched->prefetch_enabled && !sched->callback_eval && split_prefetch_slot == -1 &&
+                    input_id == split->prefetch_input &&
+                    ggml_backend_sched_prefetch_init(sched, split_backend_id, ggml_nbytes(input))) {
+                    struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+                    const int slot = sched->prefetch_cur;
+                    sched->prefetch_cur = (sched->prefetch_cur + 1) % sched->prefetch_n_slots;
+                    if (sched->prefetch_used[slot]) {
+                        ggml_backend_event_wait(sched->prefetch_backend, sched->prefetch_free[slot]);
+                    }
+                    prefetch_input_cpy    = input_cpy;
+                    prefetch_saved_buffer = input_cpy->buffer;
+                    prefetch_saved_data   = input_cpy->data;
+                    ggml_backend_sched_prefetch_stage(sched, slot, input, input_cpy);
+                    st_staged++;
+                    st_staged_bytes += ggml_nbytes(input);
+                    split_prefetch_slot = slot;
+                    continue;
+                }
+                const int64_t t0 = prefetch_stats ? ggml_time_us() : 0;
                 ggml_backend_sched_copy_input(sched, split, input_id);
+                if (prefetch_stats) {
+                    st_copy_w++;
+                    st_copy_w_bytes += ggml_nbytes(input);
+                    st_copy_w_us += ggml_time_us() - t0;
+                }
             }
         }
 
@@ -3433,6 +3719,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     last_prefetch_split_backend = split_backend;
                 }
             }
+            // A backend may replay a graph it recorded earlier when the uid matches, without
+            // re-checking tensor addresses (SYCL graphs do). A staged weight's address is the
+            // slot's, which can differ from the previous launch (another slot, or the ordinary
+            // copy when this launch was not staged), so give the split a new uid whenever this
+            // launch or the previous one read a slot; the backend then compares the addresses
+            // and re-records only if one actually changed.
+            const bool staged_now = split_prefetch_slot != -1;
+            if (staged_now || split->prefetch_staged_last) {
+                split->graph.uid = ggml_graph_next_uid();
+            }
+            split->prefetch_staged_last = staged_now;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (split_prefetch_slot != -1) {
                 // the kernels have captured the slot address at launch, safe to restore
@@ -3491,6 +3788,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (prefetch_stats) {
+        GGML_LOG_INFO("%s: prefetch stats: %d splits, staged %d (%.1f MiB), host drains %d (%.2f ms), "
+                      "non-staged weight copies %d (%.1f MiB tensor, %.2f ms host), other input copies %d (%.1f MiB, %.2f ms host)\n",
+                      __func__, sched->n_splits, st_staged, st_staged_bytes / 1048576.0, st_drain, st_drain_us / 1000.0,
+                      st_copy_w, st_copy_w_bytes / 1048576.0, st_copy_w_us / 1000.0,
+                      st_copy_o, st_copy_o_bytes / 1048576.0, st_copy_o_us / 1000.0);
     }
 
     // End-of-graph prefetch sync (wait_mode >= 2, debug): one wait per graph instead of
@@ -3606,9 +3911,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
 
     ggml_backend_sched_set_graph_size(sched, graph_size);
-    // mindcontrol-port: full-tensor MoE expert prefetch. Default off; enabled via
-    // --prefetch-experts-slots, which calls ggml_backend_sched_set_prefetch_experts_slots().
-    sched->prefetch_experts   = false;
+    // Weight prefetch, default off; enabled via --prefetch-experts-slots and/or
+    // --prefetch-weights-slots, which call ggml_backend_sched_set_prefetch().
+    sched->prefetch_enabled   = false;
+    sched->prefetch_kinds     = 0;
     sched->prefetch_lookahead = 0;
     sched->prefetch_wait_mode = 0;
     sched->prefetch_n_slots   = 2;
@@ -3724,10 +4030,15 @@ void ggml_backend_sched_set_moe_cache(
 }
 
 void ggml_backend_sched_set_prefetch_experts_slots(ggml_backend_sched_t sched, int slots) {
+    ggml_backend_sched_set_prefetch(sched, slots, GGML_SCHED_PREFETCH_EXPERTS);
+}
+
+void ggml_backend_sched_set_prefetch(ggml_backend_sched_t sched, int slots, uint32_t kinds) {
     if (sched == NULL) { return; }
     if (slots > GGML_SCHED_MAX_PREFETCH_SLOTS) { slots = GGML_SCHED_MAX_PREFETCH_SLOTS; }
-    // 0 (off) and 1 (cannot pipeline) both mean disabled
-    const int new_n_slots = slots < 2 ? 0 : slots;
+    kinds &= GGML_SCHED_PREFETCH_EXPERTS | GGML_SCHED_PREFETCH_DENSE;
+    // 0 (off) and 1 (cannot pipeline) both mean disabled, as does an empty kinds mask
+    const int new_n_slots = slots < 2 || kinds == 0 ? 0 : slots;
 
     // Normal llama.cpp usage sets this once right after ggml_backend_sched_new, but it is an
     // exported API an embedder can call again, possibly right after an async graph compute.
@@ -3737,18 +4048,34 @@ void ggml_backend_sched_set_prefetch_experts_slots(ggml_backend_sched_t sched, i
     if (sched->prefetch_backend != NULL && new_n_slots != sched->prefetch_n_slots) {
         ggml_backend_sched_prefetch_free(sched);
     }
-    sched->prefetch_cur = 0;
+    sched->prefetch_cur              = 0;
+    sched->prefetch_sized_gen        = 0; // the kinds may differ: select again on the next compute
+    sched->prefetch_sized_dev_gen    = 0;
+    sched->prefetch_host_failed_size = 0;
+    sched->prefetch_zero_failed_size = 0;
+    memset(sched->prefetch_backend_unsupported, 0, sizeof(sched->prefetch_backend_unsupported));
 
     if (new_n_slots == 0) {
-        sched->prefetch_experts   = false;
+        sched->prefetch_enabled   = false;
+        sched->prefetch_kinds     = 0;
+        sched->prefetch_n_slots   = 0;
         sched->prefetch_lookahead = 0;
         sched->prefetch_wait_mode = 0;
         return;
     }
-    sched->prefetch_experts   = true;
+    sched->prefetch_enabled   = true;
+    sched->prefetch_kinds     = kinds;
     sched->prefetch_n_slots   = new_n_slots;
     sched->prefetch_lookahead = 1; // measured-optimal (mindcontrol prefetch-wait A/B verdict)
     sched->prefetch_wait_mode = 1; // per-split wait: only mode that preserves tool_calls
+}
+
+int ggml_backend_sched_get_prefetch_slots(ggml_backend_sched_t sched, uint32_t kinds) {
+    if (sched == NULL || !sched->prefetch_enabled || (sched->prefetch_kinds & kinds) == 0 ||
+        sched->prefetch_backend == NULL) {
+        return 0;
+    }
+    return sched->prefetch_n_slots;
 }
 
 bool ggml_backend_sched_set_async_cpu(ggml_backend_sched_t sched, bool enable) {
