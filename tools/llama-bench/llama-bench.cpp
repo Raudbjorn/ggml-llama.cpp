@@ -1805,7 +1805,7 @@ struct test {
         embeddings     = inst.embeddings;
         no_op_offload  = inst.no_op_offload;
         sched_async_cpu = llama_get_sched_async_cpu(ctx); // effective: off beside a MoE cache session
-        prefetch_weights_slots = inst.prefetch_weights_slots;
+        prefetch_weights_slots = llama_get_prefetch_weights_slots(ctx); // updated after warmup/compute below
         no_host        = inst.no_host;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
@@ -2912,6 +2912,9 @@ int llama_bench(int argc, char ** argv) {
                     t.moe_pack.c_str(), n_pack_used, n_pack_built);
             t.moe_pack += " (" + std::to_string(n_pack_used) + "/" + std::to_string(n_pack_built) + " layers)";
         }
+
+        // prefetch staging initializes lazily on first qualifying compute (warmup or timed rep)
+        t.prefetch_weights_slots = llama_get_prefetch_weights_slots(ctx);
 
         if (p) {
             p->print_test(t);

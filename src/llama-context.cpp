@@ -5723,6 +5723,10 @@ bool llama_get_sched_async_cpu(const struct llama_context * ctx) {
     return ctx && ctx->get_cparams().sched_async_cpu;
 }
 
+int llama_get_prefetch_weights_slots(const struct llama_context * ctx) {
+    return ctx ? ggml_backend_sched_get_prefetch_slots(ctx->get_sched(), GGML_SCHED_PREFETCH_DENSE) : 0;
+}
+
 int32_t llama_context::take_n_moe_pack_used() {
     const int32_t n = n_moe_pack_used_min;
     n_moe_pack_used_min = -1;

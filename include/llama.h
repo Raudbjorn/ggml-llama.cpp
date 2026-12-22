@@ -659,6 +659,11 @@ extern "C" {
     // LLAMA_ENABLE_INNERQ, a MoE cache provider session, or a worker that did not start)
     LLAMA_API bool llama_get_sched_async_cpu(const struct llama_context * ctx);
 
+    // Effective active staging slot count for dense weight prefetch (--prefetch-weights-slots):
+    // returns 0 when disabled, capped/reduced on OOM, or when no private-stream staging slots have
+    // been initialized yet. Query after warmup/compute to observe lazy initialization outcomes.
+    LLAMA_API int llama_get_prefetch_weights_slots(const struct llama_context * ctx);
+
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
