@@ -51,6 +51,15 @@ ggml_type llama_kv_cache_apply_moe_v_floor(
 // models) and returns the maximum n_head(il) / n_head_kv(il) ratio (>= 1).
 uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams);
 
+// Counts KV-bearing model layers in [0, hparams.n_layer()) (excluding recurrent
+// layers and shared-KV alias layers). Equals hparams.n_layer() on dense models.
+uint32_t llama_kv_cache_kv_layer_count(const llama_hparams & hparams);
+
+// Zero-based ordinal of layer il among KV-bearing model layers in
+// [0, hparams.n_layer()), or UINT32_MAX when il is out of range, recurrent,
+// or does not own a KV cache. Equals il on dense models.
+uint32_t llama_kv_cache_kv_layer_ordinal(const llama_hparams & hparams, uint32_t il);
+
 // Layer-adaptive per-layer KV precision override (TURBO_LAYER_ADAPTIVE env
 // var - see llama-kv-cache.cpp for the mode legend). Exposed, like the
 // resolver above, so a caller can predict whether a model will actually get

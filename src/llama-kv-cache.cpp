@@ -208,6 +208,31 @@ uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams) {
     return gqa_ratio > 0 ? gqa_ratio : 1;
 }
 
+uint32_t llama_kv_cache_kv_layer_count(const llama_hparams & hparams) {
+    uint32_t count = 0;
+    const uint32_t n_layer = hparams.n_layer();
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        if (hparams.has_kv(il) && !hparams.is_recr(il)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint32_t llama_kv_cache_kv_layer_ordinal(const llama_hparams & hparams, uint32_t il) {
+    const uint32_t n_layer = hparams.n_layer();
+    if (il >= n_layer || !hparams.has_kv(il) || hparams.is_recr(il)) {
+        return UINT32_MAX;
+    }
+    uint32_t ord = 0;
+    for (uint32_t i = 0; i < il; ++i) {
+        if (hparams.has_kv(i) && !hparams.is_recr(i)) {
+            ++ord;
+        }
+    }
+    return ord;
+}
+
 ggml_type llama_kv_cache_apply_moe_v_floor(
         uint32_t n_expert, ggml_type type_v, const char * env_val) {
     if (env_val != nullptr && env_val[0] == '0') {
@@ -258,7 +283,7 @@ int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer)
 ggml_type llama_kv_cache_turbo_layer_adaptive_type_k(
         int mode, ggml_type type_k, ggml_type /* type_v */, uint32_t il, uint32_t n_layer) {
     const bool is_turbo = ggml_type_is_turbo(type_k);
-    if (is_turbo && n_layer >= 8) {
+    if (is_turbo && n_layer >= 8 && il < n_layer) {
         if (mode == 1 && (il < 4 || il >= n_layer - 4)) {
             return GGML_TYPE_Q8_0;
         }
@@ -271,7 +296,7 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_k(
 
 ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
         int mode, ggml_type type_k, ggml_type type_v, uint32_t il, uint32_t n_layer) {
-    if (n_layer < 8) {
+    if (n_layer < 8 || il >= n_layer) {
         return type_v;
     }
     const bool is_turbo   = ggml_type_is_turbo(type_k);
@@ -352,6 +377,17 @@ llama_kv_cache::llama_kv_cache(
                        __func__, llm_arch_name(model.arch), hparams.n_expert,
                        ggml_type_name(type_v), ggml_type_name(resolved_v));
         type_v = resolved_v;
+    }
+
+    // Warn when turbo K remains active under extreme GQA (> 8:1), e.g. when
+    // TURBO_AUTO_ASYMMETRIC=0 or explicit asymmetric turbo K bypassed the upgrade.
+    if (ggml_type_is_turbo(type_k) && !hparams.is_mla() && model.arch != LLM_ARCH_DEEPSEEK4) {
+        const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
+        if (gqa_ratio > 8) {
+            LLAMA_LOG_WARN("%s: extreme GQA ratio (%u:1) with turbo K=%s may degrade quality; "
+                           "consider -ctk q8_0 -ctv %s\n",
+                           __func__, gqa_ratio, ggml_type_name(type_k), ggml_type_name(type_v));
+        }
     }
 
     // Include nextn-only layers even for an MTP draft with n_layer() == 0.
@@ -438,9 +474,12 @@ llama_kv_cache::llama_kv_cache(
     //   7 = Boundary V (recommended): first2+last2 V=q8_0, rest V=turbo2 (K unchanged)
     //
     // Selected once per cache construction -- deliberately NOT static: each
-    // cache must decide from its own type_v/model shape/env.
+    // cache must decide from its own type_v/model shape/env. Use KV-bearing
+    // layer count and ordinals so hybrid recurrent/SSM architectures target
+    // their actual boundary KV layers (identical to il / n_layer on dense models).
+    const uint32_t n_kv_layer = llama_kv_cache_kv_layer_count(hparams);
     const char * const turbo_layer_adaptive_env = getenv("TURBO_LAYER_ADAPTIVE");
-    const int adaptive_mode = llama_kv_cache_adaptive_mode(turbo_layer_adaptive_env, type_v, hparams.n_layer());
+    const int adaptive_mode = llama_kv_cache_adaptive_mode(turbo_layer_adaptive_env, type_v, n_kv_layer);
     // The quants-first q8_0 KV row layout is the default; set
     // GGML_SYCL_Q8_KV_QUANTS_FIRST=0 to fall back to canonical block rows.
     // The per-layer gate below still restricts it to SYCL q8_0 128-element heads.
@@ -457,13 +496,13 @@ llama_kv_cache::llama_kv_cache(
         // engage so users are not misled.
         const bool is_turbo_k = ggml_type_is_turbo(type_k);
         const bool is_turbo_v = ggml_type_is_turbo(type_v);
-        const bool n_layer_ok  = hparams.n_layer() >= 8;
+        const bool n_layer_ok  = n_kv_layer >= 8;
         const bool will_engage = n_layer_ok && (
             (llama_kv_cache_adaptive_mode_changes_k(adaptive_mode) && is_turbo_k) ||
             (llama_kv_cache_adaptive_mode_changes_v(adaptive_mode) && is_turbo_v));
         if (!will_engage) {
-            LLAMA_LOG_WARN("llama_kv_cache: layer-adaptive mode %d requested but inert for type_k=%s type_v=%s n_layer=%u (ignored)\n",
-                adaptive_mode, ggml_type_name(type_k), ggml_type_name(type_v), hparams.n_layer());
+            LLAMA_LOG_WARN("llama_kv_cache: layer-adaptive mode %d requested but inert for type_k=%s type_v=%s n_kv_layer=%u (ignored)\n",
+                adaptive_mode, ggml_type_name(type_k), ggml_type_name(type_v), n_kv_layer);
         } else if (turbo_layer_adaptive_env != nullptr) {
             LLAMA_LOG_INFO("llama_kv_cache: layer-adaptive mode %d enabled (env)\n", adaptive_mode);
         } else {
@@ -561,11 +600,12 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
+        const uint32_t kv_ord = llama_kv_cache_kv_layer_ordinal(hparams, il);
         const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
-                adaptive_mode, type_k, type_v, il, hparams.n_layer());
+                adaptive_mode, type_k, type_v, kv_ord, n_kv_layer);
         const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
-                adaptive_mode, type_k, type_v, il, hparams.n_layer());
-        if (il == 0 && ggml_type_is_turbo(type_v) && hparams.n_layer() >= 8) {
+                adaptive_mode, type_k, type_v, kv_ord, n_kv_layer);
+        if (kv_ord == 0 && ggml_type_is_turbo(type_v) && n_kv_layer >= 8) {
             switch (adaptive_mode) {
                 case 5: LLAMA_LOG_INFO("llama_kv_cache: Boundary V mode 5: first2+last2 V=turbo4, rest V=turbo2\n"); break;
                 case 6: LLAMA_LOG_INFO("llama_kv_cache: V-only LA mode 6: last8 V=turbo4, rest V=turbo2\n"); break;

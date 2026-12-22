@@ -280,6 +280,69 @@ static void test_gqa_width_eff() {
     check((int) llama_kv_cache_gqa_width_eff(640, 160, 256), 1024, "padded head 160 -> 256 scales 4-head width");
 }
 
+static void test_hybrid_kv_layer_ordinals() {
+    // Dense 32-layer model: kv_layer_count == n_layer and kv_ord == il.
+    llama_hparams dense = {};
+    dense.n_layer_all = 32;
+    dense.n_layer_nextn = 0;
+    std::iota(dense.kv_source_impl.begin(), dense.kv_source_impl.end(), 0);
+    check((int) llama_kv_cache_kv_layer_count(dense), 32, "dense model has 32 KV layers");
+    check((int) llama_kv_cache_kv_layer_ordinal(dense, 0), 0, "dense layer 0 -> ord 0");
+    check((int) llama_kv_cache_kv_layer_ordinal(dense, 31), 31, "dense layer 31 -> ord 31");
+    check(llama_kv_cache_kv_layer_ordinal(dense, 32) == UINT32_MAX ? 1 : 0, 1, "dense out-of-range -> UINT32_MAX");
+
+    // Hybrid Qwen3.5/Ornith-style 40-layer model + 1 MTP nextn layer:
+    // 30 recurrent layers and 10 full-attention KV layers at indices 3, 7, ..., 39.
+    llama_hparams hybrid = {};
+    hybrid.n_layer_all = 41;
+    hybrid.n_layer_nextn = 1;
+    std::iota(hybrid.kv_source_impl.begin(), hybrid.kv_source_impl.end(), 0);
+    for (uint32_t il = 0; il < 40; ++il) {
+        hybrid.is_recr_impl[il] = (il % 4 != 3) ? 1 : 0;
+    }
+    hybrid.is_recr_impl[40] = 0; // MTP nextn layer
+
+    const uint32_t n_kv = llama_kv_cache_kv_layer_count(hybrid);
+    check((int) n_kv, 10, "hybrid 40-layer 3:1 model has 10 KV layers");
+    check(llama_kv_cache_kv_layer_ordinal(hybrid, 0) == UINT32_MAX ? 1 : 0, 1, "recurrent layer 0 has no KV ordinal");
+    check(llama_kv_cache_kv_layer_ordinal(hybrid, 40) == UINT32_MAX ? 1 : 0, 1, "MTP nextn layer 40 excluded from KV ordinals");
+    check((int) llama_kv_cache_kv_layer_ordinal(hybrid, 3), 0, "first KV layer 3 -> ord 0");
+    check((int) llama_kv_cache_kv_layer_ordinal(hybrid, 7), 1, "second KV layer 7 -> ord 1");
+    check((int) llama_kv_cache_kv_layer_ordinal(hybrid, 35), 8, "penultimate KV layer 35 -> ord 8");
+    check((int) llama_kv_cache_kv_layer_ordinal(hybrid, 39), 9, "last KV layer 39 -> ord 9");
+
+    // Boundary V (mode 7) protects first 2 (3, 7) and last 2 (35, 39) KV layers,
+    // not raw layer indices 0, 1, 38, 39 (which previously missed 3, 7, and 35).
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          llama_kv_cache_kv_layer_ordinal(hybrid, 3), n_kv), GGML_TYPE_Q8_0, "hybrid boundary V protects KV layer 3");
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          llama_kv_cache_kv_layer_ordinal(hybrid, 7), n_kv), GGML_TYPE_Q8_0, "hybrid boundary V protects KV layer 7");
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          llama_kv_cache_kv_layer_ordinal(hybrid, 11), n_kv), GGML_TYPE_TURBO2_0, "hybrid interior KV layer 11 stays turbo2");
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          llama_kv_cache_kv_layer_ordinal(hybrid, 35), n_kv), GGML_TYPE_Q8_0, "hybrid boundary V protects KV layer 35");
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          llama_kv_cache_kv_layer_ordinal(hybrid, 39), n_kv), GGML_TYPE_Q8_0, "hybrid boundary V protects KV layer 39");
+
+    // Out-of-range / UINT32_MAX ordinals (such as MTP nextn layer 40) must NOT wrap into
+    // >= n_layer - 4 / - 2 boundary promotion.
+    check(llama_kv_cache_turbo_layer_adaptive_type_k(1, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0,
+          UINT32_MAX, n_kv), GGML_TYPE_TURBO3_0, "UINT32_MAX ordinal leaves K unchanged");
+    check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+          UINT32_MAX, n_kv), GGML_TYPE_TURBO2_0, "UINT32_MAX ordinal leaves V unchanged");
+
+    // Shallow hybrid model (24 total layers, only 6 KV layers): < 8 KV layers stays uniform.
+    llama_hparams shallow_hybrid = {};
+    shallow_hybrid.n_layer_all = 24;
+    std::iota(shallow_hybrid.kv_source_impl.begin(), shallow_hybrid.kv_source_impl.end(), 0);
+    for (uint32_t il = 0; il < 24; ++il) {
+        shallow_hybrid.is_recr_impl[il] = (il % 4 != 3) ? 1 : 0;
+    }
+    check((int) llama_kv_cache_kv_layer_count(shallow_hybrid), 6, "24-layer 3:1 hybrid has 6 KV layers");
+    check(llama_kv_cache_adaptive_mode(nullptr, GGML_TYPE_TURBO2_0, llama_kv_cache_kv_layer_count(shallow_hybrid)),
+          0, "hybrid with < 8 KV layers stays uniform");
+}
+
 int main() {
     test_turbo_type_predicate();
     test_adaptive_mode_matrix();
@@ -313,6 +376,7 @@ int main() {
     test_cpu_rejects_quants_first_q8();
     test_turbo_head_dims();
     test_gqa_width_eff();
+    test_hybrid_kv_layer_ordinals();
 
     if (failures == 0) {
         std::printf("test-kv-cache-adaptive-mode: all cases PASS\n");
