@@ -637,7 +637,8 @@ class CollectSbomTest(unittest.TestCase):
             "driver_and_hardware": {
                 "kernel_release": "7.3.0-rc5",
                 "firmware": {
-                    "guc": {"name": "i915/dg2_guc_70.bin", "version": "70.83.0", "path": "/lib/firmware/i915/dg2_guc_70.bin.zst", "sha256": "1" * 64, "package": "linux-firmware-git 20261210-1"}
+                    "guc": {"name": "i915/dg2_guc_70.bin", "version": "70.83.0", "path": "/lib/firmware/i915/dg2_guc_70.bin.zst", "sha256": "1" * 64, "package": "linux-firmware-git 20261210-1"},
+                    "dmc": {"name": "i915/dg2_dmc_ver2_08.bin", "version": "2.08"},
                 },
             },
             "packages": {
@@ -661,9 +662,16 @@ class CollectSbomTest(unittest.TestCase):
                     "package": "",
                     "sha256": "3" * 64,
                 },
+                {
+                    "name": "libmtmd.so",
+                    "realpath": "/home/alice/build/bin/libmtmd.so",
+                    "category": "project",
+                    "sha256": "6" * 64,
+                },
             ],
             "artifacts": {
-                "llama-bench": {"realpath": "/home/alice/build/bin/llama-bench", "sha256": "4" * 64}
+                "llama-bench": {"realpath": "/home/alice/build/bin/llama-bench", "sha256": "4" * 64},
+                "libggml-sycl.so": {"realpath": "/home/alice/build/bin/libggml-sycl.so.1.2.0", "sha256": "3" * 64},
             },
             "inputs": [
                 {"name": "model.gguf", "realpath": "/home/alice/models/model.gguf", "size_bytes": 1024, "sha256": "5" * 64}
@@ -683,11 +691,20 @@ class CollectSbomTest(unittest.TestCase):
         self.assertEqual(by_ref["pkg:linux-firmware-git@20261210-1"]["type"], "operating-system")
         self.assertEqual(by_ref["lib:/usr/lib/libigdgmm.so.12.10.0"]["hashes"][0]["content"], "2" * 64)
         self.assertEqual(by_ref["fw:guc:i915/dg2_guc_70.bin"]["type"], "firmware")
+        self.assertIn({"name": "llama:package", "value": "linux-firmware-git 20261210-1"},
+                      by_ref["fw:guc:i915/dg2_guc_70.bin"]["properties"])
+        self.assertNotIn("llama:package", {p["name"] for p in by_ref["fw:dmc:i915/dg2_dmc_ver2_08.bin"]["properties"]})
         self.assertEqual(by_ref["artifact:llama-bench"]["type"], "application")
         self.assertEqual(by_ref["input:$HOME/models/model.gguf"]["type"], "data")
-        # Project libs in runtime_libraries are excluded to avoid duplicating built artifacts
+        # Only a matching artifact realpath covers a project library, even when the soname differs.
+        self.assertEqual(by_ref["artifact:libggml-sycl.so"]["hashes"][0]["content"], "3" * 64)
         self.assertNotIn("lib:$HOME/build/bin/libggml-sycl.so.1.2.0", by_ref)
+        self.assertEqual(by_ref["lib:$HOME/build/bin/libmtmd.so"]["hashes"][0]["content"], "6" * 64)
         self.assertNotIn("/home/alice", json.dumps(cdx))
+
+        probe_only = SBOM.to_cyclonedx({"runtime_libraries": redacted["runtime_libraries"]})
+        libs = {c["bom-ref"]: c for c in probe_only["components"]}
+        self.assertEqual(libs["lib:$HOME/build/bin/libggml-sycl.so.1.2.0"]["hashes"][0]["content"], "3" * 64)
 
         # Null-safety on sparse/null SBOM
         sparse_cdx = SBOM.to_cyclonedx({"source": None, "compile": None, "packages": None, "runtime_libraries": None})

@@ -1552,12 +1552,19 @@ def to_cyclonedx(sbom: dict[str, Any], purl_prefix: str | None = None) -> dict[s
             ],
         })
 
-    # 2. External runtime shared libraries (linked + dlopen)
+    # 2. Runtime libraries not already covered by built artifacts
+    arts = sbom.get("artifacts") if isinstance(sbom.get("artifacts"), dict) else {}
+    artifact_paths = {
+        str(info.get("realpath") or info.get("path") or "")
+        for info in arts.values() if isinstance(info, dict)
+    }
     libs = sbom.get("runtime_libraries") if isinstance(sbom.get("runtime_libraries"), list) else []
     for lib in libs:
-        if not isinstance(lib, dict) or lib.get("category") == "project":
+        if not isinstance(lib, dict):
             continue
-        rpath = str(lib.get("realpath") or lib.get("name") or "")
+        rpath = str(lib.get("realpath") or lib.get("path") or lib.get("name") or "")
+        if lib.get("category") == "project" and rpath in artifact_paths:
+            continue
         ref = f"lib:{rpath}"
         if not rpath or ref in seen_refs:
             continue
@@ -1602,15 +1609,16 @@ def to_cyclonedx(sbom: dict[str, Any], purl_prefix: str | None = None) -> dict[s
             "properties": [
                 {"name": "llama:firmware_kind", "value": kind},
                 {"name": "llama:blob_path", "value": str(finfo.get("path") or "")},
-                {"name": "llama:package", "value": str(finfo.get("package") or "")},
             ],
         }
+        package = str(finfo.get("package") or "").strip()
+        if package:
+            entry["properties"].append({"name": "llama:package", "value": package})
         if finfo.get("sha256"):
             entry["hashes"] = [{"alg": "SHA-256", "content": str(finfo["sha256"])}]
         components.append(entry)
 
     # 4. Built project artifacts
-    arts = sbom.get("artifacts") if isinstance(sbom.get("artifacts"), dict) else {}
     for aname, ainfo in sorted(arts.items()):
         if not isinstance(ainfo, dict):
             continue
