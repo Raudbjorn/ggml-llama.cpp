@@ -32,9 +32,9 @@ def journal(seq, message=CTX, cursor=None, *, numbered=True):
     return json.dumps(obj) + "\n"
 
 
-def snapshot(*results, before=None, reader=None, **opts):
+def snapshot(*results, before=None, reader=None, boot_id=BOOT, **opts):
     runner = mock.Mock(side_effect=results)
-    snap = gf.snapshot_kernel_log(before=before, boot_id=BOOT, runner=runner,
+    snap = gf.snapshot_kernel_log(before=before, boot_id=boot_id, runner=runner,
                                   kmsg_reader=reader or mock.Mock(side_effect=PermissionError()), **opts)
     return snap, runner
 
@@ -126,6 +126,7 @@ class FaultTests(unittest.TestCase):
         # Early firmware records can disappear from the ring before the inventory runs.
         snap, runner = snapshot(done(journal(1, RESET)), boot_scan=True)
         self.assertEqual(runner.call_args.args[0][0], "journalctl")
+        self.assertNotIn("-n", runner.call_args.args[0])
         self.assertEqual(gf.scan_boot_faults(snap).faults, (RESET,))
         for failure in [done(err="permission denied"), done("-- No entries --\n")]:
             snap, _ = snapshot(failure, done("[ 1.23] ok"), boot_scan=True)
@@ -140,9 +141,11 @@ class FaultTests(unittest.TestCase):
     def test_journal_fallback_and_inclusive_cursor(self):
         for numbered in (True, False):
             anchor = journal(5, numbered=numbered)
-            before, _ = snapshot(PermissionError(), PermissionError(), FileNotFoundError(), FileNotFoundError(),
-                                 done(anchor))
+            before, runner = snapshot(PermissionError(), PermissionError(), FileNotFoundError(), FileNotFoundError(),
+                                      done(anchor))
             self.assertEqual(before.backend, "journalctl")
+            # Old boot history must not consume the measurement's capture budget.
+            self.assertEqual(runner.call_args.args[0][-2:], ("-n", "1"))
             blocked, runner = snapshot(before=before, allow_journalctl=False)
             runner.assert_not_called()
             self.assertEqual(blocked.error, "source_not_permitted")
@@ -151,9 +154,24 @@ class FaultTests(unittest.TestCase):
                 text = journal(5, cursor="alias", numbered=numbered) + delta
                 after, runner = snapshot(done(text), before=before)
                 self.assertIn("--cursor=cursor-5", runner.call_args.args[0])
+                self.assertNotIn("-n", runner.call_args.args[0])
                 self.assertEqual(gf.check_faults_since(before, after).legacy_faults(), expected)
             evicted, _ = snapshot(done(journal(7)), before=before)
             self.assertEqual(gf.check_faults_since(before, evicted).reason, "journal_cursor_evicted")
+
+    def test_empty_journal_message_is_a_valid_anchor(self):
+        anchor = journal(1, "", numbered=False)
+        before, _ = snapshot(PermissionError(), PermissionError(), done(anchor), allow_sudo=False)
+        self.assertIsNone(before.error)
+        after, _ = snapshot(done(anchor + journal(2, RESET)), before=before)
+        self.assertEqual(gf.check_faults_since(before, after).legacy_faults(), [RESET])
+
+    def test_explicit_boot_uuid_matches_the_journal(self):
+        uuid = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA\n"
+        before, _ = snapshot(done(journal(1)), boot_id=uuid, boot_scan=True)
+        self.assertEqual(before.boot_id, BOOT)
+        after, _ = snapshot(done(journal(1)), before=before)
+        self.assertTrue(gf.check_faults_since(before, after).is_clean)
 
     def test_zero_exit_does_not_prove_access(self):
         for result in [PermissionError(), done("-- No entries --"), done(), done(err="No journal files were found."),

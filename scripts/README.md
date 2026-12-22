@@ -37,8 +37,10 @@ The baseline selects nonblocking `/dev/kmsg`, raw or default `dmesg`
 (with a noninteractive `sudo -n` fallback), then the current boot's kernel
 journal. The endpoint must use the same source and boot. Sequence numbers,
 unfiltered timestamped overlap or an inclusive journal cursor establish
-the window before filtering. A verified render-node PCI address excludes
-other devices while retaining driver messages without an address.
+the window before filtering. For journal measurements the baseline holds
+only the latest entry. The endpoint includes that entry to verify continuity
+and the delta counts only newer entries. A verified render-node PCI address
+excludes other devices while retaining driver messages without an address.
 
 Check `kernel_gpu_fault_status`, `kernel_gpu_fault_backend` and
 `kernel_gpu_fault_reason` in result JSON. Fault samples are capped at 20.

@@ -269,7 +269,7 @@ def _journal(text: str, boot_id: str) -> LogSnapshot:
                 raise ValueError
             message = _message(item["MESSAGE"])
             cursor = item["__CURSOR"]
-            if not isinstance(cursor, str) or not cursor or "\0" in cursor or not message:
+            if not isinstance(cursor, str) or not cursor or "\0" in cursor:
                 raise ValueError
             mono = item["__MONOTONIC_TIMESTAMP"]
             if not str(mono).isdigit():
@@ -296,7 +296,7 @@ def snapshot_kernel_log(*, before: LogSnapshot | None = None, runner: Callable =
     if before is not None and before.error:
         return before
     try:
-        boot = boot_id or BOOT_ID.read_text().strip().replace("-", "")
+        boot = (BOOT_ID.read_text() if boot_id is None else boot_id).strip().replace("-", "").lower()
     except OSError:
         return LogSnapshot("unavailable", error="boot_id_unreadable")
     if not boot:
@@ -326,13 +326,14 @@ def snapshot_kernel_log(*, before: LogSnapshot | None = None, runner: Callable =
                     if not before.last:
                         return LogSnapshot(backend, error="missing_journal_anchor")
                     cmd = (*cmd, "--cursor=" + before.last.cursor)
+                elif backend == "journalctl" and not boot_scan:
+                    cmd = (*cmd, "-n", "1")
                 result = runner(cmd, timeout=timeout)
                 # journalctl may exit successfully with only a restricted-access warning.
                 if result.returncode or result.stderr.strip() or result.stdout.strip() == "-- No entries --":
                     failures.append(backend + "_unreadable")
                     continue
                 if backend == "journalctl":
-                    # A full current-boot read doubles as the usability probe for a new window.
                     snap = _journal(result.stdout, boot)
                 else:
                     if result.stdout.count("\n") > MAX_RECORDS:
