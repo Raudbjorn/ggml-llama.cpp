@@ -452,6 +452,213 @@ class CollectSbomTest(unittest.TestCase):
             self.assertEqual(rc_127, 127)
             self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["command"]["returncode"], 127)
 
+    def test_parse_sycl_device_probe_banner_and_macro_diff(self) -> None:
+        banner = "\n".join([
+            "Build with Macros:",
+            "  GGML_SYCL_DNNL: yes",
+            "  GGML_SYCL_F16: yes",
+            "  GGML_SYCL_GRAPH: yes",
+            "Running with Environment Variables:",
+            "  GGML_SYCL_XMX_GATHER_EFFECTIVE: JIT",
+            "  GGML_SYCL_FA_LARGE_GRF: 0 (effective mode; 256-GRF FA variants compiled: 0)",
+            "  GGML_AUTH_TOKEN: should-be-scrubbed",
+            "Found 1 SYCL devices:",
+        ])
+        macros, eff_env = SBOM.parse_sycl_device_probe_banner(banner)
+        self.assertEqual(macros, {"GGML_SYCL_DNNL": "yes", "GGML_SYCL_F16": "yes", "GGML_SYCL_GRAPH": "yes"})
+        self.assertEqual(eff_env["GGML_SYCL_XMX_GATHER_EFFECTIVE"], "JIT")
+        self.assertNotIn("GGML_AUTH_TOKEN", eff_env)
+
+        base = {
+            "source": {"commit": "111", "dirty": False},
+            "compile": {},
+            "toolchain": {"tools": {}},
+            "runtime_probe": {"sycl_compiled_macros": dict(macros)},
+            "driver_and_hardware": {"kernel_release": "7.3", "firmware": {}, "gpus": []},
+            "runtime_libraries": [],
+            "artifacts": {},
+            "runtime_env": {},
+        }
+        cand = json.loads(json.dumps(base))
+        cand["runtime_probe"]["sycl_compiled_macros"]["GGML_SYCL_DNNL"] = "no"
+        self.assertNotEqual(SBOM.compute_stack_fingerprint(base), SBOM.compute_stack_fingerprint(cand))
+
+        diff = SBOM.diff_sboms(base, cand)
+        self.assertGreaterEqual(diff["critical_count"], 1)
+        self.assertIn(
+            ("CRITICAL", "runtime_probe_macro", "GGML_SYCL_DNNL"),
+            {(c["severity"], c["section"], c["key"]) for c in diff["changes"]},
+        )
+        md = SBOM.render_markdown(base)
+        self.assertIn("Compiled SYCL Macros (binary)", md)
+        self.assertIn("GGML_SYCL_DNNL=yes", md)
+
+    def test_detect_build_run_drift_and_markdown_warning(self) -> None:
+        compile_sec = {
+            "cmake_snapshot": {
+                "host": {"kernel_release": "7.3.0-rc5"},
+                "compilers": {
+                    "c_compiler_version": "2026.2.0",
+                    "cxx_compiler_version": "2026.2.0",
+                },
+                "sycl": {"dnnl_version": "3.13.2"},
+                "tool_hashes": {
+                    "c_compiler": "a" * 64,
+                    "cxx_compiler": "b" * 64,
+                    "oneapi_llvm_spirv": "c" * 64,
+                    "system_llvm_spirv": "d" * 64,
+                    "ocloc": "e" * 64,
+                },
+            },
+            "header_versions": {"dnnl_header": "3.13.2"},
+        }
+        toolchain = {
+            "tools": {
+                "c_compiler": {"version": "icx 2026.2.0 (20261001)", "sha256": "a" * 64},
+                "cxx_compiler": {"version": "icpx 2026.2.0 (20261001)", "sha256": "b" * 64},
+                "oneapi_llvm_spirv": {"version": "LLVM 23.1.1", "sha256": "c" * 64},
+                "system_llvm_spirv": {"version": "LLVM 24.0.0", "sha256": "d" * 64},
+                "ocloc": {"version": "22.43.24558", "sha256": "e" * 64},
+            }
+        }
+        driver_hw = {"kernel_release": "7.3.0-rc5"}
+        # Clean match produces no drift warnings
+        self.assertEqual(SBOM.detect_build_run_drift(compile_sec, toolchain, driver_hw), [])
+
+        # Null/empty safety
+        self.assertEqual(SBOM.detect_build_run_drift(None, None, None), [])
+        self.assertEqual(SBOM.detect_build_run_drift({"cmake_snapshot": None}, {"tools": None}, {}), [])
+
+        # Introduce kernel, compiler version, hash-only ocloc/spirv, and oneDNN drift
+        drifted_tc = json.loads(json.dumps(toolchain))
+        drifted_tc["tools"]["cxx_compiler"]["version"] = "icpx 2026.3.0 (20270101)"
+        drifted_tc["tools"]["cxx_compiler"]["sha256"] = "9" * 64
+        drifted_tc["tools"]["ocloc"]["sha256"] = "8" * 64
+        drifted_tc["tools"]["system_llvm_spirv"]["sha256"] = "7" * 64
+        drifted_comp = json.loads(json.dumps(compile_sec))
+        drifted_comp["header_versions"]["dnnl_header"] = "3.14.0"
+        drifted_dh = {"kernel_release": "7.4.0-xe"}
+
+        drift = SBOM.detect_build_run_drift(drifted_comp, drifted_tc, drifted_dh)
+        by_field = {d["field"]: d for d in drift}
+        self.assertEqual(by_field["host.kernel_release"]["severity"], "CRITICAL")
+        self.assertEqual(by_field["toolchain.cxx_compiler.version"]["severity"], "CRITICAL")
+        # Version drift for cxx_compiler must not double-emit hash drift
+        self.assertNotIn("toolchain.cxx_compiler.sha256", by_field)
+        self.assertEqual(by_field["toolchain.ocloc.sha256"]["severity"], "CRITICAL")
+        self.assertEqual(by_field["toolchain.system_llvm_spirv.sha256"]["severity"], "WARN")
+        self.assertEqual(by_field["sdk.dnnl_version"]["severity"], "CRITICAL")
+
+        md = SBOM.render_markdown({
+            "sbom_fingerprint": "0123456789abcdef",
+            "collected_at_utc": "2026-12-22T00:00:00Z",
+            "source": {"commit": "a" * 40, "commit_short": "a" * 12, "branch": "master", "dirty": False},
+            "compile": drifted_comp,
+            "build_vs_run_drift": drift,
+            "toolchain": drifted_tc,
+            "driver_and_hardware": drifted_dh,
+            "runtime_libraries": [],
+            "artifacts": {},
+            "packages": {},
+            "runtime_env": {},
+        })
+        self.assertIn("WARNING (Build-vs-Run Drift)", md)
+        self.assertIn("host.kernel_release", md)
+        self.assertTrue(all(ord(ch) <= 127 for ch in md))
+
+    def test_to_cyclonedx_export_and_cli_formats(self) -> None:
+        sample = {
+            "sbom_fingerprint": "0123456789abcdef",
+            "collected_at_utc": "2026-12-22T00:00:00Z",
+            "source": {"commit": "a" * 40, "commit_short": "aaaaaaaaaaaa", "branch": "master", "dirty": False},
+            "compile": {"build_mode": "JIT", "sycl_device_arch": ""},
+            "runtime_probe": {"sycl_compiled_macros": {"GGML_SYCL_F16": "yes"}},
+            "driver_and_hardware": {
+                "kernel_release": "7.3.0-rc5",
+                "firmware": {
+                    "guc": {"name": "i915/dg2_guc_70.bin", "version": "70.83.0", "path": "/lib/firmware/i915/dg2_guc_70.bin.zst", "sha256": "1" * 64, "package": "linux-firmware-git 20261210-1"}
+                },
+            },
+            "packages": {
+                "intel-gmmlib-git": "22.10.2-1",
+                "linux-firmware-git": "20261210-1",
+            },
+            "runtime_libraries": [
+                {
+                    "name": "libigdgmm.so.12",
+                    "realpath": "/usr/lib/libigdgmm.so.12.10.0",
+                    "category": "gmmlib",
+                    "load_mechanism": "dlopen",
+                    "package": "intel-gmmlib-git 22.10.2-1",
+                    "sha256": "2" * 64,
+                },
+                {
+                    "name": "libggml-sycl.so.1",
+                    "realpath": "/home/alice/build/bin/libggml-sycl.so.1.2.0",
+                    "category": "project",
+                    "load_mechanism": "linked",
+                    "package": "",
+                    "sha256": "3" * 64,
+                },
+            ],
+            "artifacts": {
+                "llama-bench": {"realpath": "/home/alice/build/bin/llama-bench", "sha256": "4" * 64}
+            },
+            "inputs": [
+                {"name": "model.gguf", "realpath": "/home/alice/models/model.gguf", "size_bytes": 1024, "sha256": "5" * 64}
+            ],
+        }
+        redacted = SBOM.redact_home_paths(sample, home_dir="/home/alice")
+        cdx = SBOM.to_cyclonedx(redacted, purl_prefix="pkg:alpm/arch")
+        self.assertEqual(cdx["bomFormat"], "CycloneDX")
+        self.assertEqual(cdx["specVersion"], "1.5")
+        self.assertTrue(cdx["serialNumber"].startswith("urn:uuid:"))
+        meta_props = {p["name"]: p["value"] for p in cdx["metadata"]["component"]["properties"]}
+        self.assertEqual(meta_props["llama:sycl_macro:GGML_SYCL_F16"], "yes")
+        self.assertEqual(meta_props["llama:sbom_fingerprint"], "0123456789abcdef")
+
+        by_ref = {c["bom-ref"]: c for c in cdx["components"]}
+        self.assertEqual(by_ref["pkg:intel-gmmlib-git@22.10.2-1"]["purl"], "pkg:alpm/arch/intel-gmmlib-git@22.10.2-1")
+        self.assertEqual(by_ref["pkg:linux-firmware-git@20261210-1"]["type"], "operating-system")
+        self.assertEqual(by_ref["lib:/usr/lib/libigdgmm.so.12.10.0"]["hashes"][0]["content"], "2" * 64)
+        self.assertEqual(by_ref["fw:guc:i915/dg2_guc_70.bin"]["type"], "firmware")
+        self.assertEqual(by_ref["artifact:llama-bench"]["type"], "application")
+        self.assertEqual(by_ref["input:$HOME/models/model.gguf"]["type"], "data")
+        # Project libs in runtime_libraries are excluded to avoid duplicating built artifacts
+        self.assertNotIn("lib:$HOME/build/bin/libggml-sycl.so.1.2.0", by_ref)
+        self.assertNotIn("/home/alice", json.dumps(cdx))
+
+        # Null-safety on sparse/null SBOM
+        sparse_cdx = SBOM.to_cyclonedx({"source": None, "compile": None, "packages": None, "runtime_libraries": None})
+        self.assertEqual(sparse_cdx["bomFormat"], "CycloneDX")
+
+        # CLI format checks (--format all, --format cyclonedx, --cyclonedx, error cases)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "all_out"
+            rc_all = SBOM.main(["--no-runtime-probe", "--format", "all", "--out-dir", str(out_dir)])
+            self.assertEqual(rc_all, 0)
+            self.assertTrue((out_dir / "sbom.json").is_file())
+            self.assertTrue((out_dir / "sbom.md").is_file())
+            self.assertTrue((out_dir / "sbom.cdx.json").is_file())
+            cdx_disk = json.loads((out_dir / "sbom.cdx.json").read_text(encoding="utf-8"))
+            self.assertEqual(cdx_disk["bomFormat"], "CycloneDX")
+
+            cdx_path = Path(td) / "single.cdx.json"
+            rc_cdx = SBOM.main(["--no-runtime-probe", "--format", "cyclonedx", "--output", str(cdx_path)])
+            self.assertEqual(rc_cdx, 0)
+            self.assertEqual(json.loads(cdx_path.read_text(encoding="utf-8"))["specVersion"], "1.5")
+
+            # --output with --format all rejected
+            self.assertEqual(
+                SBOM.main(["--no-runtime-probe", "--format", "all", "--output", str(Path(td) / "bad")]),
+                2,
+            )
+            # --diff with --format cyclonedx rejected
+            self.assertEqual(
+                SBOM.main(["--diff", str(out_dir / "sbom.json"), str(out_dir / "sbom.json"), "--format", "cyclonedx"]),
+                2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
