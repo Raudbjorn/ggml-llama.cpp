@@ -128,10 +128,12 @@ The build phase is the only concurrent phase. Correctness and benchmark legs
 are sequential on `level_zero:0` and fail closed unless the device's DRM client
 list (`scripts/perf/gpu_tenancy.py`, card and render nodes) is empty. The script
 never kills a holder. Benchmarking requires a valid correctness record for every
-tested geometry under the same source identity. Re-run `--phase correctness`
-for older manifests without an explicit clean fault status. Default identities hash HEAD,
-tracked diffs, and untracked contents; use `--tag` only when supplying an
-equally strong external identity. Benchmark output is one
+tested geometry under the same source identity. Older manifests without an
+explicit clean fault status require a new `--phase correctness` run. If the
+source identity changed, run `--phase build` first to create the matching
+binaries, or use `--phase all` with the models as shown above. Default
+identities hash HEAD, tracked diffs and untracked contents. Use `--tag` only
+when supplying an equally strong external identity. Benchmark output is one
 `product.json`/`product.md` pair per geometry and model, plus an atomically
 updated top-level `manifest.json`. Use `--phase build`, `correctness`, or
 `benchmark` to resume an individual phase against matching build directories.
