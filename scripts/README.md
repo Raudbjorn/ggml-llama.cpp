@@ -11,15 +11,48 @@ expect the oneAPI environment to be sourced first.
 | `audit-sycl-op-candidates.py` | Maps exported graph op IDs to `ggml_op` names and reports whether selected SYCL port candidates are present, absent, or already implemented. |
 | `collect-sbom.py` | Usable build + runtime SBOM collector, Markdown/JSON/CycloneDX 1.5 renderer (`--format all\|cyclonedx`, `--cyclonedx`), build-vs-run drift detector, `--diff [--fail-on-diff]` stack-drift comparator, and `-- <cmd>` benchmark/test wrapper. Combines CMake's `build-sbom-compile.json` (including configure-time host kernel and compiler/SPIR-V/ocloc hashes), `build-metadata.json`, compiler/SPIR-V/AOT toolchains, linked (`ldd`) + live `dlopen` (`LD_DEBUG=libs --list-devices`) libraries (oneAPI/SYCL/UR, MKL, oneDNN, TBB/TCM/UMF, Level Zero, NEO, IGC/OpenCL-Clang, gmmlib) with package owners and SHA-256s, compiled SYCL macros parsed from `--list-devices`, PCI GPU driver (`xe`/`i915`), GuC/DMC firmware blobs, sysfs tuning, and allowlisted runtime env. Also invocable via `ninja -C <build-dir> sbom`. |
 | `test_collect_sbom.py` | Unit tests for `collect-sbom.py` (env allowlist/secret scrubbing, library categorization, GuC/fault log parsing, CMake/header version parsing, `--list-devices` SYCL macro parsing, build-vs-run drift warnings, CycloneDX 1.5 export, critical-drift diffing, and `$HOME` redaction). |
-| `bench-a770-fork-unique.py` | Benchmarks fork-only A770 modes. Its `product` campaign enforces sole tenancy, alternates paired arms, discards sample 0, records raw JSON, confidence intervals, provenance, dmesg deltas, and effective KV bandwidth. `--candidate-bin-dir` compares separate builds and requires an explicit `--env`; omit it for environment-only comparisons. |
+| `bench-a770-fork-unique.py` | Benchmarks fork-only A770 modes. Its `product` campaign enforces sole tenancy, alternates paired arms, discards sample 0, records raw JSON, confidence intervals, provenance, kernel fault deltas, and effective KV bandwidth. `--candidate-bin-dir` compares separate builds and requires an explicit `--env`; omit it for environment-only comparisons. |
 | `bench-sycl-cold-jit.py` | Runs fail-closed, idle-render-node SYCL cold-start campaigns. It forces `SYCL_CACHE_PERSISTENT=0`, timestamps the first validated `llama-bench -o jsonl` row, bounds child shutdown, invalidates stale products, records the effective library path, preserves raw rows/stderr, discards sample 0, and summarizes cold latency plus pp512/tg128. |
-| `test_bench_a770_fork_unique.py` | Unit tests for the A770 product campaign, including pairing, input/timing validation, dmesg gating, environment routing, and separate candidate binaries. |
+| `test_bench_a770_fork_unique.py` | Unit tests for the A770 product campaign, including pairing, input/timing validation, kernel log gating, environment routing, and separate candidate binaries. |
 | `test_bench_sycl_cold_jit.py` | Unit tests for cold-run input/timing validation, shutdown deadlines, retained-sample statistics, provenance, and fail-closed render-node tenancy checks. |
 | `sweep-a770-mmvq-geometry.py` | Reproducible orchestrator for the valid subset of `MMV_Y={1,2,4}` x `MMVQ_NUM_SUBGROUPS={4,8,16,32}`; combinations above the A770's 1024-work-item limit are excluded before build. It builds isolated JIT binaries, requires same-identity correctness evidence, and benchmarks multiple models sequentially on `level_zero:0` against the `1x16` baseline. |
-| `test_sweep_a770_mmvq_geometry.py` | Unit tests for geometry bounds/naming, exact correctness parsing, source identity, dmesg overlap, device selection, and fail-closed render-node tenancy checks. |
+| `test_sweep_a770_mmvq_geometry.py` | Unit tests for geometry bounds/naming, exact correctness parsing, source identity, kernel log continuity, device selection, and fail-closed render-node tenancy checks. |
 | `validate-dense-turbo4-capacity.sh` | Runs the dense low-GQA turbo4 capacity/quality validation workflow and preserves the paired evidence used by the research queue. |
 | `turbo-quality-gate.sh` | Pre-push TurboQuant correctness, perplexity, and context-scaling gate. Strict mode rejects skips, XFAILs, and XPASSes. |
 | `bench-smem-m5.sh` | Apple M5 Max experiment comparing shared-memory pre-dequantization with a baseline at multiple context depths. It is not an A770 runner. |
+
+### A770 kernel fault checks
+
+The [shared detector](perf/gpu_faults.py) checks Intel `xe` and `i915` records
+in either driver/event order. The MMVQ sweep, submission, paired A770 and
+speculative benchmarks, their verification helpers and the SBOM wrapper use it.
+
+| Status | Evidence | Benchmark gate |
+| --- | --- | --- |
+| `clean` | The observed window was continuous and contained no matching events | Eligible |
+| `fault` | The window contained at least one matching event | Reject |
+| `unknown` | Access or continuity could not be verified | Reject |
+
+The baseline selects nonblocking `/dev/kmsg`, raw or default `dmesg`
+(with a noninteractive `sudo -n` fallback), then the current boot's kernel
+journal. The endpoint must use the same source and boot. Sequence numbers,
+unfiltered timestamped overlap or an inclusive journal cursor establish
+the window before filtering. A verified render-node PCI address excludes
+other devices while retaining driver messages without an address.
+
+Check `kernel_gpu_fault_status`, `kernel_gpu_fault_backend` and
+`kernel_gpu_fault_reason` in result JSON. Fault samples are capped at 20.
+An incomplete window can still have observed events. The speculative
+harnesses' `.dmesg-before.txt` and `.dmesg-after.txt` files now contain
+JSON diagnostics instead of full host logs. Existing dumps are advisory.
+Journal ingestion can lag. A clean window cannot exclude a silent xe
+LR-mode stall, so keep workload timeouts and sole-tenancy checks.
+
+The SBOM inventory prefers the journal for retained boot and firmware
+records. `kernel_gpu_fault_count_this_boot` covers available records only.
+It and the wrapper's `new_gpu_fault_lines` are null when coverage is unknown.
+The wrapper preserves the command's exit code. Check its fault status
+separately. Run offline tests with `python3 -m unittest scripts.test_gpu_faults`.
 
 ### A770 dispatch comparisons
 
@@ -93,7 +126,8 @@ The build phase is the only concurrent phase. Correctness and benchmark legs
 are sequential on `level_zero:0` and fail closed unless the device's DRM client
 list (`scripts/perf/gpu_tenancy.py`, card and render nodes) is empty. The script
 never kills a holder. Benchmarking requires a valid correctness record for every
-tested geometry under the same source identity. Default identities hash HEAD,
+tested geometry under the same source identity. Re-run `--phase correctness`
+for older manifests without an explicit clean fault status. Default identities hash HEAD,
 tracked diffs, and untracked contents; use `--tag` only when supplying an
 equally strong external identity. Benchmark output is one
 `product.json`/`product.md` pair per geometry and model, plus an atomically
@@ -139,8 +173,10 @@ are required so discarding sample 0 leaves two values for a Student-t interval.
 | `tool_bench.py` | Python benchmark analysis and plotting tool with inline dependency metadata. |
 | `tool_bench.sh` | Shell entry point/wrapper for the benchmark tool workflow. |
 | `server-bench.py` | Measures throughput of a running OpenAI-compatible `llama-server` and writes console summaries and plots. |
+| `perf/gpu_faults.py` | [Kernel fault detection and evidence semantics](#a770-kernel-fault-checks). Offline tests in `test_gpu_faults.py`. |
+| `perf/bench_submission.py` | Submission benchmark with a campaign-wide kernel fault check. Offline tests in `test_bench_submission.py`. |
 | `perf/gpu_tenancy.py` | Shared sole-tenancy probe for the A770 harnesses (importable library and CLI: exit 0 idle, 70 held, 2 probe error). Reads the kernel's DRM client list (`sudo -n cat /sys/kernel/debug/dri/<bdf>/clients`), which covers `card0` and `renderD128` and sees processes that unprivileged `fuser` cannot; fails closed when the list cannot be read; marks each holder idle or active from two fdinfo `drm-cycles-*` samples (`sudo -n grep -r`). Never closes or signals a holder. Offline tests: `scripts/test_gpu_tenancy.py`. |
-| `perf/bench_ccs_mode.py` | Arc A770 `xe` `ccs_mode` (1 vs 2/4) single-server and two-concurrent-server experiment harness (#92). `measure` enforces `xe` driver, empty DRM client list, optional `--expect-ccs-mode`, and clean `dmesg` fault deltas while recording per-server decode/prefill rates, streaming first-token latency (TTFT), concurrent overlap ratio, and aggregate wall t/s; `compare` enforces same-boot comparison and emits a Markdown/JSON verdict. Offline tests: `scripts/test_bench_ccs_mode.py`. |
+| `perf/bench_ccs_mode.py` | Arc A770 `xe` `ccs_mode` (1 vs 2/4) single-server and two-concurrent-server experiment harness (#92). `measure` enforces `xe` driver, empty DRM client list, optional `--expect-ccs-mode`, and clean kernel fault checks while recording per-server decode/prefill rates, streaming first-token latency (TTFT), concurrent overlap ratio, and aggregate wall t/s; `compare` enforces same-boot comparison and emits a Markdown/JSON verdict. Offline tests: `scripts/test_bench_ccs_mode.py`. |
 | `perf/bench_spec.py` | A770 SYCL speculative-decoding and KV-type HTTP benchmark harness. Launches `llama-server`, executes fixed prompts, and records request/server evidence. `MODE=ab` runs a paired A/B of two server builds (ABBA launches, sole-tenancy gate, paired 95% CIs). |
 | `perf/bench_spec_speed.py` | Explicit qualified stochastic experiment using the existing HTTP, tenancy, fault, and process-ownership helpers. Requires a frozen four-model manifest and independent distribution/route qualification; paired-block max-t analysis preserves within-launch correlations. Offline tests: `python3 -m unittest scripts.test_bench_spec_speed`. |
 | `perf/prompts.jsonl` | Normal prompt fixture for speculative-decoding comparisons. |

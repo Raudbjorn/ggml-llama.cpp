@@ -409,8 +409,8 @@ measuring is two servers sharing the card. See "Open" below.
 4. A fault gate must match a line that names either driver and a failure term, in either order:
    i915 logs `Fence expiration time out i915-<bdf>:...` with the driver after the event, xe logs
    `Timedout job` and `Fault response: Unsuccessful`. The runbook command above does that with two
-   greps; `scripts/perf/bench_spec.py` (`is_gpu_fault`) does the same. The older harnesses in
-   `scripts/` miss at least the spaced and past-tense timeouts and page faults.
+   greps. The shared detector in `scripts/perf/gpu_faults.py` checks log continuity before
+   matching faults. Both `fault` and `unknown` invalidate measurements.
 5. Do not design for concurrent compute queues. With one CCS enabled, two SYCL queues run
    their kernels one after another (i915: from source, doc 09-28; xe: expected with
    `ccs_mode` = 1, not measured).

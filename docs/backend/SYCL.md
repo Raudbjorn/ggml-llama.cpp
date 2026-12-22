@@ -167,6 +167,11 @@ NA
 
 ## Performance Reference
 
+For A770 measurements, use the [shared kernel fault checks](../../scripts/README.md#a770-kernel-fault-checks)
+in `scripts/perf/gpu_faults.py`. Both `fault` and `unknown` invalidate the run.
+Keep the workload timeout even with a clean log. An xe LR-mode queue can stall
+silently and a journal entry can arrive after the final read.
+
 
 To get the supported LLMs, GPUs, and performance reference, please check [Performance of llama.cpp on Intel GPU with SYCL backend](https://github.com/ggml-org/llama.cpp/discussions/23313).
 
