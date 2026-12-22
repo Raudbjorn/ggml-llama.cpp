@@ -208,25 +208,36 @@ uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams) {
     return gqa_ratio > 0 ? gqa_ratio : 1;
 }
 
-uint32_t llama_kv_cache_kv_layer_count(const llama_hparams & hparams) {
+bool llama_kv_cache_layer_owns_kv(llm_arch arch, const llama_hparams & hparams, uint32_t il) {
+    if (il >= hparams.n_layer()) {
+        return false;
+    }
+    const bool parallel_hybrid =
+            arch == LLM_ARCH_FALCON_H1 ||
+            arch == LLM_ARCH_INKLING2 ||
+            arch == LLM_ARCH_INKLING2_LOOP ||
+            arch == LLM_ARCH_ZAYA1;
+    return hparams.has_kv(il) && hparams.n_head_kv(il) > 0 && (parallel_hybrid || !hparams.is_recr(il));
+}
+
+uint32_t llama_kv_cache_kv_layer_count(llm_arch arch, const llama_hparams & hparams) {
     uint32_t count = 0;
     const uint32_t n_layer = hparams.n_layer();
     for (uint32_t il = 0; il < n_layer; ++il) {
-        if (hparams.has_kv(il) && !hparams.is_recr(il)) {
+        if (llama_kv_cache_layer_owns_kv(arch, hparams, il)) {
             ++count;
         }
     }
     return count;
 }
 
-uint32_t llama_kv_cache_kv_layer_ordinal(const llama_hparams & hparams, uint32_t il) {
-    const uint32_t n_layer = hparams.n_layer();
-    if (il >= n_layer || !hparams.has_kv(il) || hparams.is_recr(il)) {
+uint32_t llama_kv_cache_kv_layer_ordinal(llm_arch arch, const llama_hparams & hparams, uint32_t il) {
+    if (!llama_kv_cache_layer_owns_kv(arch, hparams, il)) {
         return UINT32_MAX;
     }
     uint32_t ord = 0;
     for (uint32_t i = 0; i < il; ++i) {
-        if (hparams.has_kv(i) && !hparams.is_recr(i)) {
+        if (llama_kv_cache_layer_owns_kv(arch, hparams, i)) {
             ++ord;
         }
     }
@@ -252,7 +263,8 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
         const llama_model & model, const llama_hparams & hparams,
         ggml_type type_k, ggml_type type_v) {
     // Context validation must use the same effective K type as the cache.
-    if (!ggml_type_is_turbo(type_k) || hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4) {
+    if (!ggml_type_is_turbo(type_k) || hparams.is_mla() ||
+            model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
         return type_k;
     }
     const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
@@ -270,7 +282,7 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
 ggml_type llama_kv_cache_resolve_stream_type_v(
         const llama_model & model, const llama_hparams & hparams,
         ggml_type type_v) {
-    if (hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4) {
+    if (hparams.is_mla() || model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41) {
         return type_v;
     }
     return llama_kv_cache_apply_moe_v_floor(hparams.n_expert, type_v, getenv("TURBO_MOE_V_FLOOR"));
@@ -381,7 +393,8 @@ llama_kv_cache::llama_kv_cache(
 
     // Warn when turbo K remains active under extreme GQA (> 8:1), e.g. when
     // TURBO_AUTO_ASYMMETRIC=0 or explicit asymmetric turbo K bypassed the upgrade.
-    if (ggml_type_is_turbo(type_k) && !hparams.is_mla() && model.arch != LLM_ARCH_DEEPSEEK4) {
+    if (ggml_type_is_turbo(type_k) && !hparams.is_mla() &&
+            model.arch != LLM_ARCH_DEEPSEEK4 && model.arch != LLM_ARCH_DEEPSEEK41) {
         const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
         if (gqa_ratio > 8) {
             LLAMA_LOG_WARN("%s: extreme GQA ratio (%u:1) with turbo K=%s may degrade quality; "
@@ -477,7 +490,7 @@ llama_kv_cache::llama_kv_cache(
     // cache must decide from its own type_v/model shape/env. Use KV-bearing
     // layer count and ordinals so hybrid recurrent/SSM architectures target
     // their actual boundary KV layers (identical to il / n_layer on dense models).
-    const uint32_t n_kv_layer = llama_kv_cache_kv_layer_count(hparams);
+    const uint32_t n_kv_layer = llama_kv_cache_kv_layer_count(model.arch, hparams);
     const char * const turbo_layer_adaptive_env = getenv("TURBO_LAYER_ADAPTIVE");
     const int adaptive_mode = llama_kv_cache_adaptive_mode(turbo_layer_adaptive_env, type_v, n_kv_layer);
     // The quants-first q8_0 KV row layout is the default; set
@@ -520,7 +533,6 @@ llama_kv_cache::llama_kv_cache(
     bool warned_turbo_fa_dims  = false;
     bool warned_turbo_pad_cost = false;
 
-    const uint32_t n_model_layer = hparams.n_layer();
     uint32_t kv_ord_counter = 0;
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -532,7 +544,7 @@ llama_kv_cache::llama_kv_cache(
         // Advance model-wide KV ordinal before filter/share skips so split
         // caches (e.g. ISWA/hybrid) assign the same boundary ordinals as
         // llama_kv_cache_kv_layer_ordinal() and llama_init_from_model().
-        const uint32_t kv_ord = (il < n_model_layer && !hparams.is_recr(il))
+        const uint32_t kv_ord = llama_kv_cache_layer_owns_kv(model.arch, hparams, il)
             ? kv_ord_counter++
             : UINT32_MAX;
 

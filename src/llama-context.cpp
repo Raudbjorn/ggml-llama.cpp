@@ -5405,13 +5405,13 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     // applies to that layer's actual (unpadded) head dimension.
     const ggml_type resolved_type_k = llama_kv_cache_resolve_stream_type_k(*model, model->hparams, params.type_k, params.type_v);
     const ggml_type resolved_type_v = llama_kv_cache_resolve_stream_type_v(*model, model->hparams, params.type_v);
-    const uint32_t  n_kv_layer      = llama_kv_cache_kv_layer_count(model->hparams);
+    const uint32_t  n_kv_layer      = llama_kv_cache_kv_layer_count(model->arch, model->hparams);
     const int       adaptive_mode   = llama_kv_cache_turbo_layer_adaptive_mode(resolved_type_v, n_kv_layer);
 
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
         uint32_t kv_ord = 0;
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
+            if (!llama_kv_cache_layer_owns_kv(model->arch, model->hparams, il)) {
                 continue;
             }
             const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
@@ -5434,7 +5434,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         const bool is_mla = model->hparams.is_mla();
         uint32_t kv_ord = 0;
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (!model->hparams.has_kv(il) || model->hparams.is_recr(il)) {
+            if (!llama_kv_cache_layer_owns_kv(model->arch, model->hparams, il)) {
                 continue;
             }
             const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(

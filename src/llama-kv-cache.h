@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
@@ -25,7 +26,7 @@ struct llama_context;
 // the llama_kv_cache constructor will use, instead of the raw requested
 // type; the two must never diverge or the caller ends up validating (or
 // sizing) for a type the cache doesn't use.
-// Return type_k unchanged for non-turbo K, MLA, or DeepSeek4. Otherwise return
+// Return type_k unchanged for non-turbo K, MLA, or DeepSeek4/4.1. Otherwise return
 // Q8_0 for symmetric K/V on Qwen-family models or a max KV-bearing-layer GQA
 // ratio >= 6, unless TURBO_AUTO_ASYMMETRIC starts with '0'. Layer-adaptive
 // overrides are applied separately.
@@ -35,7 +36,7 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
 
 // MoE 4-bit V floor (B4): Mixture-of-Experts models (n_expert > 0) degrade
 // severely under 2-bit/3-bit turbo V caches. Return type_v unchanged for MLA,
-// DeepSeek4, non-MoE, non-turbo2/3 V, or when TURBO_MOE_V_FLOOR starts with '0'.
+// DeepSeek4/4.1, non-MoE, non-turbo2/3 V, or when TURBO_MOE_V_FLOOR starts with '0'.
 // Otherwise upgrade TURBO2_0/TURBO3_0 V to TURBO4_0.
 // Ordering invariant: call llama_kv_cache_resolve_stream_type_k() with the
 // requested type_v first, then resolve V, then compute layer-adaptive mode.
@@ -51,14 +52,19 @@ ggml_type llama_kv_cache_apply_moe_v_floor(
 // models) and returns the maximum n_head(il) / n_head_kv(il) ratio (>= 1).
 uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams);
 
-// Counts KV-bearing model layers in [0, hparams.n_layer()) (excluding recurrent
-// layers and shared-KV alias layers). Equals hparams.n_layer() on dense models.
-uint32_t llama_kv_cache_kv_layer_count(const llama_hparams & hparams);
+// Returns true when model layer il in [0, hparams.n_layer()) owns an attention
+// KV cache (has_kv, n_head_kv > 0, and non-recurrent except on parallel hybrids
+// that allocate both recurrent state and attention KV per layer).
+bool llama_kv_cache_layer_owns_kv(llm_arch arch, const llama_hparams & hparams, uint32_t il);
+
+// Counts KV-bearing model layers in [0, hparams.n_layer()) using
+// llama_kv_cache_layer_owns_kv(). Equals hparams.n_layer() on dense models.
+uint32_t llama_kv_cache_kv_layer_count(llm_arch arch, const llama_hparams & hparams);
 
 // Zero-based ordinal of layer il among KV-bearing model layers in
-// [0, hparams.n_layer()), or UINT32_MAX when il is out of range, recurrent,
-// or does not own a KV cache. Equals il on dense models.
-uint32_t llama_kv_cache_kv_layer_ordinal(const llama_hparams & hparams, uint32_t il);
+// [0, hparams.n_layer()), or UINT32_MAX when llama_kv_cache_layer_owns_kv()
+// is false. Equals il on dense models.
+uint32_t llama_kv_cache_kv_layer_ordinal(llm_arch arch, const llama_hparams & hparams, uint32_t il);
 
 // Layer-adaptive per-layer KV precision override (TURBO_LAYER_ADAPTIVE env
 // var - see llama-kv-cache.cpp for the mode legend). Exposed, like the
