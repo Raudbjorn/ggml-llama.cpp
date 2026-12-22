@@ -212,6 +212,10 @@ bool llama_kv_cache_layer_owns_kv(llm_arch arch, const llama_hparams & hparams, 
     if (il >= hparams.n_layer()) {
         return false;
     }
+    // Match the Nemotron-H attention filter even when FFN-only blocks declare KV heads.
+    if ((arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) && hparams.n_ff(il) != 0) {
+        return false;
+    }
     const bool parallel_hybrid =
             arch == LLM_ARCH_FALCON_H1 ||
             arch == LLM_ARCH_INKLING2 ||

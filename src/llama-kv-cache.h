@@ -53,8 +53,8 @@ ggml_type llama_kv_cache_apply_moe_v_floor(
 uint32_t llama_kv_cache_max_gqa_ratio(const llama_hparams & hparams);
 
 // Returns true when model layer il in [0, hparams.n_layer()) owns an attention
-// KV cache (has_kv, n_head_kv > 0, and non-recurrent except on parallel hybrids
-// that allocate both recurrent state and attention KV per layer).
+// KV cache. Excludes aliases, zero-KV-head layers, Nemotron-H FFN-only blocks
+// and recurrent layers unless a parallel hybrid also runs attention there.
 bool llama_kv_cache_layer_owns_kv(llm_arch arch, const llama_hparams & hparams, uint32_t il);
 
 // Counts KV-bearing model layers in [0, hparams.n_layer()) using

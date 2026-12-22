@@ -395,6 +395,17 @@ static void test_hybrid_kv_layer_ordinals() {
     check(llama_kv_cache_adaptive_mode(nullptr, GGML_TYPE_TURBO2_0,
           llama_kv_cache_kv_layer_count(LLM_ARCH_NEMOTRON_H_MOE, nemotron)), 0, "Nemotron-H-MoE with 6 KV layers stays uniform");
 
+    // As in test-llama-archs, Nemotron-H FFN-only blocks can have positive KV head counts.
+    nemotron = dense;
+    nemotron.n_ff_arr[30] = nemotron.n_ff_arr[31] = 512;
+    for (llm_arch arch : { LLM_ARCH_NEMOTRON_H, LLM_ARCH_NEMOTRON_H_MOE }) {
+        verify_sequential_ordinals(arch, nemotron, 30, "Nemotron-H excludes trailing FFN-only blocks");
+        check(llama_kv_cache_kv_layer_ordinal(arch, nemotron, 30) == UINT32_MAX, 1, "FFN-only block has no ordinal");
+        check(llama_kv_cache_turbo_layer_adaptive_type_v(7, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0,
+              llama_kv_cache_kv_layer_ordinal(arch, nemotron, 29), llama_kv_cache_kv_layer_count(arch, nemotron)),
+              GGML_TYPE_Q8_0, "Boundary V protects the last attention layer before FFN-only blocks");
+    }
+
     // Deci variable attention: attention-free/linear-attention layers have n_head_kv=0, is_recr=0.
     llama_hparams deci = {};
     deci.n_layer_all = 16;
