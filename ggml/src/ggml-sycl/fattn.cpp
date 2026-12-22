@@ -28,6 +28,8 @@
 #include <cstdlib>
 
 #ifdef GGML_SYCL_TESTING
+#include "ggml-sycl-test.h"
+
 // Pack every four-index combination, leaving the unused nibble set to catch leakage.
 static constexpr bool check_turbo3_v_indices(int offset) {
     for (unsigned bits = 0; bits < 4096; ++bits) {
@@ -619,7 +621,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 #ifndef GGML_SYCL_TURBO_QUANT
         return BEST_FATTN_KERNEL_NONE;
 #else
-        // Only VEC and the opt-in XMX kernel decode Turbo KV. Never stage it for a library or TILE.
+        // VEC and opt-in XMX decode Turbo KV and back up oneDNN prefill.
         const auto supported = [](ggml_type type) {
             // Match the compiled VEC pairs, not the full CPU turbo family.
             return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
@@ -848,6 +850,24 @@ bool ggml_backend_sycl_flash_attn_ext_uses_mkl(int device, const ggml_tensor * o
         ggml_sycl_get_best_fattn_kernel(device, op) == BEST_FATTN_KERNEL_MKL;
 }
 
+#ifdef GGML_SYCL_TESTING
+bool ggml_backend_sycl_test_onednn_enabled(int device, int64_t n_kv) {
+#if GGML_SYCL_DNNL
+    return g_ggml_sycl_fa_onednn && ggml_sycl_dnnl_has_optimized_gemm(device) &&
+           (g_ggml_sycl_fa_onednn_max_kv <= 0 || n_kv <= g_ggml_sycl_fa_onednn_max_kv);
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(n_kv);
+    return false;
+#endif
+}
+
+bool ggml_backend_sycl_test_uses_onednn(int device, const ggml_tensor * op) {
+    return op && op->op == GGML_OP_FLASH_ATTN_EXT &&
+           ggml_sycl_get_best_fattn_kernel(device, op) == BEST_FATTN_KERNEL_ONEDNN;
+}
+#endif
+
 static void ggml_sycl_fattn_run(ggml_backend_sycl_context & ctx, ggml_tensor * dst, best_fattn_kernel route) {
     switch (route) {
         case BEST_FATTN_KERNEL_NONE:
@@ -1021,16 +1041,15 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     if (!Q || !K || !V) {
         return extra;
     }
-    if (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type)) {
-        return extra; // Turbo VEC/XMX consume K and V in-place.
-    }
-
     const int64_t d = K->ne[0];
     const int64_t H = Q->ne[2];
     const int64_t q = Q->ne[1];
 
     // calculate the worst-case memory consumption across all kernels
     const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+    if (!onednn_supported && (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type))) {
+        return extra; // Native Turbo VEC/XMX consume K and V in place.
+    }
 
     const bool tile_needs_K = K->type != GGML_TYPE_F16;
     const bool tile_needs_V = V->type != GGML_TYPE_F16;
@@ -1043,11 +1062,8 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
         need_Q     = (size_t) H * q * d;
         need_out   = (size_t) H * q * d;
         need_scale = 1;
-        // an f16 cache is bound in place, so it needs no staging copy
-        if (!ggml_sycl_fattn_onednn_binds_kv(K, V)) {
-            need_K = (size_t) ggml_nelements(K);
-            need_V = (size_t) ggml_nelements(V);
-        }
+        need_K = ggml_sycl_fattn_onednn_can_bind(K) ? 0 : (size_t) ggml_nelements(K);
+        need_V = ggml_sycl_fattn_onednn_can_bind(V) ? 0 : (size_t) ggml_nelements(V);
     }
     if (tile_needs_K) {
         need_K = std::max(need_K, (size_t) ggml_nelements(K));
