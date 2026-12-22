@@ -5,7 +5,7 @@
 import ModelsSelectorListWrapper from './components/ModelsSelectorListWrapper.svelte';
 import ModelsSelectorWrapper from './components/ModelsSelectorWrapper.svelte';
 import { MODEL_ROW_WINDOW, SETTINGS_KEYS } from '#lib/constants/index.ts';
-import { ServerRole } from '#lib/enums/index.ts';
+import { ModelNameStyle, ServerRole } from '#lib/enums/index.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
@@ -86,7 +86,7 @@ describe('model selector order', () => {
 
 		settingsStore.config = {
 			...settingsStore.config,
-			[SETTINGS_KEYS.SHOW_ALL_MODEL_BADGES_IN_SELECTOR]: true
+			[SETTINGS_KEYS.MODEL_NAME_STYLE]: ModelNameStyle.DETAILED
 		};
 
 		await expect.element(row).toHaveTextContent('chat');
