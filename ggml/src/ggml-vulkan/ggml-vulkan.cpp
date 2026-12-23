@@ -2348,7 +2348,7 @@ std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const c
 }
 
 // Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
-static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize) {
+const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize) {
     struct entry {
         std::once_flag once;
         vk_compiled_shader shader;
@@ -20187,6 +20187,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return false;
                 }
                 ggml_type src0_type = op->src[0]->type;
+                const bool tq = src0_type == GGML_TYPE_TQ3_1S || src0_type == GGML_TYPE_TQ4_1S;
+                // TQ mat-vec kernels only read F32/F16 activations and write F32.
+                if (tq && (op->type != GGML_TYPE_F32 || (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16))) {
+                    return false;
+                }
                 // matmul paths bind these at their raw offset
                 for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{op->src[0], op->src[1], ggml_get_src_scale(op, 0)}) {
                     if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
@@ -20214,7 +20219,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                     // Keep this check independent of token count: weight placement probes
                     // prefill shapes even when the same experts will run in decode.
-                    if (src0_type == GGML_TYPE_TQ3_1S || src0_type == GGML_TYPE_TQ4_1S) {
+                    if (tq) {
                         // Without the rotated shader, prefill stages every expert as F16.
                         auto tq_mmp_nonempty = [&](bool f16acc) {
                             auto it = device->pipeline_matmul.find({src0_type, GGML_TYPE_F32, true, f16acc});
