@@ -1671,6 +1671,7 @@ int32_t llama_batch_ext_add_embd_tensor(llama_batch_ext * batch, llama_seq_id se
                 ggml_backend_tensor_set(dst, batch->embd.data() + t.embd_off, i*dst->nb[1], dst->nb[1]);
             }
         }
+        batch->embd.clear();
         batch->embd_tensor = dst;
         batch->n_embd = batch->n_embd_inp;
     }
@@ -1699,7 +1700,13 @@ bool llama_batch_ext_remove_last(llama_batch_ext * batch) {
         return false;
     }
     const auto & t = batch->tokens.back();
-    if (t.has_embd) {
+    if (t.has_embd && batch->embd_tensor) {
+        // Tensor rows use token indices, so popping the entry also drops its row.
+        if (std::none_of(batch->tokens.begin(), batch->tokens.end() - 1, [](const auto & row) { return row.has_embd; })) {
+            batch->embd_tensor = nullptr;
+            batch->n_embd = 0;
+        }
+    } else if (t.has_embd) {
         // rows are appended in set_token_embd() call order, not entry order, so the removed row can
         // sit anywhere in embd: erase exactly that row and move the rows stored after it down
         const size_t off = t.embd_off;

@@ -15,6 +15,16 @@
 
 #include "common.hpp"
 
+// Dispatch and graph capture must agree on whether the native strided kernel runs.
+static inline bool ggml_sycl_can_mul_mat_vec_nc(const ggml_tensor * src0, const ggml_tensor * src1) {
+    return (src0->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+            || src0->type == GGML_TYPE_BF16
+#endif
+           ) && src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float) &&
+           !ggml_is_contiguous(src0) && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+           src1->ne[1] == 1 && src1->ne[3] == 1;
+}
 
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,

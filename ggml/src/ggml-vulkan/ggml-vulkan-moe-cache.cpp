@@ -23,7 +23,7 @@
 // Register by calling ggml_vulkan_moe_cache_register() from
 // ggml_backend_vk_reg() after the backend reg struct is set up.
 
-#include "ggml-vulkan-types.h"
+#include "ggml-vulkan-common.h"
 
 #include "../ggml-quants.h"
 #include "../ggml-moe-cache-common.h"
@@ -430,15 +430,15 @@ static bool vk_buf_download(moe_cache_vulkan_device & dev, vk_buf & buf,
 }
 
 // ---------------------------------------------------------------------------
-// Pipeline loading from embedded SPIR-V
+// Pipeline loading from embedded shader recipes
 // ---------------------------------------------------------------------------
 
 static VkPipeline vk_create_pipeline(moe_cache_vulkan_device & dev,
-                                     const unsigned char * spv, uint64_t spv_len) {
+                                     const std::vector<uint32_t> & spv) {
     VkShaderModuleCreateInfo smci = {};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = spv_len;
-    smci.pCode = (const uint32_t *)spv;
+    smci.codeSize = spv.size() * sizeof(uint32_t);
+    smci.pCode = spv.data();
 
     VkShaderModule module = VK_NULL_HANDLE;
     if (vkCreateShaderModule(dev.vk_device, &smci, nullptr, &module) != VK_SUCCESS) {
@@ -462,8 +462,15 @@ static VkPipeline vk_create_pipeline(moe_cache_vulkan_device & dev,
 // Create a moe-cache kernel pipeline, logging the name on failure.
 static VkPipeline vk_moe_pipeline_create(moe_cache_vulkan_device & dev,
                                          const char * name,
-                                         const unsigned char * spv, uint64_t spv_len) {
-    VkPipeline pipeline = vk_create_pipeline(dev, spv, spv_len);
+                                         const char * data, size_t size) {
+    const auto & device = static_cast<ggml_backend_vk_context *>(dev.vk_backend->context)->device;
+    const std::string recipe = ggml_vk_shader_recipe(device, size, data);
+    const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
+    if (shader.spirv.empty()) {
+        MOE_CACHE_LOG("[moe-cache] Vulkan: %s: %s\n", name, shader.error.c_str());
+        return VK_NULL_HANDLE;
+    }
+    VkPipeline pipeline = vk_create_pipeline(dev, shader.spirv);
     if (!pipeline) {
         MOE_CACHE_LOG("[moe-cache] Vulkan: moe cache kernel missing: %s\n", name);
     }
