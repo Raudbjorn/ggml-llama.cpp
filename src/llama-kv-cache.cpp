@@ -661,7 +661,7 @@ llama_kv_cache::llama_kv_cache(
         const bool v_is_turbo = has_v && ggml_type_is_turbo(layer_type_v);
         // The layer's compute device, not the KV buffer's: with --no-kv-offload the cache sits in
         // host memory while flash attention can still be scheduled on the GPU.
-        ggml_backend_dev_t dev_attn = model.dev_layer(il);
+        ggml_backend_dev_t dev_attn = model.n_devices() ? model.dev_layer(il) : nullptr;
         const auto dev_attn_type =
                 dev_attn ? ggml_backend_dev_type(dev_attn) : GGML_BACKEND_DEVICE_TYPE_CPU;
         const bool dev_is_gpu = dev_attn_type == GGML_BACKEND_DEVICE_TYPE_GPU ||
@@ -725,7 +725,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa_eff, kv_size, n_stream) : nullptr;
 
         const bool quants_first_layer =
-            quants_first_requested &&
+            quants_first_requested && !in_file &&
             k != nullptr &&
             v != nullptr &&
             strstr(dev_name, "SYCL") != nullptr &&
@@ -766,13 +766,17 @@ llama_kv_cache::llama_kv_cache(
 
         // Allocate once, including when only V remains Turbo after the K upgrade.
         if (turbo_rotation == nullptr && (ggml_type_is_turbo(type_k) || ggml_type_is_turbo(type_v))) {
-            turbo_rotation = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 128);
+            ggml_context * ctx_turbo = ctx_for_buft(buft);
+            if (!ctx_turbo) {
+                throw std::runtime_error("failed to create ggml context for TurboQuant tensors");
+            }
+            turbo_rotation = ggml_new_tensor_2d(ctx_turbo, GGML_TYPE_F32, 128, 128);
             ggml_format_name(turbo_rotation, "turbo_rotation");
-            turbo_rotation_inv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 128);
+            turbo_rotation_inv = ggml_new_tensor_2d(ctx_turbo, GGML_TYPE_F32, 128, 128);
             ggml_format_name(turbo_rotation_inv, "turbo_rotation_inv");
 
             // InnerQ: per-channel scale_inv tensor (128 floats, initialized to all 1.0)
-            turbo_innerq_scale_inv = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, LLAMA_TURBO_INNERQ_CHANNELS);
+            turbo_innerq_scale_inv = ggml_new_tensor_1d(ctx_turbo, GGML_TYPE_F32, LLAMA_TURBO_INNERQ_CHANNELS);
             ggml_format_name(turbo_innerq_scale_inv, "turbo_innerq_scale_inv");
         }
     }
