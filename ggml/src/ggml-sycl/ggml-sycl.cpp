@@ -3009,10 +3009,9 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *dst,
     }
 }
 
-#if GGML_SYCL_DNNL
-// F32 GEMMs below this size (row_diff * src1_ncols * ne10) call oneMKL directly instead of oneDNN
+// F32 GEMMs below this size (row_diff * src1_ncols * ne10) avoid oneDNN overhead; small batches
+// (<= MMVQ_MAX_BATCH_SIZE) take the graph-capturable batched DMMV kernel instead of oneMKL.
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
-#endif
 
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
@@ -4007,8 +4006,14 @@ static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_
     const int64_t dmmv_x_required = (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) ? 1 :
                                     (src0->type == GGML_TYPE_F16) ?
                                     2*GGML_SYCL_DMMV_X : GGML_SYCL_DMMV_X;
+    const bool batched_f32 =
+        src0->type == GGML_TYPE_F32 &&
+        src1->ne[1] > 1 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+        (int64_t) src0->ne[1] * src1->ne[1] * src0->ne[0] < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
     return ggml_sycl_supports_dmmv(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1 &&
+           src0->ne[0] % dmmv_x_required == 0 && (src1->ne[1] == 1 || batched_f32) &&
            !ggml_type_is_turbo(src0->type);
 }
 

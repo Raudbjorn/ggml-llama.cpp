@@ -373,10 +373,10 @@ void test_mul_mat_id_glu(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtyp
     check_result(label, compare_f32(ref, got), 1e-4f, 0.9999f, gpu_det);
 }
 
-// 5. Native F32 and BF16 single-token DMMV accuracy and 10x repeatability check.
-void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, int64_t nrows, int64_t ncols) {
+// 5. Native F32 and BF16 single-token and small-batch (speculative verify) DMMV accuracy + repeatability check.
+void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, int64_t nrows, int64_t ncols, int64_t n_tokens = 1) {
     const auto h_w_f32 = make_sin_vec(ncols * nrows, 0.1f, 0.8f);
-    const auto h_x     = make_sin_vec(ncols, 0.7f, 0.2f);
+    const auto h_x     = make_sin_vec(ncols * n_tokens, 0.7f, 0.2f);
 
     std::vector<uint8_t> h_w(ggml_row_size(wtype, ncols) * nrows);
     if (wtype == GGML_TYPE_F32) {
@@ -390,7 +390,7 @@ void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, 
         struct ggml_context * ctx = ggml_init(p);
 
         ggml_tensor * w   = ggml_new_tensor_2d(ctx, wtype, ncols, nrows);
-        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, n_tokens);
         ggml_tensor * out = ggml_mul_mat(ctx, w, x);
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -400,7 +400,7 @@ void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, 
         ggml_backend_tensor_set(w, h_w.data(), 0, h_w.size());
         ggml_backend_tensor_set(x, h_x.data(), 0, ggml_nbytes(x));
 
-        std::vector<float> first(nrows), cur(nrows);
+        std::vector<float> first(nrows * n_tokens), cur(nrows * n_tokens);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
             ggml_backend_graph_compute(backend, gf);
@@ -425,8 +425,8 @@ void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, 
     const auto ref = run_on(cpu, 1, cpu_det);
     const auto got = run_on(sycl, 10, gpu_det);
     char label[64];
-    std::snprintf(label, sizeof(label), "dmmv %s (%lldx%lld, n=1)",
-                  ggml_type_name(wtype), (long long) nrows, (long long) ncols);
+    std::snprintf(label, sizeof(label), "dmmv %s (%lldx%lld, n=%lld)",
+                  ggml_type_name(wtype), (long long) nrows, (long long) ncols, (long long) n_tokens);
     check_result(label, compare_f32(ref, got), wtype == GGML_TYPE_F32 ? 1e-10f : 1e-5f, 0.999999f, gpu_det);
 }
 
@@ -457,6 +457,11 @@ int main() {
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 32, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 128, 2048);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 1, 2048, 5);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 5, 515, 3);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 255, 67, 4);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048, 5);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048, 8);
 
     ggml_backend_free(cpu);
     ggml_backend_free(sycl);
