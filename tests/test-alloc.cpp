@@ -1553,7 +1553,10 @@ static void test_borrowed_buffer_view_free_reset() {
     GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
     GGML_ASSERT(backend.context->reset_count == 1);
 
+    ggml_gallocr_ptr child(ggml_gallocr_new_child(galloc.get()));
     galloc.reset();
+    GGML_ASSERT(backend.context->reset_count == 1);
+    child.reset();
     GGML_ASSERT(backend.context->reset_count == 2);
     GGML_ASSERT(backend.context->allocated_total() == 0);
 }
@@ -1582,6 +1585,9 @@ static void test_borrowed_buffer_range_shared_buffer_type() {
     ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &backend.buffer_type };
     ggml_gallocr_ptr galloc(ggml_gallocr_new_n(bufts, 2));
     GGML_ASSERT(ggml_gallocr_set_buffer_range(galloc.get(), 1, workspace.get(), 16, 48));
+    ggml_gallocr_ptr child(ggml_gallocr_new_child(galloc.get()));
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(child.get(), 0) == 48);
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(child.get(), 1) == 0);
     GGML_ASSERT(!ggml_gallocr_set_buffer_range(galloc.get(), 0, workspace.get(), 16, 48));
     GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, node_buffer_ids, leaf_buffer_ids));
     GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
@@ -1992,6 +1998,36 @@ static ggml_tensor * make_scale_graph(ggml_context * ctx, ggml_cgraph * graph, s
     return out;
 }
 
+static void test_shared_borrowed_range() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_ptr workspace(ggml_backend_buft_alloc_buffer(&backend.buffer_type, 128));
+    ggml_gallocr_ptr parent(ggml_gallocr_new(&backend.buffer_type));
+    GGML_ASSERT(ggml_gallocr_set_buffer_range(parent.get(), 0, workspace.get(), 16, 48));
+    ggml_gallocr_ptr child(ggml_gallocr_new_child(parent.get()));
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(child.get(), 0) == 48);
+
+    auto [ctx, graph, ctx_ptr] = make_context();
+    make_scale_graph(ctx, graph, 16);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(child.get(), graph));
+    check_graph_in_buffer_range(graph, workspace.get(), 16, 48);
+
+    auto [big_ctx, big, big_ptr] = make_context();
+    make_scale_graph(big_ctx, big, 256);
+    GGML_ASSERT(!ggml_gallocr_reserve(child.get(), big));
+    GGML_ASSERT(backend.context->allocated_total() == 128);
+
+    // The child's cached plan must not reuse offsets from the previous range.
+    GGML_ASSERT(ggml_gallocr_clear_buffer_range(parent.get(), 0));
+    GGML_ASSERT(!ggml_gallocr_can_reuse(child.get()));
+    GGML_ASSERT(ggml_gallocr_set_buffer_range(parent.get(), 0, workspace.get(), 80, 48));
+    auto [new_ctx, fresh, new_ptr] = make_context();
+    make_scale_graph(new_ctx, fresh, 16);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(child.get(), fresh));
+    check_graph_in_buffer_range(fresh, workspace.get(), 80, 48);
+    GGML_ASSERT(ggml_gallocr_clear_buffer_range(child.get(), 0));
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(parent.get(), 0) == 0);
+}
+
 static ggml_backend_sched_ptr make_sched(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
     return ggml_backend_sched_ptr(ggml_backend_sched_new(&backend, &buft, 1, 16, false, false));
 }
@@ -2125,6 +2161,22 @@ static void test_sched_share_buffers_grow_fail() {
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
     GGML_ASSERT(out_a2->buffer != NULL);
 
+    // A failed growth must leave every alias available for a replacement range.
+    ggml_backend_buffer_type_t bufts[] = { buft, buft };
+    ggml_gallocr_ptr parent(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_ptr child(ggml_gallocr_new_child(parent.get()));
+    auto [ctx, graph, ctx_ptr] = make_context();
+    make_scale_graph(ctx, graph, 16);
+    GGML_ASSERT(ggml_gallocr_reserve(parent.get(), graph));
+    auto [big_ctx, big, big_ptr] = make_context();
+    make_scale_graph(big_ctx, big, 256);
+    GGML_ASSERT(!ggml_gallocr_reserve(child.get(), big));
+    ggml_backend_buffer_ptr workspace(ggml_backend_buft_alloc_buffer(buft, 96));
+    GGML_ASSERT(ggml_gallocr_set_buffer_range(parent.get(), 1, workspace.get(), 16, 48));
+    GGML_ASSERT(ggml_gallocr_reserve(child.get(), graph));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(child.get(), graph));
+    check_graph_in_buffer_range(graph, workspace.get(), 16, 48);
+
     test_alloc_limit = SIZE_MAX;
 }
 
@@ -2148,6 +2200,7 @@ int main(int argc, char ** argv) {
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
+    run("test_shared_borrowed_range", test_shared_borrowed_range);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
