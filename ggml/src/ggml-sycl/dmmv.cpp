@@ -2355,6 +2355,130 @@ static void mul_mat_vec_f32_sycl(const void * vx, const float * y, float * dst,
     });
 }
 
+// Compile-time NCOLS keeps tmp[NCOLS] in GRF registers (avoids private scratch spills in IGC).
+template <int NCOLS>
+static void mul_mat_vec_f32_batched_impl(const float * x, const float * y, float * dst,
+                                         const int ncols, const int nrows, const bool vec4,
+                                         dpct::queue_ptr stream) {
+    constexpr int rows_per_wg = 4;
+    const int n_wg = ceil_div(nrows, rows_per_wg);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_wg * rows_per_wg, WARP_SIZE),
+                              sycl::range<2>(rows_per_wg, WARP_SIZE)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int row  = (int) it.get_global_id(0);
+                const int lane = (int) it.get_local_id(1);
+                if (row >= nrows) {
+                    return;
+                }
+                float tmp[NCOLS];
+#pragma unroll
+                for (int c = 0; c < NCOLS; ++c) {
+                    tmp[c] = 0.0f;
+                }
+                if (vec4) {
+                    const int n4 = ncols / 4;
+                    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) row * ncols);
+                    const sycl::float4 * y4 = reinterpret_cast<const sycl::float4 *>(y);
+                    for (int i = lane; i < n4; i += WARP_SIZE) {
+                        const sycl::float4 xv = x4[i];
+#pragma unroll
+                        for (int c = 0; c < NCOLS; ++c) {
+                            tmp[c] += sycl::dot(xv, y4[(size_t) c * n4 + i]);
+                        }
+                    }
+                } else {
+                    const float * xr = x + (size_t) row * ncols;
+                    for (int i = lane; i < ncols; i += WARP_SIZE) {
+                        const float xv = xr[i];
+#pragma unroll
+                        for (int c = 0; c < NCOLS; ++c) {
+                            tmp[c] += xv * y[(size_t) c * ncols + i];
+                        }
+                    }
+                }
+                auto sg = it.get_sub_group();
+#pragma unroll
+                for (int c = 0; c < NCOLS; ++c) {
+                    const float v = sycl::reduce_over_group(sg, tmp[c], sycl::plus<float>());
+                    if (lane == 0) {
+                        dst[(size_t) c * nrows + row] = v;
+                    }
+                }
+            });
+    });
+}
+
+// Small-batch F32xF32 matmul (2 <= src1_ncols <= MMVQ_MAX_BATCH_SIZE) keeping tiny F32
+// routers/projections on a graph-capturable SYCL kernel instead of falling back to oneMKL.
+static void mul_mat_vec_f32_batched_sycl(const void * vx, const float * y, float * dst,
+                                         const int ncols, const int nrows, const int src1_ncols,
+                                         dpct::queue_ptr stream) {
+    GGML_ASSERT(src1_ncols >= 2 && src1_ncols <= MMVQ_MAX_BATCH_SIZE);
+    const float * x = static_cast<const float *>(vx);
+    const bool vec4 = (ncols % 4 == 0) && (((uintptr_t) x % 16) == 0) && (((uintptr_t) y % 16) == 0);
+
+    if (nrows <= 8 && ncols >= 512) {
+        constexpr int wg_size = 256;
+        constexpr int nwarps  = wg_size / WARP_SIZE;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> s_sum(sycl::range<1>(nwarps), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>((size_t) src1_ncols, (size_t) nrows * wg_size),
+                                  sycl::range<2>(1, wg_size)),
+                [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int col = (int) it.get_group(0);
+                    const int row = (int) it.get_group(1);
+                    const int tid = (int) it.get_local_id(1);
+                    const float * yc = y + (size_t) col * ncols;
+                    float tmp = 0.0f;
+                    if (vec4) {
+                        const int n4 = ncols / 4;
+                        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) row * ncols);
+                        const sycl::float4 * y4 = reinterpret_cast<const sycl::float4 *>(yc);
+                        for (int i = tid; i < n4; i += wg_size) {
+                            tmp += sycl::dot(x4[i], y4[i]);
+                        }
+                    } else {
+                        const float * xr = x + (size_t) row * ncols;
+                        for (int i = tid; i < ncols; i += wg_size) {
+                            tmp += xr[i] * yc[i];
+                        }
+                    }
+                    auto sg = it.get_sub_group();
+                    tmp = sycl::reduce_over_group(sg, tmp, sycl::plus<float>());
+                    if (sg.get_local_linear_id() == 0) {
+                        s_sum[sg.get_group_linear_id()] = tmp;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (tid < WARP_SIZE) {
+                        float v = 0.0f;
+                        for (int i = tid; i < nwarps; i += WARP_SIZE) {
+                            v += s_sum[i];
+                        }
+                        v = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (tid == 0) {
+                            dst[(size_t) col * nrows + row] = v;
+                        }
+                    }
+                });
+        });
+        return;
+    }
+
+    switch (src1_ncols) {
+        case 2: mul_mat_vec_f32_batched_impl<2>(x, y, dst, ncols, nrows, vec4, stream); break;
+        case 3: mul_mat_vec_f32_batched_impl<3>(x, y, dst, ncols, nrows, vec4, stream); break;
+        case 4: mul_mat_vec_f32_batched_impl<4>(x, y, dst, ncols, nrows, vec4, stream); break;
+        case 5: mul_mat_vec_f32_batched_impl<5>(x, y, dst, ncols, nrows, vec4, stream); break;
+        case 6: mul_mat_vec_f32_batched_impl<6>(x, y, dst, ncols, nrows, vec4, stream); break;
+        case 7: mul_mat_vec_f32_batched_impl<7>(x, y, dst, ncols, nrows, vec4, stream); break;
+        case 8: mul_mat_vec_f32_batched_impl<8>(x, y, dst, ncols, nrows, vec4, stream); break;
+        default: GGML_ABORT("mul_mat_vec_f32_batched_sycl: unsupported src1_ncols=%d", src1_ncols);
+    }
+}
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -2541,13 +2665,19 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_F32:
-            mul_mat_vec_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
+            if (src1_ncols == 1) {
+                mul_mat_vec_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
+            } else {
+                mul_mat_vec_f32_batched_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, (int) src1_ncols, stream);
+            }
             break;
         case GGML_TYPE_F16:
+            GGML_ASSERT(src1_ncols == 1);
             convert_mul_mat_vec_f16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
+            GGML_ASSERT(src1_ncols == 1);
             mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
