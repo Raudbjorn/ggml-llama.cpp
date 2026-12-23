@@ -458,6 +458,8 @@ int main() {
     test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 32, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 128, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 1, 2048, 5);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 5, 515, 3);
+    test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 255, 67, 4);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048, 5);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048, 8);
 
