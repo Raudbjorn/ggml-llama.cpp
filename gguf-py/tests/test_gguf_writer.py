@@ -97,6 +97,8 @@ def test_ptq1_quantize_cli_roundtrip(tmp_path, width, qtype):
     writer.close()
     subprocess.run([binary, "--pure", str(source), str(target), "PTQ1_0", "1"], check=True, capture_output=True)
     subprocess.run([binary, str(target), str(copied), "COPY", "1"], check=True, capture_output=True)
+    # The C++ writer emits all four dimensions, including the two singleton axes.
+    data = data[None, None, :, :]
     expected = quantize(data, qtype)
     for path in (target, copied):
         reader = GGUFReader(path)
