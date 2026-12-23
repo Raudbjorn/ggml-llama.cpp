@@ -261,7 +261,7 @@ def child_environment(server: Path, enabled: bool) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LLAMA_", "GGML_"))
            and k not in {"LD_PRELOAD", "LD_AUDIT"}}
     env.update(LLAMA_SPEC_CHAIN="0", LLAMA_DRAFT_TOP_K="10", ONEAPI_DEVICE_SELECTOR="level_zero:0",
-               SYCL_CACHE_PERSISTENT="1", GGML_SYCL_DISABLE_GRAPHS="1", GGML_SYCL_Q8_KV_QUANTS_FIRST="0",
+               SYCL_CACHE_PERSISTENT="1", GGML_SYCL_ENABLE_GRAPH="0", GGML_SYCL_Q8_KV_QUANTS_FIRST="0",
                LD_LIBRARY_PATH=bench.library_path(str(server.parent), os.environ.get("LD_LIBRARY_PATH", "")))
     if enabled:
         env.update(LLAMA_SPEC_SAMPLE_TEMP="0.8", LLAMA_SPEC_DRAFT_TOPP="1")

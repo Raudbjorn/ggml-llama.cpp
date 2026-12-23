@@ -200,6 +200,8 @@ class StochasticTests(unittest.TestCase):
         self.assertNotIn("LLAMA_TRACE", env)
         self.assertNotIn("LLAMA_SPEC_SAMPLE_TEMP", env)
         self.assertNotIn("GGML_SYCL_FA_XMX", env)
+        self.assertEqual(env["GGML_SYCL_ENABLE_GRAPH"], "0")
+        self.assertNotIn("GGML_SYCL_DISABLE_GRAPHS", env)
         self.assertNotIn("LD_PRELOAD", env)
         self.assertNotIn("LD_AUDIT", env)
 
