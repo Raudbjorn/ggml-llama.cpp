@@ -34,7 +34,7 @@ Model: `/mnt/mrgr/models/gguf/ornith/Ornith-1.5-35B-A3B-Q3K_EXPS_Q6K_SENS_v2.ggu
 Flags: `-ngl 99 -ncmoe 0 -fa 1 -ctk q8_0 -ctv q8_0 -b 512 -ub 256 -p 512 -n 128 -d 0,4096,8192,16384,32768 -r 3`.
 Driver: `xe`. Kernel faults: `0`.
 
-Binary SHA-256 hashes (at `970177b5a8` pre-reconciliation; post-reconciliation verification recorded in PR #2):
+Binary SHA-256 hashes at `970177b5a8` before reconciliation ([PR #179](https://github.com/Raudbjorn/ggml-llama.cpp/pull/179) records the reconciled run)
 - JIT `llama-bench`: `a44f9feeace9c270687e8dddc7aed18793f58163659b21be55179f57f164402d`
 - JIT `libggml-sycl.so.1.3.0`: `7f7ef03b2558c6365157448207a1194ab6b2634fa7cc0a9778f190057602ebf0`
 - AOT `llama-bench`: `2bd14ef9dd793abe8d9d68dc9bd4b41cf466908f0a5b5a47e95af7f220559a77`
