@@ -1369,8 +1369,28 @@ void common_moe_cache_fit(common_params & params) {
     const auto & keep = params.moe_cache_fit_keep;
 
     const bool has_draft = params.speculative.has_dft();
-    const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    const bool spec_mtp  = params.speculative.has_mtp();
+
+    common_fit_mtp_config_ptr tgt_mtp;
+    if (spec_mtp) {
+        common_params params_dft_probe = common_base_params_to_speculative(params);
+        auto mparams_main_probe = common_model_params_to_llama(params);
+        auto mparams_dft_probe  = common_model_params_to_llama(params_dft_probe);
+        auto cparams_dft_probe  = common_context_params_to_llama(params_dft_probe);
+        cparams_dft_probe.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft_probe.n_rs_seq = 0;
+        const common_fit_extra_model extra_probe = {
+            /*.paths_model    =*/ params_dft_probe.model.get_paths(),
+            /*.mparams        =*/ &mparams_dft_probe,
+            /*.cparams        =*/ &cparams_dft_probe,
+            /*.shares_model   =*/ !has_draft,
+            /*.fixed_ctx      =*/ params.speculative.draft.n_ctx > 0,
+            /*.mtp_export     =*/ true,
+            /*.mtp_chain      =*/ common_speculative_mtp_chain_enabled(params.speculative.draft),
+            /*.shares_compute =*/ params.speculative.draft.ctx_paired,
+        };
+        tgt_mtp = common_fit_probe_mtp(&extra_probe, &mparams_main_probe, log_level);
+    }
 
     // the memory that the model and its context need with the current params, without allocating it
     // mem has one entry per device, then the host
@@ -1383,7 +1403,8 @@ void common_moe_cache_fit(common_params & params) {
     };
     // a context size that is not given: --fit gives each sequence the context that the model was trained with, see common_fit_params
     // without --fit the sequences have it together, which is what a context of size 0 is measured with
-    uint32_t n_ctx_fit = 0; // not known before the first measurement
+    uint32_t n_ctx_fit          = 0;     // not known before the first measurement
+    bool     draft_needs_parent = false; // a draft that borrows tensors/KV only builds next to a main context
     auto measure = [&](measurement & m) {
         uint32_t n_gpu_layers = 0;
         uint32_t n_skip       = 0;
@@ -1396,14 +1417,15 @@ void common_moe_cache_fit(common_params & params) {
             if (n_ctx_auto) {
                 cparams.n_ctx = n_ctx_fit;
             }
-            // a paired draft context is created with the main context as its ctx_other, which stays loaded for it
+            // a paired or parent-dependent draft context is created with the main context as its ctx_other, which stays loaded for it
             common_fit_loaded loaded_main;
-            common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
-            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+            common_fit_loaded * keep_main = (has_draft || spec_mtp) &&
+                (params.speculative.draft.ctx_paired || draft_needs_parent) ? &loaded_main : nullptr;
+            m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level, tgt_mtp.get());
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
                 cparams.n_ctx = n_ctx_fit;
-                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
+                m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level, tgt_mtp.get());
             }
             m.dft_own.assign(m.devs.size(), 0);
 
@@ -1416,14 +1438,38 @@ void common_moe_cache_fit(common_params & params) {
                     cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
                 }
                 cparams_dft.n_rs_seq  = 0;
-                cparams_dft.n_ctx     = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
-                // the context of some draft models (e.g. DFlash) cannot be created without it
+                if (params.speculative.draft.n_ctx > 0) {
+                    cparams_dft.n_ctx = (uint32_t) params.speculative.draft.n_ctx;
+                } else {
+                    cparams_dft.n_ctx = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
+                }
+                // the context of some draft models (e.g. DFlash, Gemma4Assistant, bare MTP heads) cannot be created without it
                 cparams_dft.ctx_other = loaded_main.ctx.get();
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                common_device_memory_data_vec mem_dft;
+                if (loaded_main.ctx == nullptr) {
+                    try {
+                        mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                            n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                    } catch (const std::runtime_error & e) {
+                        // a draft that borrows tensors/KV from the main model only builds next to its context
+                        LOG_INF("%s: the draft model does not measure on its own (%s), measuring it next to the main model\n",
+                                __func__, e.what());
+                        draft_needs_parent = true;
+                        std::vector<ggml_backend_dev_t> devs_main;
+                        uint32_t ngl_main = 0, nsk_main = 0, nct_main = 0, nex_main = 0;
+                        common_get_device_memory_data(paths, &mparams, &cparams, devs_main, ngl_main, nsk_main, nct_main, nex_main,
+                            &loaded_main, log_level, tgt_mtp.get());
+                        cparams_dft.ctx_other = loaded_main.ctx.get();
+                        mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                            n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                    }
+                } else {
+                    mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                        n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, nullptr, log_level);
+                }
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&

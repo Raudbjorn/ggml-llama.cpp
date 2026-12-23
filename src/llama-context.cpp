@@ -6065,6 +6065,33 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+bool llama_model_has_mtp(const llama_model * model) {
+    if (model == nullptr || model->hparams.n_layer_nextn == 0 || model->hparams.router_layer >= 0) {
+        return false;
+    }
+    switch (model->arch) {
+        case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_HY_V4_FLASH:
+        case LLM_ARCH_DOTS3NOTE:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool llama_model_uses_ctx_other(const llama_model * model) {
+    if (model == nullptr) {
+        return false;
+    }
+    if (model->arch == LLM_ARCH_GEMMA4_ASSISTANT || model->arch == LLM_ARCH_DFLASH) {
+        return true;
+    }
+    if (model->arch == LLM_ARCH_EAGLE3 || model->arch == LLM_ARCH_QWEN4EXP) {
+        return model->tok_embd == nullptr || model->output == nullptr;
+    }
+    return false;
+}
+
 bool llama_model_supports_mtp_chain(const llama_model * model) {
     return model != nullptr && (model->arch == LLM_ARCH_QWEN35 ||
             (model->arch == LLM_ARCH_QWEN4EXP && model->hparams.n_layer_nextn > 0 &&

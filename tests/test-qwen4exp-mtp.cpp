@@ -1,5 +1,6 @@
 #include "common.h"
 #include "fit.h"
+#include "log.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -7,6 +8,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "speculative.h"
+#include "speculative-mtp-policy.h"
 #include "sampling.h"
 #include "../src/llama-ext.h"
 #include "gguf-kv-writer.h"
@@ -959,6 +961,7 @@ struct fit_log_capture {
     int contexts = 0;
     int context_errors = 0;
     bool context_error = false;
+    std::vector<uint32_t> n_ctxs;
 
     fit_log_capture() {
         llama_log_get(&previous, &previous_data);
@@ -978,6 +981,11 @@ struct fit_log_capture {
         if (message.find("failed to initialize the context") != std::string::npos) {
             ++capture.context_errors;
             capture.context_error = true;
+        }
+        const std::string needle = "n_ctx                 = ";
+        const size_t pos = message.find(needle);
+        if (pos != std::string::npos) {
+            capture.n_ctxs.push_back((uint32_t) std::strtoul(message.c_str() + pos + needle.size(), nullptr, 10));
         }
     }
 };
@@ -1514,30 +1522,188 @@ static void test_fit_mtp_accounting(const std::filesystem::path & dir) {
         }
     }
 
-    // 3. End-to-end common_fit_apply with MTP exports (shared & chained) on the active backend.
-    for (bool chained : {false, true}) {
-        common_params params;
-        params.model.path = wide_path;
-        params.n_ctx = 128;
-        params.n_batch = 64;
-        params.n_ubatch = 32;
-        params.n_gpu_layers = test_device ? 99 : 0;
-        params.devices = {test_device, nullptr};
-        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
-        params.cache_type_k = params.cache_type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
-        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        params.fit_params = true;
-        params.fit_params_min_ctx = 128;
-        std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), 0);
-        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
-        params.speculative.draft.chain = chained;
-        auto mparams = common_model_params_to_llama(params);
-        auto cparams = common_context_params_to_llama(params);
-        common_fit_apply(params, mparams, cparams);
-        require(cparams.n_ctx == 128, "common_fit_apply succeeds with MTP export accounting");
+    // 3. End-to-end common_fit_apply + live common_speculative_init byte parity across
+    // sequential/chained, fixed/adaptive, and standalone/paired compute modes.
+    for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
+        for (bool chained : {false, true}) {
+            for (bool paired : {false, true}) {
+                common_params params;
+                params.model.path = wide_path;
+                params.n_ctx = 128;
+                params.n_batch = 64;
+                params.n_ubatch = 32;
+                params.n_gpu_layers = test_device ? 99 : 0;
+                params.devices = {test_device, nullptr};
+                params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
+                params.cache_type_k = params.cache_type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+                params.speculative.draft.cache_type_k = params.cache_type_k;
+                params.speculative.draft.cache_type_v = params.cache_type_v;
+                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                params.fit_params = true;
+                params.fit_params_min_ctx = 128;
+                std::fill(params.fit_params_target.begin(), params.fit_params_target.end(), 0);
+                params.speculative.types = {mode};
+                params.speculative.draft.chain = chained;
+                params.speculative.draft.ctx_paired = paired;
+                params.speculative.draft.n_max = 4;
+                params.speculative.draft.n_min = 1;
+                params.speculative.draft.n_min_adaptive = 1;
+                params.speculative.draft.backend_sampling = false;
+
+                auto mparams = common_model_params_to_llama(params);
+                auto cparams = common_context_params_to_llama(params);
+                common_fit_apply(params, mparams, cparams);
+                require(cparams.n_ctx == 128, "common_fit_apply succeeds with MTP export accounting");
+
+                // Compute fit-time reference breakdown for target + draft using the same shared policy.
+                std::map<std::string, size_t> est_tgt_ctx, est_tgt_cmp, est_dft_ctx, est_dft_cmp;
+                {
+                    auto mp_noalloc = mparams;
+                    mp_noalloc.no_alloc = true;
+                    mp_noalloc.load_mode = LLAMA_LOAD_MODE_NONE;
+                    llama_model_ptr m_est(llama_model_load_from_file(wide_path.c_str(), mp_noalloc));
+                    require(bool(m_est), "no_alloc load target for fit-vs-live parity");
+                    const auto policy = common_speculative_mtp_resolve_policy(
+                            m_est.get(), common_speculative_mtp_chain_enabled(params.speculative.draft), false);
+                    require(policy.valid && policy.export_nextn_tgt && !policy.export_masked_tgt &&
+                            policy.want_dev_rows == !chained, "shared policy flags match chained toggle");
+                    llama_context_ptr c_est(llama_init_from_model(m_est.get(), cparams));
+                    require(bool(c_est), "no_alloc target context for fit-vs-live parity");
+                    llama_set_embeddings_nextn(c_est.get(), true, policy.export_masked_tgt);
+                    if (policy.want_dev_rows && common_speculative_mtp_models_can_share_dev_rows(
+                            m_est.get(), {}, llama_model_n_embd_nextn(m_est.get()), true)) {
+                        llama_set_embeddings_nextn_dev(c_est.get(), true);
+                    }
+                    llama_sched_reserve(c_est.get());
+                    est_tgt_ctx = buft_map(c_est.get(), true);
+                    est_tgt_cmp = buft_map(c_est.get(), false);
+
+                    common_params params_dft = common_base_params_to_speculative(params);
+                    auto cp_dft = common_context_params_to_llama(params_dft);
+                    cp_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+                    cp_dft.n_ctx = cparams.n_ctx;
+                    cp_dft.n_batch = std::max(cp_dft.n_batch, llama_n_batch(c_est.get()));
+                    cp_dft.n_rs_seq = 0;
+                    cp_dft.ctx_other = c_est.get();
+                    llama_context_ptr c_dft_est(llama_init_from_model(m_est.get(), cp_dft));
+                    require(bool(c_dft_est), "no_alloc draft context for fit-vs-live parity");
+                    llama_set_embeddings_nextn(c_dft_est.get(), true, policy.export_masked_dft);
+                    llama_sched_reserve(c_dft_est.get());
+                    est_dft_ctx = buft_map(c_dft_est.get(), true);
+                    est_dft_cmp = buft_map(c_dft_est.get(), false);
+                }
+
+                // Live init + speculative init + decode + draft round.
+                params.fit_params = false;
+                auto init_res = common_init_from_params(params);
+                require(init_res && init_res->context() && init_res->model(), "live init after fit");
+                common_params params_dft_live = common_base_params_to_speculative(params);
+                common_speculative_init_result spec_res(params_dft_live, init_res->model(), init_res->context());
+                require(spec_res.context() != nullptr, "live MTP draft context initializes");
+                params.speculative.draft.ctx_tgt = init_res->context();
+                params.speculative.draft.ctx_dft = spec_res.context();
+                common_speculative_ptr spec(common_speculative_init(params.speculative, 1));
+                require(bool(spec), "live common_speculative_init succeeds");
+
+                const llama_tokens prompt = {1, 2};
+                common_speculative_begin(spec.get(), 0, prompt);
+                common_batch bt(init_res->context());
+                require(bt.add(1, 0, 0, true) >= 0 && bt.add(2, 1, 0, true) >= 0, "live target prompt");
+                require(llama_process(init_res->context(), LLAMA_PROCESS_TYPE_DECODE, bt.get()) == 0,
+                        "live target prompt decode");
+                require(common_speculative_process(spec.get(), bt), "live speculative process");
+                llama_tokens drafted;
+                auto & dp = common_speculative_get_draft_params(spec.get(), 0);
+                dp.drafting = true;
+                dp.n_max = 4;
+                dp.pos0 = 2;
+                dp.id_last = 3;
+                dp.prompt = &prompt;
+                dp.result = &drafted;
+                common_speculative_draft(spec.get());
+                require(!drafted.empty(), "live speculative draft produces tokens");
+
+                const auto live_tgt_ctx = buft_map(init_res->context(), true);
+                const auto live_tgt_cmp = buft_map(init_res->context(), false);
+                const auto live_dft_ctx = buft_map(spec_res.context(), true);
+                const auto live_dft_cmp = buft_map(spec_res.context(), false);
+                for (const auto & [name, act] : live_tgt_ctx) {
+                    auto it = est_tgt_ctx.find(name);
+                    const size_t est = it == est_tgt_ctx.end() ? 0 : it->second;
+                    require(act == est, "live target context bytes match shared-policy fit estimate");
+                }
+                for (const auto & [name, act] : live_dft_ctx) {
+                    auto it = est_dft_ctx.find(name);
+                    const size_t est = it == est_dft_ctx.end() ? 0 : it->second;
+                    require(act == est, "live draft context bytes match shared-policy fit estimate");
+                }
+                // Live spec_res pairs ctx_dft with ctx_tgt via ctx_other, so compute buffers are shared
+                // in the parent's pool (parent reports max(tgt, dft), child reports 0).
+                const bool live_shared = llama_get_compute_shareable(init_res->context()) &&
+                                         llama_get_compute_shareable(spec_res.context());
+                for (const auto & [name, tgt_act] : live_tgt_cmp) {
+                    const size_t dft_act = live_dft_cmp.count(name) ? live_dft_cmp.at(name) : 0;
+                    const size_t tgt_est = est_tgt_cmp.count(name) ? est_tgt_cmp.at(name) : 0;
+                    const size_t dft_est = est_dft_cmp.count(name) ? est_dft_cmp.at(name) : 0;
+                    const size_t combined_est = live_shared ? std::max(tgt_est, dft_est) : (tgt_est + dft_est);
+                    require(tgt_act + dft_act <= combined_est,
+                            "live combined target+draft compute bytes stay within shared-policy fit estimate");
+                }
+            }
+        }
     }
 
-    fprintf(stderr, "PASS fit MTP target/draft accounting (wide-vocab export, h_nextn_dev, high-water, qwen35 catch-up)\n");
+    // 4. Shared policy model capability queries + live set_ctx_state_src mismatch rollback.
+    {
+        llama_model_ptr m_wide(llama_model_load_from_file(wide_path.c_str(), make_mp(false)));
+        llama_model_ptr m_q35(llama_model_load_from_file(q35_path.c_str(), make_mp(false)));
+        require(bool(m_wide) && bool(m_q35), "load wide qwen4exp and qwen35 for policy/rollback tests");
+        require(llama_model_has_mtp(m_wide.get()) && llama_model_has_mtp(m_q35.get()),
+                "both MTP fixtures report llama_model_has_mtp == true");
+        require(!llama_model_uses_ctx_other(m_wide.get()) && !llama_model_uses_ctx_other(m_q35.get()),
+                "standalone MTP fixtures report llama_model_uses_ctx_other == false");
+        require(llama_model_n_embd_nextn(m_wide.get()) != llama_model_n_embd_nextn(m_q35.get()),
+                "mismatched fixtures have distinct n_embd_nextn widths");
+
+        std::vector<ggml_backend_dev_t> q35_devs;
+        for (int i = 0; i < llama_model_n_devices(m_q35.get()); ++i) {
+            q35_devs.push_back(llama_model_get_device(m_q35.get(), i));
+        }
+        require(!common_speculative_mtp_models_can_share_dev_rows(
+                        m_wide.get(), q35_devs, llama_model_n_embd_nextn(m_q35.get()), false) &&
+                !common_speculative_mtp_models_can_share_dev_rows(
+                        m_wide.get(), q35_devs, llama_model_n_embd_nextn(m_q35.get()), true),
+                "width mismatch rejects dev_rows sharing even when borrowing");
+
+        llama_context_ptr c_wide_tgt(llama_init_from_model(m_wide.get(), make_cp(LLAMA_CONTEXT_TYPE_DEFAULT)));
+        llama_context_ptr c_wide_dft(llama_init_from_model(m_wide.get(), make_cp(LLAMA_CONTEXT_TYPE_MTP)));
+        llama_context_ptr c_q35_dft(llama_init_from_model(m_q35.get(), make_cp(LLAMA_CONTEXT_TYPE_MTP)));
+        require(bool(c_wide_tgt) && bool(c_wide_dft) && bool(c_q35_dft), "create rollback test contexts");
+
+        const auto ctx_before_mismatch = buft_map(c_wide_tgt.get(), true);
+        const auto seq_policy = common_speculative_mtp_resolve_policy(m_wide.get(), /*chain_enabled=*/false, false);
+        require(seq_policy.valid && seq_policy.want_dev_rows, "sequential policy requests dev_rows");
+
+        // Mismatched draft width: activate_exports must fail dev_rows and roll back h_nextn_dev cleanly.
+        require(!common_speculative_mtp_activate_exports(c_wide_tgt.get(), c_q35_dft.get(), seq_policy),
+                "activate_exports rejects dev_rows on width mismatch");
+        require(buft_map(c_wide_tgt.get(), true) == ctx_before_mismatch,
+                "failed dev_rows activation rolls back target h_nextn_dev buffer cleanly");
+
+        // Matching draft width: activate_exports matches models_can_share_dev_rows.
+        const bool expected_dev_rows = common_speculative_mtp_models_can_share_dev_rows(
+                m_wide.get(), {}, llama_model_n_embd_nextn(m_wide.get()), true);
+        const bool actual_dev_rows = common_speculative_mtp_activate_exports(
+                c_wide_tgt.get(), c_wide_dft.get(), seq_policy);
+        require(actual_dev_rows == expected_dev_rows,
+                "matching draft dev_rows activation matches models_can_share_dev_rows");
+        if (actual_dev_rows) {
+            llama_set_ctx_state_src(c_wide_dft.get(), nullptr);
+            llama_set_embeddings_nextn_dev(c_wide_tgt.get(), false);
+        }
+    }
+
+    fprintf(stderr, "PASS fit MTP target/draft accounting (wide-vocab export, h_nextn_dev, high-water, qwen35 catch-up, fit-vs-live parity)\n");
 }
 
 static void test_fit(const std::string & target_path, const std::string & head_path, bool separate_only = false) {
@@ -1574,6 +1740,11 @@ static void test_fit(const std::string & target_path, const std::string & head_p
 // A head without its own tables only builds next to its target's context. The fit must
 // measure it there instead of dropping it and overcommitting the device.
 static void test_fit_borrowed_head(const std::string & target_path, const std::string & bare_path) {
+    {
+        auto bare_probe = load_model(bare_path, true);
+        require(bool(bare_probe) && llama_model_has_mtp(bare_probe.get()) && llama_model_uses_ctx_other(bare_probe.get()),
+                "bare table-less head reports has_mtp and uses_ctx_other");
+    }
     for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
         common_params params;
         params.model.path = target_path;
@@ -1596,6 +1767,15 @@ static void test_fit_borrowed_head(const std::string & target_path, const std::s
         // A failed measurement beside the parent is logged and the fit goes on without the head, so the
         // count alone does not show that it succeeded: only the head alone may fail.
         require(logs.context_errors == 1, "the table-less head constructs next to its target");
+
+        // With ctx_paired = true (shares_compute), fit builds loaded_main directly with MTP exports
+        // and measures the bare head beside it without an initial failed standalone attempt.
+        params.speculative.draft.ctx_paired = true;
+        fit_log_capture paired_logs;
+        const auto paired_res = common_init_from_params(params, true);
+        require(paired_res && paired_res->model(), "paired fit initialization loads target");
+        require(paired_logs.contexts == 3 && paired_logs.context_errors == 0,
+                "paired fit measures bare head directly next to target without standalone error");
         fprintf(stderr, "PASS fit table-less head adaptive=%d\n", mode == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE);
     }
 }
@@ -1683,6 +1863,135 @@ static void test_fit_ordinary_head(const std::string & target_path, const std::s
     const auto result = common_init_from_params(params, false);
     require(result && result->model() && result->context(), "head fits and initializes as the main model");
     require(!logs.context_error, "head main-model fit constructs contexts without errors");
+}
+
+// Verify common_moe_cache_fit shares MTP export accounting, recognizes DRAFT_MTP_ADAPTIVE,
+// respects explicit draft.n_ctx > 0, and falls back to measuring table-less drafts beside a parent context.
+static void test_moe_cache_fit_mtp(const std::filesystem::path & dir,
+                                   const std::string & target_path,
+                                   const std::string & bare_path) {
+    // 1. Direct common_fit_probe_mtp + common_get_device_memory_data target accounting on scaled fixture.
+    {
+        const std::string wide_path = (dir / "scaled-qwen4exp.gguf").string();
+        require(std::filesystem::exists(wide_path), "scaled qwen4exp fixture exists");
+
+        common_params params;
+        params.model.path = wide_path;
+        params.n_ctx = 1024;
+        params.n_batch = 128;
+        params.n_ubatch = 64;
+        params.n_outputs_max = 128;
+        params.n_outputs_max_per_seq = 128;
+        params.n_gpu_layers = test_device ? 99 : 0;
+        params.devices = {test_device, nullptr};
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 2;
+        params.cache_type_k = params.cache_type_v = q8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE};
+
+        auto mparams = common_model_params_to_llama(params);
+        auto cparams = common_context_params_to_llama(params);
+
+        common_fit_extra_model disabled_extra = {
+            {wide_path}, &mparams, &cparams, true, false, false, false, false,
+        };
+        require(!common_fit_probe_mtp(nullptr, &mparams, GGML_LOG_LEVEL_ERROR),
+                "common_fit_probe_mtp(nullptr) returns null");
+        require(!common_fit_probe_mtp(&disabled_extra, &mparams, GGML_LOG_LEVEL_ERROR),
+                "common_fit_probe_mtp with mtp_export=false returns null");
+
+        common_fit_extra_model seq_extra = disabled_extra;
+        seq_extra.mtp_export = true;
+        seq_extra.mtp_chain  = false;
+        auto seq_cfg = common_fit_probe_mtp(&seq_extra, &mparams, GGML_LOG_LEVEL_ERROR);
+        require(bool(seq_cfg), "common_fit_probe_mtp resolves sequential MTP policy");
+
+        common_fit_extra_model chain_extra = seq_extra;
+        chain_extra.mtp_chain = true;
+        auto chain_cfg = common_fit_probe_mtp(&chain_extra, &mparams, GGML_LOG_LEVEL_ERROR);
+        require(bool(chain_cfg), "common_fit_probe_mtp resolves chained MTP policy");
+
+        std::vector<ggml_backend_dev_t> d0, d1, d2;
+        uint32_t ngl = 0, nsk = 0, nct = 0, nex = 0;
+        const auto mem_plain = common_get_device_memory_data(
+                {wide_path}, &mparams, &cparams, d0, ngl, nsk, nct, nex, nullptr, GGML_LOG_LEVEL_ERROR, nullptr);
+        const auto mem_seq = common_get_device_memory_data(
+                {wide_path}, &mparams, &cparams, d1, ngl, nsk, nct, nex, nullptr, GGML_LOG_LEVEL_ERROR, seq_cfg.get());
+        const auto mem_chain = common_get_device_memory_data(
+                {wide_path}, &mparams, &cparams, d2, ngl, nsk, nct, nex, nullptr, GGML_LOG_LEVEL_ERROR, chain_cfg.get());
+
+        auto sum_compute = [](const common_device_memory_data_vec & v) {
+            size_t total = 0;
+            for (const auto & e : v) { total += e.compute; }
+            return total;
+        };
+        require(sum_compute(mem_seq) > sum_compute(mem_plain) && sum_compute(mem_chain) > sum_compute(mem_plain),
+                "common_get_device_memory_data with probed MTP config accounts for target h_nextn export compute");
+        if (test_device != nullptr && !mem_seq.empty()) {
+            require(mem_seq[0].context >= mem_chain[0].context,
+                    "sequential MTP target accounts for h_nextn_dev buffer when device supports events");
+        }
+    }
+
+    // 2. common_moe_cache_fit: DRAFT_MTP_ADAPTIVE + explicit draft.n_ctx > 0.
+    for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
+        common_params params;
+        params.model.path = target_path;
+        params.n_ctx = 512;
+        params.n_batch = params.n_ubatch = 8;
+        params.n_gpu_layers = 0;
+        params.devices = {nullptr};
+        params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+        params.moe_cache_fit = true;
+        params.verbosity = LOG_LEVEL_DEBUG;
+        params.speculative.types = {mode};
+        params.speculative.draft.n_ctx = 256;
+
+        fit_log_capture logs;
+        common_moe_cache_fit(params);
+        require(!params.moe_cache_fit, "common_moe_cache_fit clears one-shot flag");
+        require(!logs.context_error && logs.contexts == 2,
+                "common_moe_cache_fit measures both target and MTP draft contexts including DRAFT_MTP_ADAPTIVE");
+        require(logs.n_ctxs.size() == 2 && logs.n_ctxs[0] == 512 && logs.n_ctxs[1] == 256,
+                "common_moe_cache_fit preserves explicit speculative.draft.n_ctx > 0");
+    }
+
+    // 3. common_moe_cache_fit: bare table-less head with !ctx_paired falls back to parent context;
+    // with ctx_paired=true measures directly beside parent without error.
+    for (auto mode : {COMMON_SPECULATIVE_TYPE_DRAFT_MTP, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE}) {
+        for (bool paired : {false, true}) {
+            common_params params;
+            params.model.path = target_path;
+            params.n_ctx = 512;
+            params.n_batch = params.n_ubatch = 8;
+            params.n_gpu_layers = 0;
+            params.devices = {nullptr};
+            params.cpuparams.n_threads = params.cpuparams_batch.n_threads = 1;
+            params.moe_cache_fit = true;
+            params.verbosity = LOG_LEVEL_DEBUG;
+            params.speculative.types = {mode};
+            params.speculative.draft.mparams.path = bare_path;
+            params.speculative.draft.n_gpu_layers = 0;
+            params.speculative.draft.ctx_paired = paired;
+            params.speculative.draft.n_ctx = 256;
+
+            fit_log_capture logs;
+            common_moe_cache_fit(params);
+            if (!paired) {
+                require(logs.contexts == 4 && logs.context_errors == 1,
+                        "common_moe_cache_fit recovers table-less draft via parent fallback when !ctx_paired");
+                require(logs.n_ctxs.size() == 3 && logs.n_ctxs[0] == 512 && logs.n_ctxs[1] == 512 && logs.n_ctxs[2] == 256,
+                        "common_moe_cache_fit parent fallback preserves explicit draft n_ctx");
+            } else {
+                require(logs.contexts == 2 && logs.context_errors == 0,
+                        "common_moe_cache_fit measures table-less draft directly beside parent when ctx_paired");
+                require(logs.n_ctxs.size() == 2 && logs.n_ctxs[0] == 512 && logs.n_ctxs[1] == 256,
+                        "common_moe_cache_fit paired measurement preserves explicit draft n_ctx");
+            }
+        }
+    }
+
+    fprintf(stderr, "PASS common_moe_cache_fit MTP accounting, adaptive, draft.n_ctx, and parent fallback\n");
 }
 
 int main(int argc, char ** argv) {
@@ -1891,6 +2200,7 @@ int main(int argc, char ** argv) {
     test_fit_ordinary_head(target_path, head_path);
     test_fit_borrowed_head(target_path, bare_path);
     test_fit_mtp_accounting(dir);
+    test_moe_cache_fit_mtp(dir, target_path, bare_path);
     finish();
     fprintf(stderr, "PASS Qwen4Exp MTP regression suite\n");
     return 0;
