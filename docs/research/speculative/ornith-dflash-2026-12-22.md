@@ -43,7 +43,7 @@
 
 Sole-tenancy `llama-bench` (`-ngl 99 -ncmoe 0 -fa 1 -ctk q8_0 -ctv q8_0 -b 256 -ub 128 -r 3`):
 
-| Test (`N` tokens) | `sycl-s2` (t/s) | `sycl-s3` batched F32 DMMV (t/s) | Step ms (`sycl-s3`) | Notes |
+| Test (`N` tokens) | `sycl-s2` (t/s) | `sycl-s3` batched F32 DMMV (t/s) | Step ms (`sycl-s3` unless marked) | Notes |
 |---|---:|---:|---:|---|
 | `pp1` | 54.35 +/- 0.22 | 54.10 +/- 0.33 | 18.48 | 3 reps < threshold 8 (no Graph) |
 | `pp2` | 66.44 +/- 0.37 | 66.21 +/- 0.49 | 30.21 | MMVQ MoE batch |
@@ -53,8 +53,8 @@ Sole-tenancy `llama-bench` (`-ngl 99 -ncmoe 0 -fa 1 -ctk q8_0 -ctv q8_0 -b 256 -
 | `pp6` (`n_max=5`) | 123.48 +/- 0.34 | 122.28 +/- 4.80 | 49.07 | MMVQ MoE batch |
 | `pp7` (`n_max=6`) | 135.34 +/- 0.47 | 134.03 +/- 0.28 | 52.23 | MMVQ MoE batch |
 | `pp8` (`n_max=7`) | 142.12 +/- 0.38 | 143.31 +/- 0.24 | 55.82 | Peak before MMVQ batch cliff |
-| `pp9` (`n_max=8`) | 64.56 +/- 2.31 | - | 139.41 | 2.5x cliff (`> MMVQ_MAX_BATCH_SIZE`) |
-| `pp16` | 109.52 +/- 2.68 | - | 146.09 | Falls off MMVQ fast path |
+| `pp9` (`n_max=8`) | 64.56 +/- 2.31 | - | 139.41 (`sycl-s2`) | 2.5x cliff (`> MMVQ_MAX_BATCH_SIZE`) |
+| `pp16` | 109.52 +/- 2.68 | - | 146.09 (`sycl-s2`) | Falls off MMVQ fast path |
 | `tg128` (Graph=1) | 68.22 +/- 0.11 | 68.34 +/- 0.02 | 14.63 | Graph replaying |
 
 Takeaway: on SYCL, `n_max <= 7` (`N = n_max + 1 <= 8`) must be respected to stay inside

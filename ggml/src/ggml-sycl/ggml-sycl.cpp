@@ -3626,6 +3626,13 @@ static void ggml_sycl_group_norm(ggml_backend_sycl_context & ctx, ggml_tensor * 
     ggml_sycl_op_group_norm(ctx, dst);
 }
 
+static bool can_use_mul_mat_vec_p021(const ggml_tensor * src0, const ggml_tensor * src1) {
+    return src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 &&
+           !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+           src0->nb[1] > src0->nb[2] && src0->nb[2] <= src0->nb[3] &&
+           src1->nb[1] > src1->nb[2] && src1->nb[2] <= src1->nb[3];
+}
+
 static void ggml_sycl_mul_mat_vec_p021(ggml_backend_sycl_context & ctx, const ggml_tensor *src0,
                                        const ggml_tensor *src1,
                                        ggml_tensor *dst) {
@@ -4108,7 +4115,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && use;
     }
 
-    if (!split && src0->type == GGML_TYPE_F16 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && src1->ne[1] == 1) {
+    if (!split && can_use_mul_mat_vec_p021(src0, src1)) {
         // TODO: Refactor and cleanup of mul mat dispatching.
         if (src0->ne[3] == 1 && src1->ne[3] == 1) {
             // KQ single-batch
@@ -4118,11 +4125,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
             // The kernel from the if path is faster for that specific case, but does not support all mul mats.
             ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
         }
-    } else if (!split && (src0->type == GGML_TYPE_F16
-#ifdef GGML_SYCL_HAS_BF16
-                          || src0->type == GGML_TYPE_BF16
-#endif
-                         ) && !ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && src1->ne[1] == 1 && src1->ne[3] == 1) {
+    } else if (!split && ggml_sycl_can_mul_mat_vec_nc(src0, src1)) {
         // KQV single-batch
         ggml_sycl_mul_mat_vec_nc(ctx, src0, src1, dst);
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
@@ -7157,16 +7160,15 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
 #endif
 
     // the branch order below follows the dispatch in ggml_sycl_mul_mat()
-    if (!split && src0->type == GGML_TYPE_F16) {
-        if (ggml_is_permuted(src0) && ggml_is_permuted(src1) && src1->ne[1] == 1) {
-            return !(src0->ne[3] == 1 && src1->ne[3] == 1) && !native_dnnl;
-        }
-        if (!ggml_is_contiguous(src0) && !ggml_is_transposed(src1) && src1->ne[1] == 1 && src1->ne[3] == 1) {
-            return false;
-        }
-        if (!ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
-            return !native_dnnl;
-        }
+    if (!split && can_use_mul_mat_vec_p021(src0, src1)) {
+        return !(src0->ne[3] == 1 && src1->ne[3] == 1) && !native_dnnl;
+    }
+    if (!split && ggml_sycl_can_mul_mat_vec_nc(src0, src1)) {
+        return false;
+    }
+    if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
+        src1->ne[2] * src1->ne[3] > 1) {
+        return !native_dnnl;
     }
 
     if (can_use_dequantize_mul_mat_vec(src0, src1, dst) || can_use_mul_mat_vec_q(device, src0, src1, dst) ||
@@ -8290,10 +8292,10 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 return true;
             }
         case GGML_OP_OUT_PROD:
-            return ggml_is_contiguous(op->src[0]) && op->type == GGML_TYPE_F32 &&
+            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
                    (op->src[0]->type == GGML_TYPE_F32 ||
-                    (op->src[0]->type == GGML_TYPE_Q1_0 && op->src[0]->ne[2] == op->src[1]->ne[2] &&
-                     op->src[0]->ne[3] == op->src[1]->ne[3])) &&
+                    (op->src[0]->type == GGML_TYPE_Q1_0 && ggml_is_contiguous(op->src[0]) &&
+                     op->src[0]->ne[2] == op->src[1]->ne[2] && op->src[0]->ne[3] == op->src[1]->ne[3])) &&
                    op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {

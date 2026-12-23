@@ -762,7 +762,7 @@ static void common_params_fit_impl(
 
     dmds_t              dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     extra_placement_key extra_key_cached; // context and placement that dmds_extra was measured at
-    bool                extra_needs_parent = false; // the extra model only builds next to a context of the main model
+    bool                extra_needs_parent = extra && extra->shares_compute; // measure with the main model as ctx_other
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context (or shared/parent placement) it follows changes
@@ -792,7 +792,7 @@ static void common_params_fit_impl(
 
             dmds_t measured;
             try {
-                if (!extra_needs_parent && !extra->shares_compute) {
+                if (!extra_needs_parent) {
                     try {
                         measured = common_get_device_memory_data_impl(
                             extra->paths_model, mparams_extra, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, nullptr, log_level);
@@ -804,7 +804,7 @@ static void common_params_fit_impl(
                         cur_key = make_extra_key(mparams_main, true, true);
                     }
                 }
-                if (extra_needs_parent || extra->shares_compute) {
+                if (extra_needs_parent) {
                     common_fit_loaded loaded_main;
                     std::vector<ggml_backend_dev_t> devs_main;
                     uint32_t ngl_main = 0, nsk_main = 0, nct_main = 0, nex_main = 0;

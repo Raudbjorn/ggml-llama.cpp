@@ -18,11 +18,12 @@ import requests
 if "NO_LOCAL_GGUF" not in os.environ and (Path(__file__).parent.parent.parent.parent / 'gguf-py').exists():
     sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from gguf import GGML_MAX_DIMS, GGML_QUANT_SIZES, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGMLQuantizationType, GGUFValueType, Keys  # noqa: E402
+from gguf import GGML_MAX_DIMS, GGML_QUANT_SIZES, GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUFValueType, Keys  # noqa: E402
 from gguf.gguf_reader import GGUF_MAX_ARRAY_ELEMENTS, GGUF_MAX_STRING_LENGTH, READER_SUPPORTED_VERSIONS  # noqa: E402
 from gguf.utility import model_weight_count_rounded_notation  # noqa: E402
 
 logger = logging.getLogger("gguf-bpw-size")
+TYPES_BY_WIRE_ID = {qtype.to_gguf_id(): qtype for qtype in GGML_QUANT_SIZES}
 
 MODEL_ENDPOINT = (os.environ.get("MODEL_ENDPOINT") or os.environ.get("HF_ENDPOINT") or "https://huggingface.co").rstrip("/")
 
@@ -255,12 +256,12 @@ def tensor_sizes(h: Header) -> tuple[list[int], list[str]]:
     unknown: dict[int, int] = {}
     misfits: list[str] = []
     for t, span in zip(h.tensors, spans):
-        if t.type_id not in GGML_QUANT_SIZES:
+        qtype = TYPES_BY_WIRE_ID.get(t.type_id)
+        if qtype is None:
             unknown[t.type_id] = unknown.get(t.type_id, 0) + 1
             sizes.append(span)
             continue
 
-        qtype = GGMLQuantizationType(t.type_id)
         block_size, type_size = GGML_QUANT_SIZES[qtype]
         ne0 = t.ne[0] if t.ne else 1
         if ne0 % block_size:
@@ -313,7 +314,8 @@ def measure(ref: str, single: bool) -> Model:
         model.warnings += [f"shard {idx + 1}: {w}" if n_split > 1 else w for w in warnings]
         for t, n_bytes in zip(header.tensors, sizes):
             n_elements = math.prod(t.ne)
-            type_name = GGMLQuantizationType(t.type_id).name if t.type_id in GGML_QUANT_SIZES else f"type {t.type_id}"
+            qtype = TYPES_BY_WIRE_ID.get(t.type_id)
+            type_name = qtype.name if qtype is not None else f"type {t.type_id}"
             stats = model.by_type.setdefault(type_name, [0, 0, 0])
             stats[0] += 1
             stats[1] += n_elements

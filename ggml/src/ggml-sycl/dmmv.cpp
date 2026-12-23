@@ -2521,6 +2521,7 @@ static void mul_mat_vec_f32_batched_impl(const float * x, const float * y, float
 static void mul_mat_vec_f32_batched_sycl(const void * vx, const float * y, float * dst,
                                          const int ncols, const int nrows, const int src1_ncols,
                                          dpct::queue_ptr stream) {
+    static_assert(MMVQ_MAX_BATCH_SIZE <= 8, "extend the batched F32 DMMV switch before increasing the batch limit");
     GGML_ASSERT(src1_ncols >= 2 && src1_ncols <= MMVQ_MAX_BATCH_SIZE);
     const float * x = static_cast<const float *>(vx);
     const bool vec4 = (ncols % 4 == 0) && (((uintptr_t) x % 16) == 0) && (((uintptr_t) y % 16) == 0);
@@ -2774,6 +2775,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             if (src1_ncols == 1) {
                 mul_mat_vec_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             } else {
+                GGML_ASSERT(row_diff == dst->ne[0]);
                 mul_mat_vec_f32_batched_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, (int) src1_ncols, stream);
             }
             break;

@@ -1319,6 +1319,34 @@ static void test_remove_last(testing & t) {
         t.assert_true("nothing left to remove", !llama_batch_ext_remove_last(&b));
     });
 
+    t.test("tensor_embd", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 10, /*n_embd_inp_enc*/ 6);
+        auto & b = bb.b;
+        ggml_context_ptr ctx(ggml_init({ 4096, nullptr, false }));
+        auto * src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 2);
+        ggml_set_f32(src, 3.0f);
+        t.assert_equal(0, llama_batch_ext_add_embd_tensor(&b, 0, src, 0, 2));
+        t.assert_true(llama_batch_ext_remove_last(&b));
+        t.assert_equal((size_t) 2, b.n_embd);
+        t.assert_true(b.embd_tensor != nullptr);
+        t.assert_true(llama_batch_ext_remove_last(&b));
+        t.assert_true(b.embd_tensor == nullptr);
+
+        bb.add_tok(1, 0, 0, false);
+        bb.add(1, {0}, false);
+        t.assert_equal(2, llama_batch_ext_add_embd_tensor(&b, 0, src, 1, 1));
+        t.assert_true(llama_batch_ext_remove_last(&b));
+        float row[2];
+        ggml_backend_tensor_get(b.embd_tensor, row, sizeof(row), sizeof(row));
+        t.assert_equal(100.0f, row[0]);
+        t.assert_true(llama_batch_ext_remove_last(&b));
+        t.assert_true(b.embd_tensor == nullptr && b.embd.empty() && b.n_embd == 0);
+        // Only text remains, so the next embedding can select the encoder width.
+        const llama_pos pos = 1;
+        bb.add_embd(&pos, {0}, false, 6);
+        t.assert_equal((size_t) 6, b.embd.size());
+    });
+
     t.test("in_order_embd", [&](testing & t) {
         batch_builder bb(2);
         const llama_pos p0[GGML_MROPE_SECTIONS] = { 0, 0, 0, 0 };
