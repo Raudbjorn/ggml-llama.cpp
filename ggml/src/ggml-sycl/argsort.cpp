@@ -35,7 +35,7 @@ k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
         dst_row[col] = col;
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
     for (int k = 2; k <= ncols_pad; k *= 2) {
         for (int j = k / 2; j > 0; j /= 2) {
@@ -63,7 +63,7 @@ k_argsort_f32_i32(const float *x, int *dst, const int ncols, int ncols_pad,
                         }
                     }
                 }
-                item_ct1.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item_ct1.get_group());
             }
         }
     }

@@ -79,3 +79,5 @@ docs/benchmarks/oneapi-ab/old-b12321/usr/lib/libggml.so.0.25.3 filter=lfs diff=l
 docs/benchmarks/oneapi-ab/old-b12321/usr/lib/libllama-common.so.0.5.0 filter=lfs diff=lfs merge=lfs -text
 docs/benchmarks/oneapi-ab/old-b12321/usr/lib/libllama.so.0.5.0 filter=lfs diff=lfs merge=lfs -text
 docs/benchmarks/oneapi-ab/old-b12321/usr/lib/libmtmd.so.0.5.0 filter=lfs diff=lfs merge=lfs -text
+
+tests/pre-tokenizer/** linguist-generated=true

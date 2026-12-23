@@ -1,3 +1,4 @@
+#include "../ggml/src/ggml-sycl/dmmv.hpp"
 #include "../ggml/src/ggml-sycl/fusion.hpp"
 
 #include <cstdint>
@@ -89,6 +90,24 @@ bool expect_eligibility(multiplier_layout layout, bool rms_is_src1, bool expecte
 
 int main() {
     g_ggml_sycl_enable_fusion = 1;
+
+    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
+    GGML_ASSERT(ctx);
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        auto * base = ggml_new_tensor_2d(ctx, type, 33, 4);
+        auto * view = ggml_view_2d(ctx, base, 32, 4, base->nb[1], 0);
+        auto * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+#ifdef GGML_SYCL_HAS_BF16
+        GGML_ASSERT(ggml_sycl_can_mul_mat_vec_nc(view, x));
+#else
+        GGML_ASSERT(ggml_sycl_can_mul_mat_vec_nc(view, x) == (type == GGML_TYPE_F16));
+#endif
+        GGML_ASSERT(!ggml_sycl_can_mul_mat_vec_nc(ggml_transpose(ctx, ggml_new_tensor_2d(ctx, type, 4, 32)), x));
+        for (auto activation : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            GGML_ASSERT(!ggml_sycl_can_mul_mat_vec_nc(view, ggml_new_tensor_1d(ctx, activation, 32)));
+        }
+    }
+    ggml_free(ctx);
 
     ggml_tensor dst = {};
     dst.op = GGML_OP_MUL_MAT_ID;

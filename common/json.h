@@ -270,7 +270,7 @@ class common_json {
     // const references, so nothing can write through it while iterating
     template <typename Node> class basic_iterator {
       public:
-        using iterator_category = std::forward_iterator_tag;
+        using iterator_category = std::bidirectional_iterator_tag;
         using value_type        = common_json;
         using difference_type   = std::ptrdiff_t;
         using pointer           = Node *;
@@ -278,12 +278,18 @@ class common_json {
 
         basic_iterator(Node * node, size_t idx) : node(node), idx(idx) {}
 
-        Node &      operator*() const;
-        Node &      value()     const { return **this; }
-        std::string key()       const;
+        Node &      operator*()  const;
+        Node *      operator->() const { return &**this; }
+        Node &      value()      const { return **this; }
+        std::string key()        const;
 
         basic_iterator & operator++() {
             idx++;
+            return *this;
+        }
+
+        basic_iterator & operator--() {
+            idx--;
             return *this;
         }
 
@@ -302,6 +308,14 @@ class common_json {
     iterator       end();
     const_iterator begin() const;
     const_iterator end()   const;
+
+    using reverse_iterator       = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    reverse_iterator       rbegin()       { return reverse_iterator(end()); }
+    reverse_iterator       rend()         { return reverse_iterator(begin()); }
+    const_reverse_iterator rbegin() const { return const_reverse_iterator(end()); }
+    const_reverse_iterator rend()   const { return const_reverse_iterator(begin()); }
 
     // allows: for (const auto & [key, val] : obj.items())
     template <typename Node> class basic_items_view {

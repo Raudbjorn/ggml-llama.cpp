@@ -338,7 +338,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
 
 
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
@@ -355,7 +355,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
             }
         }
 
-        item_ct1.barrier(sycl::access::fence_space::local_space);
+        sycl::group_barrier(item_ct1.get_group());
 
     } else if constexpr (n_centroids_lut == 0) {
 #ifdef GGML_SYCL_F16
@@ -643,7 +643,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
 #pragma unroll
     for (int j = 0; j < ncols; ++j) {
@@ -652,7 +652,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
     }
 
-    item_ct1.barrier(sycl::access::fence_space::local_space);
+    sycl::group_barrier(item_ct1.get_group());
 
 #pragma unroll
     for (int j_VKQ = 0; j_VKQ < ncols; ++j_VKQ) {
@@ -691,6 +691,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         for (int ia = 0; ia < n_acc; ++ia) {
             dst_acc[ia] = 0.0f;
         }
+        sycl::group_barrier(item_ct1.get_group());
 
         constexpr bool combine_exact_chunks = (nwarps % combine_warp_chunk == 0);
         const int wid = item_ct1.get_local_id(1);
@@ -773,7 +774,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
         }
 
         if (j_VKQ < ncols-1) {
-            item_ct1.barrier(sycl::access::fence_space::local_space);
+            sycl::group_barrier(item_ct1.get_group());
         }
 
     }

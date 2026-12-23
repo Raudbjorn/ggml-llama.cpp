@@ -173,7 +173,7 @@ ninja -C build-aot   # ~14 min
 ```bash
 export ONEAPI_DEVICE_SELECTOR=level_zero:0
 export SYCL_CACHE_PERSISTENT=1
-export GGML_SYCL_DISABLE_GRAPHS=1          # default
+export GGML_SYCL_ENABLE_GRAPH=1            # default (guarded by GGML_SYCL_GRAPH_RECORD_THRESHOLD=8; set 0 to disable)
 # GGML_SYCL_FA_XMX=1                       # experimental XMX FA
 # TURBO_AUTO_ASYMMETRIC=0                  # disable K downgrade
 # TURBO_LAYER_ADAPTIVE=7                   # layer-adaptive KV

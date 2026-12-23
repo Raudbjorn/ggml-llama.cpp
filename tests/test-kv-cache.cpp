@@ -24,6 +24,33 @@ int main() {
         GGML_ASSERT(ctz64(UINT64_MAX << bit) == bit);
     }
 
+    {
+        llama_kv_cells cells;
+        cells.resize(128);
+        auto add = [&](uint32_t i, llama_pos pos, llama_seq_id seq) {
+            cells.pos_set(i, pos);
+            cells.seq_add(i, seq);
+        };
+
+        add(70, 10, 0);
+        cells.seq_add(70, 1);
+        add(71, 11, 0);
+        add( 2, 12, 0);
+        add( 5, 10, 1);
+        add( 4, 12, 1);
+
+        std::vector<int32_t> rows(5*5);
+        cells.get_seq_cells({ {{0}, -1}, {{1}, -1}, {{0}, 11}, {{2}, -1}, {{0, 1}, -1} }, rows.data(), 5);
+        const std::vector<int32_t> expected = {
+            70, 71,  2, -1, -1,
+             5, 70,  4, -1, -1,
+            71,  2, -1, -1, -1,
+            -1, -1, -1, -1, -1,
+             2,  4,  5, 70, 71,
+        };
+        GGML_ASSERT(rows == expected);
+    }
+
     llama_backend_init();
 
     // The same 1:2 split must survive both a large row product and a sum above FLT_MAX.
@@ -129,6 +156,29 @@ int main() {
             }
         }
     }
+
+#if defined(__linux__) || defined(__APPLE__)
+    // Full file placement leaves exactly the K/V tensors and their stream views in the mapped context.
+    for (ggml_type type : { GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0 }) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.n_embd_head_k_full = 128;
+        model->hparams.n_embd_head_v_full = 128;
+        model->attn_rot = false;
+        llama_kv_cache kv(*model, false, model->hparams, type, type,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr, "", false, ".");
+        auto * k = kv.get_k_storage(0);
+        auto * v = kv.get_v_storage(0);
+        GGML_ASSERT(kv.layer_in_file(0) && k->buffer && k->buffer == v->buffer);
+        if (type == GGML_TYPE_TURBO3_0) {
+            for (auto * tensor : { kv.get_turbo_rotation(), kv.get_turbo_rotation_inv(), kv.get_turbo_innerq_scale_inv_raw() }) {
+                GGML_ASSERT(tensor && tensor->data && tensor->buffer && tensor->buffer != k->buffer);
+            }
+        } else {
+            GGML_ASSERT(!ggml_tensor_is_kv_q8_quants_first(k) && !ggml_tensor_is_kv_q8_quants_first(v));
+        }
+    }
+#endif
 
     // seq_rm removes [p0, p1) of one sequence, a negative bound is open
     {

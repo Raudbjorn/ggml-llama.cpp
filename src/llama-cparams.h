@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -37,6 +38,7 @@ struct llama_cparams {
     float yarn_beta_slow;
 
     bool embeddings;
+    bool embeddings_input_dev;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool mtp_chain;               // DECODER_MTP: chain rows in-graph from the first row's inputs
@@ -69,9 +71,12 @@ struct llama_cparams {
     int prefetch_weights_slots = 0; // --prefetch-weights-slots: dense weight H2D staging slots (0 = off, >=2 enables; shares slots with the experts count)
     int prefetch_experts_slots = 0; // --prefetch-experts-slots: MoE expert H2D staging slots (0 = off, >=2 enables full-tensor lookahead prefetch; capped at 4)
 
+    std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
-    bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
-    bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
+    bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
+    bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

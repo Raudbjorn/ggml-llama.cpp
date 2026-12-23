@@ -183,11 +183,37 @@ static bool query_free_memory_by_ze(sycl::device dev, size_t & free_bytes, size_
         if (module_count > modules.size()) {
             return false;
         }
-        return ggml_sycl_sum_memory_modules(module_count,
+        // Sysman lists the memory modules of all tiles of a multi-tile card (PVC) for each tile device.
+        // Filter to only the modules of this leaf tile before summing.
+        ze_device_properties_t dev_props = {};
+        dev_props.stype                  = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+        uint32_t sub_device_count        = 0;
+        const bool is_leaf_device = zeDeviceGetProperties(ze_dev, &dev_props) == ZE_RESULT_SUCCESS &&
+                                    zeDeviceGetSubDevices(ze_dev, &sub_device_count, nullptr) == ZE_RESULT_SUCCESS &&
+                                    sub_device_count == 0;
+
+        std::vector<zes_mem_handle_t> tile_modules;
+        tile_modules.reserve(module_count);
+        for (uint32_t i = 0; i < module_count; ++i) {
+            if (is_leaf_device) {
+                zes_mem_properties_t mem_props = {};
+                mem_props.stype                = ZES_STRUCTURE_TYPE_MEM_PROPERTIES;
+                if (zesMemoryGetProperties(modules[i], &mem_props) == ZE_RESULT_SUCCESS && mem_props.onSubdevice &&
+                    mem_props.subdeviceId != dev_props.subdeviceId) {
+                    continue;
+                }
+            }
+            tile_modules.push_back(modules[i]);
+        }
+        if (tile_modules.empty()) {
+            GGML_SYCL_DEBUG("Level Zero memory query matched zero tile memory modules.\n");
+            return false;
+        }
+        return ggml_sycl_sum_memory_modules(tile_modules.size(),
             [&](size_t i, size_t & module_free, size_t & module_total) {
                 zes_mem_state_t state = {};
                 state.stype = ZES_STRUCTURE_TYPE_MEM_STATE;
-                if (zesMemoryGetState(modules[i], &state) != ZE_RESULT_SUCCESS) {
+                if (zesMemoryGetState(tile_modules[i], &state) != ZE_RESULT_SUCCESS) {
                     return false;
                 }
                 module_free = state.free;
