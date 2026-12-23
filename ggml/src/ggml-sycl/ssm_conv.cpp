@@ -653,3 +653,92 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
                            state->nb[1] / fs, state->nb[2] / fs, xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
                            m.cpy[0]->src[1]->nb[1] / fs);
 }
+
+// Fused conv-state read + ssm_conv + silu + in-place state/history store (ported from CUDA #33868).
+// Each work-item reads its d_conv - 1 window values into registers before storing, so store may alias state.
+template <size_t split_d_inner, size_t d_conv>
+static void kernel_ssm_conv_state_f32(queue & q, const ggml_sycl_ssm_conv_state args, const float * w_ptr,
+                                      const int src1_nb1, float * dst, const int dst_nb1, const int dst_nb2,
+                                      const int64_t n_t, const int64_t d_inner, const int64_t n_s) {
+    const size_t n_blocks_y = static_cast<size_t>(d_inner / split_d_inner);
+    const range<3> global_range(1, n_blocks_y, static_cast<size_t>(n_s) * split_d_inner);
+    const range<3> local_range(1, 1, split_d_inner);
+
+    q.parallel_for(nd_range<3>(global_range, local_range), [=](nd_item<3> item) {
+        const int tid  = static_cast<int>(item.get_local_id(2));
+        const int bidx = static_cast<int>(item.get_group(2));
+        const int bidy = static_cast<int>(item.get_group(1));
+
+        const int64_t c = static_cast<int64_t>(bidy) * split_d_inner + tid;
+
+        const int stride_w = src1_nb1 / static_cast<int>(sizeof(float));
+        const int stride_y = dst_nb1 / static_cast<int>(sizeof(float));
+
+        const float * w_block = w_ptr + static_cast<size_t>(bidy) * split_d_inner * stride_w;
+        float *       y_block = reinterpret_cast<float *>(reinterpret_cast<char *>(dst) + static_cast<size_t>(bidx) * dst_nb2)
+                                + static_cast<size_t>(bidy) * split_d_inner;
+        const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
+        const float * x_seq   = args.x + bidx * args.x_ss + c;
+
+        float x[d_conv] = { 0.0f };
+        float w[d_conv] = { 0.0f };
+
+#pragma unroll
+        for (size_t j = 0; j < d_conv; ++j) {
+            w[j] = w_block[static_cast<size_t>(tid) * stride_w + j];
+        }
+
+        float win[d_conv - 1];
+#pragma unroll
+        for (size_t j = 0; j < d_conv - 1; ++j) {
+            const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : static_cast<int64_t>(j);
+            win[j] = s_seq[jc * args.state_sj];
+        }
+
+        const auto col = [&](const int64_t k) -> float {
+            return k < static_cast<int64_t>(d_conv - 1) ? win[k] : x_seq[(k - static_cast<int64_t>(d_conv - 1)) * args.x_st];
+        };
+
+        for (int64_t i = 0; i < n_t; ++i) {
+            float sumf = 0.0f;
+            if (i == 0) {
+#pragma unroll
+                for (size_t j = 0; j < d_conv; ++j) {
+                    x[j] = col(static_cast<int64_t>(j));
+                }
+            } else {
+                x[(i - 1) % d_conv] = col(i + static_cast<int64_t>(d_conv) - 1);
+            }
+
+#pragma unroll
+            for (size_t j = 0; j < d_conv; ++j) {
+                sumf += x[(i + j) % d_conv] * w[j];
+            }
+            y_block[i * stride_y + tid] = op_silu(sumf);
+        }
+
+        float * st_seq = args.store + bidx * args.store_ss + c * args.store_sc;
+        const int64_t k0 = static_cast<int64_t>(d_conv - 1) + n_t - args.n_dst;
+        for (int64_t j = 0; j < args.n_dst; ++j) {
+            st_seq[j * args.store_sj] = col(k0 + j);
+        }
+    });
+}
+
+void ggml_sycl_op_ssm_conv_state(ggml_backend_sycl_context & ctx, const ggml_sycl_ssm_conv_state & args,
+                                 const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
+    scope_op_debug_print scope_dbg_print(__func__, silu_dst, /*num_src=*/2);
+
+    const int64_t d_inner = silu_dst->ne[0];
+    const int64_t n_t     = silu_dst->ne[1];
+    const int64_t n_s     = silu_dst->ne[2];
+    const int64_t d_conv  = conv_w->ne[0];
+
+    GGML_ASSERT(d_conv == 4);
+    GGML_ASSERT(d_inner % 128 == 0);
+
+    kernel_ssm_conv_state_f32<128, 4>(*ctx.stream(), args, static_cast<const float *>(conv_w->data),
+                                      static_cast<int>(conv_w->nb[1]), static_cast<float *>(silu_dst->data),
+                                      static_cast<int>(silu_dst->nb[1]), static_cast<int>(silu_dst->nb[2]),
+                                      n_t, d_inner, n_s);
+}

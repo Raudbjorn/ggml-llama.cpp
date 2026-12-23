@@ -8,6 +8,7 @@
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
 #    include <sycl/ext/intel/esimd.hpp>
 
+template <bool prologue = false>
 static void launch_gated_delta_net_esimd(const float *   q,
                                          const float *   k,
                                          const float *   v,
@@ -36,6 +37,10 @@ static void launch_gated_delta_net_esimd(const float *   q,
                                          float           scale,
                                          int64_t         state_slot_stride,
                                          int             K,
+                                         float           pro_eps,
+                                         float           pro_qk_scale,
+                                         const float *   pro_dt,
+                                         const float *   pro_a,
                                          dpct::queue_ptr stream) {
     constexpr int S_v = 128;
     stream->parallel_for(
@@ -54,12 +59,29 @@ static void launch_gated_delta_net_esimd(const float *   q,
             float *          attn      = dst + (sequence * n_tokens * H + h_idx) * S_v + col;
 
             for (int t = 0; t < n_tokens; ++t) {
-                const simd<float, S_v> q_t      = block_load<float, S_v>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
-                const simd<float, S_v> k_t      = block_load<float, S_v>(k + iq3 * sk3 + t * sk2 + iq1 * sk1);
-                const float            v_val    = v[sequence * sv3 + t * sv2 + h_idx * sv1 + col];
-                const int64_t          gb       = sequence * sb3 + t * sb2 + h_idx * sb1;
-                const float            g_val    = exp(g[gb]);
-                const float            beta_val = beta[gb];
+                simd<float, S_v> q_t      = block_load<float, S_v>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
+                simd<float, S_v> k_t      = block_load<float, S_v>(k + iq3 * sk3 + t * sk2 + iq1 * sk1);
+                const float      v_val    = v[sequence * sv3 + t * sv2 + h_idx * sv1 + col];
+                const int64_t    gb       = sequence * sb3 + t * sb2 + h_idx * sb1;
+                float            g_log    = g[gb];
+                float            beta_val = beta[gb];
+
+                if constexpr (prologue) {
+                    const float sq_q    = reduce<float>(q_t * q_t, std::plus<>());
+                    const float sq_k    = reduce<float>(k_t * k_t, std::plus<>());
+                    const float scale_q = rsqrt(sq_q / 128.0f + pro_eps);
+                    const float scale_k = rsqrt(sq_k / 128.0f + pro_eps);
+                    q_t = (q_t * scale_q) * pro_qk_scale;
+                    k_t = (k_t * scale_k) * pro_qk_scale;
+
+                    beta_val = 1.0f / (1.0f + exp(-beta_val));
+
+                    const float alpha = g_log + pro_dt[h_idx];
+                    const float sp    = (alpha > 20.0f) ? alpha : ((alpha < -20.0f) ? exp(alpha) : log(1.0f + exp(alpha)));
+                    g_log             = sp * pro_a[h_idx];
+                }
+
+                const float g_val = exp(g_log);
 
                 // kv = S^T k, delta = (v - g kv) beta, S = g S + k delta, attn = S^T q
                 const float kv              = reduce<float>(s * k_t, std::plus<>());
@@ -97,10 +119,16 @@ struct gdn_replay_args {
     float *         st[4];
     int64_t         st2[4]; // token stride in floats
     int64_t         st3[4]; // seq stride in floats
+
+    // prologue: see ggml_sycl_gated_delta_net_prologue
+    float           eps;
+    float           qk_scale;
+    const float *   dt;
+    const float *   a;
 };
 
 // C is the number of state columns per warp: a token's q/k shard is loaded once and shared by these columns.
-template <int S_v, int C, bool KDA, bool keep_rs_t, bool replay>
+template <int S_v, int C, bool KDA, bool keep_rs_t, bool replay, bool prologue = false>
 void gated_delta_net_sycl(const float *     q,
                           const float *     k,
                           const float *     v,
@@ -252,7 +280,7 @@ void gated_delta_net_sycl(const float *     q,
     }
 
     for (int t = 0; t < n_tokens; t++) {
-        const float   beta_val = *bp;
+        float         beta_val = *bp;
         const float * g_t      = gp;
         bp += sb2;
         gp += sb2 * (KDA ? S_v : 1);
@@ -283,6 +311,36 @@ void gated_delta_net_sycl(const float *     q,
         }
         vp += sv2;
 
+        [[maybe_unused]] float g_log = 0.0f;
+        if constexpr (!KDA) {
+            g_log = *g_t;
+        }
+
+        if constexpr (prologue) {
+            static_assert(!KDA && !keep_rs_t && S_v == 128, "GDN prologue requires S_v == 128 without KDA");
+            float ss_k = 0.0f;
+            float ss_q = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                ss_k += k_reg[r] * k_reg[r];
+                ss_q += q_reg[r] * q_reg[r];
+            }
+            const float scale_k = sycl::rsqrt(warp_reduce_sum<warp_size>(ss_k) / 128.0f + rep.eps);
+            const float scale_q = sycl::rsqrt(warp_reduce_sum<warp_size>(ss_q) / 128.0f + rep.eps);
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r]  = scale_k * k_reg[r];
+                k_reg[r] *= rep.qk_scale;
+                q_reg[r]  = scale_q * q_reg[r];
+                q_reg[r] *= rep.qk_scale;
+            }
+
+            beta_val = 1.0f / (1.0f + sycl::exp(-beta_val));
+
+            const float alpha = g_log + rep.dt[h_idx];
+            g_log = ((alpha > 20.0f) ? alpha : sycl::log1p(sycl::exp(alpha))) * rep.a[h_idx];
+        }
+
         if constexpr (replay && !KDA) {
             if (rep.st[0] != nullptr) {
                 // keep the inputs of this token pending: one work-group per k head writes k, each warp its v columns
@@ -301,7 +359,7 @@ void gated_delta_net_sycl(const float *     q,
                         dv[c] = v_reg[c];
                     }
                     if (first_wg) {
-                        rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = *g_t;
+                        rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
                         rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
                     }
                 }
@@ -318,7 +376,7 @@ void gated_delta_net_sycl(const float *     q,
 
         float out_lane = 0.0f;
         if constexpr (!KDA) {
-            const float g_val = sycl::native::exp(*g_t);
+            const float g_val = sycl::native::exp(g_log);
 
 #pragma unroll
             for (int c = 0; c < C; c++) {
@@ -444,12 +502,38 @@ static void launch_gated_delta_net(const float *   q_d,
                                    int64_t         state_slot_stride,
                                    int             K,
                                    const gdn_replay_args & rep,
-                                   dpct::queue_ptr stream) {
+                                   dpct::queue_ptr stream,
+                                   bool            prologue = false) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_sycl_info().devices[ggml_sycl_get_device()].warp_size;
 
     const sycl::uint3 neqk1_magic = init_fastdiv_values(neqk1);
     const sycl::uint3 rq3_magic   = init_fastdiv_values(rq3);
+
+    if constexpr (!KDA && !keep_rs_t) {
+        if (prologue) {
+            GGML_ASSERT(S_v == 128);
+            auto launch_pro = [&](auto c_c) {
+                constexpr int C = decltype(c_c)::value;
+                dpct::dim3 grid_dims(H, n_seqs, 128 / (C * gdn_warps));
+                dpct::dim3 block_dims(warp_size <= 128 ? warp_size : 128, gdn_warps, 1);
+                stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                                     [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                         gated_delta_net_sycl<128, C, false, false, replay, true>(
+                                             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2, sq3,
+                                             sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic,
+                                             scale, state_slot_stride, K, rep);
+                                     });
+            };
+            if (H * n_seqs * 128 / gdn_cols_wide >= 1024) {
+                launch_pro(std::integral_constant<int, gdn_cols_wide>{});
+            } else {
+                launch_pro(std::integral_constant<int, 1>{});
+            }
+            return;
+        }
+    }
+    GGML_UNUSED(prologue);
 
     auto launch = [&](auto sv_c, auto c_c) {
         constexpr int sv = decltype(sv_c)::value;
@@ -485,7 +569,8 @@ static void launch_gated_delta_net(const float *   q_d,
 }
 
 static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
-                                              const ggml_sycl_gated_delta_net_fused_cache * cache) {
+                                              const ggml_sycl_gated_delta_net_fused_cache * cache,
+                                              const ggml_sycl_gated_delta_net_prologue *    pro = nullptr) {
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];
@@ -513,11 +598,11 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 
     const int64_t rq3 = nev3 / neq3;
 
-    const float * q_d = (const float *) src_q->data;
-    const float * k_d = (const float *) src_k->data;
+    const float * q_d = pro ? pro->q : (const float *) src_q->data;
+    const float * k_d = pro ? pro->k : (const float *) src_k->data;
     const float * v_d = (const float *) src_v->data;
-    const float * g_d = (const float *) src_g->data;
-    const float * b_d = (const float *) src_beta->data;
+    const float * g_d = pro ? pro->alpha : (const float *) src_g->data;
+    const float * b_d = pro ? pro->beta : (const float *) src_beta->data;
 
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
@@ -526,24 +611,24 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     GGML_ASSERT(ggml_is_contiguous_rows(src_k));
     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
     GGML_ASSERT(src_g->ne[0] == 1 || kda);
-    GGML_ASSERT(ggml_is_contiguous(src_g));
-    GGML_ASSERT(ggml_is_contiguous(src_beta));
+    GGML_ASSERT(pro != nullptr || ggml_is_contiguous(src_g));
+    GGML_ASSERT(pro != nullptr || ggml_is_contiguous(src_beta));
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
     // strides in floats (beta strides used for both g and beta offset computation)
-    const int64_t sq1 = nbq1 / sizeof(float);
-    const int64_t sq2 = nbq2 / sizeof(float);
-    const int64_t sq3 = nbq3 / sizeof(float);
+    const int64_t sq1 = pro ? pro->sq1 : (int64_t) (nbq1 / sizeof(float));
+    const int64_t sq2 = pro ? pro->sq2 : (int64_t) (nbq2 / sizeof(float));
+    const int64_t sq3 = pro ? pro->sq3 : (int64_t) (nbq3 / sizeof(float));
     // k can have its own layout (a permuted or padded view), only its rows must be contiguous
-    const int64_t sk1 = nbk1 / sizeof(float);
-    const int64_t sk2 = nbk2 / sizeof(float);
-    const int64_t sk3 = nbk3 / sizeof(float);
+    const int64_t sk1 = pro ? pro->sq1 : (int64_t) (nbk1 / sizeof(float));
+    const int64_t sk2 = pro ? pro->sq2 : (int64_t) (nbk2 / sizeof(float));
+    const int64_t sk3 = pro ? pro->sq3 : (int64_t) (nbk3 / sizeof(float));
     const int64_t sv1 = nbv1 / sizeof(float);
     const int64_t sv2 = nbv2 / sizeof(float);
     const int64_t sv3 = nbv3 / sizeof(float);
-    const int64_t sb1 = nbb1 / sizeof(float);
-    const int64_t sb2 = nbb2 / sizeof(float);
-    const int64_t sb3 = nbb3 / sizeof(float);
+    const int64_t sb1 = pro ? pro->sb1 : (int64_t) (nbb1 / sizeof(float));
+    const int64_t sb2 = pro ? pro->sb2 : (int64_t) (nbb2 / sizeof(float));
+    const int64_t sb3 = pro ? pro->sb3 : (int64_t) (nbb3 / sizeof(float));
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
@@ -563,6 +648,12 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 
     const ggml_tensor * src_pk = dst->src[6];
     gdn_replay_args     rep    = {};
+    if (pro != nullptr) {
+        rep.eps      = pro->eps;
+        rep.qk_scale = pro->qk_scale;
+        rep.dt       = pro->dt;
+        rep.a        = pro->a;
+    }
     if (src_pk != nullptr) {
         const ggml_tensor * src_pv  = dst->src[7];
         const ggml_tensor * src_pgb = dst->src[8];
@@ -598,8 +689,15 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
-        launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
-                                     sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+        if (pro != nullptr) {
+            launch_gated_delta_net_esimd<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                               sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K,
+                                               rep.eps, rep.qk_scale, rep.dt, rep.a, stream);
+        } else {
+            launch_gated_delta_net_esimd<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                                sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K,
+                                                0.0f, 1.0f, nullptr, nullptr, stream);
+        }
         return;
     }
 #endif
@@ -607,7 +705,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 #define GDN_LAUNCH(KDA, KEEP, REPLAY)                                                                  \
     launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, \
                                               n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,  \
-                                              scale, state_slot_stride, K, rep, stream)
+                                              scale, state_slot_stride, K, rep, stream, pro != nullptr)
 
     if (kda) {
         if (keep_rs) {
@@ -630,8 +728,21 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
 #undef GDN_LAUNCH
 }
 
+bool ggml_sycl_gated_delta_net_prologue_supported(const ggml_tensor * dst,
+                                                  const ggml_sycl_gated_delta_net_fused_cache & cache) {
+    const ggml_tensor * v = dst->src[2];
+    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
+        return false;
+    }
+    if (dst->src[6] != nullptr) {
+        // with replay, the prologue writes the pending k/g/beta through the fused input stores
+        return cache.in_dst[0] != nullptr;
+    }
+    return true;
+}
+
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    ggml_sycl_op_gated_delta_net_impl(ctx, dst, nullptr);
+    ggml_sycl_op_gated_delta_net_impl(ctx, dst, nullptr, nullptr);
 }
 
 void ggml_sycl_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -642,5 +753,12 @@ void ggml_sycl_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 void ggml_sycl_op_gated_delta_net_fused_cache(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                               ggml_sycl_gated_delta_net_fused_cache cache) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/dst->src[6] != nullptr ? 10 : 6);
-    ggml_sycl_op_gated_delta_net_impl(ctx, dst, &cache);
+    ggml_sycl_op_gated_delta_net_impl(ctx, dst, &cache, nullptr);
+}
+
+void ggml_sycl_op_gated_delta_net_prologue(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                           ggml_sycl_gated_delta_net_fused_cache cache,
+                                           ggml_sycl_gated_delta_net_prologue pro) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/dst->src[6] != nullptr ? 10 : 6);
+    ggml_sycl_op_gated_delta_net_impl(ctx, dst, &cache, &pro);
 }
