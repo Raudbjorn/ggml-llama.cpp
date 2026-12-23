@@ -3,10 +3,15 @@
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
 
+#include "../ggml/src/ggml-backend-impl.h"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 namespace {
@@ -430,8 +435,30 @@ void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, 
     check_result(label, compare_f32(ref, got), wtype == GGML_TYPE_F32 ? 1e-10f : 1e-5f, 0.999999f, gpu_det);
 }
 
+// Direct backend compute bypasses the scheduler. Inspect its optimization callback separately.
+void check_alloc_deps(ggml_backend_t sycl, ggml_cgraph * graph, ggml_tensor * until,
+                      std::initializer_list<ggml_tensor *> inputs, bool expected = true) {
+    struct deps {
+        ggml_tensor * until;
+        std::vector<ggml_tensor *> kept;
+    } saved = { until, {} };
+    ggml_backend_graph_optimize_params params = {};
+    params.user_data = &saved;
+    params.add_alloc_dep = [](void * data, ggml_tensor * t, ggml_tensor * end) {
+        auto & d = *static_cast<deps *>(data);
+        if (end == d.until) {
+            d.kept.push_back(t);
+        }
+    };
+    sycl->iface.graph_optimize(sycl, graph, &params);
+    for (auto * input : inputs) {
+        GGML_ASSERT((std::find(saved.kept.begin(), saved.kept.end(), input) != saved.kept.end()) == expected);
+    }
+}
+
+
 // 6. Fused MoE down projection + weighted sum: {MUL_MAT_ID, MUL, PERMUTE, CONT, SUM_ROWS}
-void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, bool with_skip = false) {
+void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, bool with_skip, bool scaled = false) {
     constexpr int64_t n_ff      = 512;
     constexpr int64_t n_embd    = 2048;
     constexpr int64_t n_experts = 16;
@@ -465,7 +492,8 @@ void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_
         ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, 1);
 
-        ggml_tensor * experts = ggml_mul_mat_id(ctx, w, act, ids);
+        ggml_tensor * scales  = scaled ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_experts) : nullptr;
+        ggml_tensor * experts = ggml_mul_mat_id_ext(ctx, w, act, ids, scales, nullptr);
         ggml_tensor * mul     = ggml_mul(ctx, experts, weights);
         ggml_tensor * perm    = ggml_permute(ctx, mul, 1, 0, 2, 3);
         ggml_tensor * cont    = ggml_cont(ctx, perm);
@@ -474,7 +502,14 @@ void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, sum);
 
+        if (backend == sycl) {
+            check_alloc_deps(sycl, gf, sum, { experts, weights, act, ids });
+        }
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (scaled) {
+            const auto h_scales = make_sin_vec(n_experts, 0.5f, 0.7f);
+            ggml_backend_tensor_set(scales, h_scales.data(), 0, ggml_nbytes(scales));
+        }
         ggml_backend_tensor_set(w, h_w.data(), 0, h_w.size());
         ggml_backend_tensor_set(act, h_act.data(), 0, ggml_nbytes(act));
         ggml_backend_tensor_set(ids, h_ids.data(), 0, ggml_nbytes(ids));
@@ -506,7 +541,7 @@ void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_
     const auto got = run_on(sycl, 10, gpu_det);
     char label[64];
     std::snprintf(label, sizeof(label), "mul_mat_id_weighted_sum (%s%s)",
-                  ggml_type_name(wtype), with_skip ? ", skip=-1" : "");
+                  ggml_type_name(wtype), scaled ? ", per-expert scale" : with_skip ? ", skip=-1" : "");
     check_result(label, compare_f32(ref, got), 1e-4f, 0.9999f, gpu_det);
 }
 
@@ -651,6 +686,7 @@ int main() {
     test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q3_K, true);
     test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q4_K, false);
     test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q6_K, false);
+    test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q4_K, false, true);
     test_gdn_prologue(sycl, cpu);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 1, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048);

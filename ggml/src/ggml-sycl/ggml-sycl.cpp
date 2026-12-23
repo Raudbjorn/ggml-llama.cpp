@@ -5063,7 +5063,8 @@ static bool ggml_sycl_mul_mat_id_weighted_sum_fused(ggml_backend_sycl_context & 
     const ggml_tensor * w   = experts->src[0];
     const ggml_tensor * act = experts->src[1];
     const ggml_tensor * ids = experts->src[2];
-    if (!w || !act || !ids || experts->ne[2] != 1 || experts->ne[3] != 1 ||
+    if (!w || !act || !ids || ggml_get_src_scale(experts, 0) || ggml_get_src_scale(experts, 1) ||
+        !w->buffer || ggml_backend_buffer_is_sycl_split(w->buffer) || experts->ne[2] != 1 || experts->ne[3] != 1 ||
         act->ne[2] != 1 || act->ne[3] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
         weights->type != GGML_TYPE_F32 || sum->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(weights) || !ggml_is_contiguous(sum) || !ggml_is_contiguous(ids)) {
@@ -5106,7 +5107,7 @@ static bool ggml_sycl_mul_mat_id_weighted_sum_fused(ggml_backend_sycl_context & 
         const char * bb = (const char *) b->data;
         return ab < bb + ggml_nbytes(b) && bb < ab + ggml_nbytes(a);
     };
-    if (overlaps(sum, act) || overlaps(sum, ids) || overlaps(sum, weights)) {
+    if (overlaps(sum, w) || overlaps(sum, act) || overlaps(sum, ids) || overlaps(sum, weights)) {
         return false;
     }
 
@@ -7763,13 +7764,17 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                    { GGML_OP_MUL_MAT_ID, GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS },
                                    { i + 4 })) {
             ggml_tensor * mul = cgraph->nodes[i + 1];
-            ggml_tensor * sum = cgraph->nodes[i + 4];
-            ggml_tensor * weights = mul->src[0] == node ? mul->src[1] : mul->src[0];
-            keep_until(node->src[1], sum);
-            keep_until(node->src[2], sum);
-            keep_until(weights, sum);
-            i += 4;
-            continue;
+            if (mul->src[0] == node || mul->src[1] == node) {
+                ggml_tensor * sum = cgraph->nodes[i + 4];
+                keep_until(node->src[0], sum);
+                keep_until(node->src[1], sum);
+                keep_until(node->src[2], sum);
+                // A runtime decline can still fuse the four-op reduction.
+                keep_until(mul->src[0], sum);
+                keep_until(mul->src[1], sum);
+                i += 4;
+                continue;
+            }
         }
         if (node->op == GGML_OP_MUL &&
             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS }, { i + 3 })) {
