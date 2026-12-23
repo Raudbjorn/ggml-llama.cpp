@@ -2093,6 +2093,112 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_reorder_esimd(enum ggml_type src0_type, enum
     }
 }
 
+template <ggml_type T>
+static void moe_down_weighted_sum_reorder_esimd_launch(
+        const void * vx_base, const float * y_base, const int32_t * ids_dev, const float * weights_dev,
+        float * dst_base, const int ncols, const int nrows, const int n_experts_used,
+        const size_t expert_weight_stride, const size_t src1_row_stride, dpct::queue_ptr stream) {
+    using traits = ggml_sycl_esimd::esimd_reorder_q_traits<T>;
+    static_assert(esimd_reorder_slm_words<traits>::value == 0,
+                  "moe_down_weighted_sum_reorder_esimd_launch handles non-SLM K-quant traits");
+    GGML_ASSERT(ncols % QK_K == 0);
+    const int    num_blocks_per_row = ncols / QK_K;
+    const size_t nb                 = (size_t) nrows * num_blocks_per_row;
+    const int    total_blocks       = n_experts_used * num_blocks_per_row;
+    const int    per                = (nrows + 1) / 2;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE * 2), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) per * GGML_SYCL_DMMV_ESIMD_WG_SIZE),
+                              sycl::range<1>(GGML_SYCL_DMMV_ESIMD_WG_SIZE)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                using namespace sycl::ext::intel::esimd;
+                const int  g     = (int) it.get_group(0);
+                const int  tid   = (int) it.get_local_id(0);
+                const int  row_a = 2 * g;
+                const int  row_b = (row_a + 1 < nrows) ? row_a + 1 : row_a;
+                const bool has_b = (row_a + 1 < nrows);
+
+                simd<float, 32> acc_a = 0.0f;
+                simd<float, 32> acc_b = 0.0f;
+
+                for (int flat = tid; flat < total_blocks; flat += GGML_SYCL_DMMV_ESIMD_WG_SIZE) {
+                    const int slot = flat / num_blocks_per_row;
+                    const int ib   = flat - slot * num_blocks_per_row;
+                    const int i02  = ids_dev[slot];
+                    if (i02 < 0) {
+                        continue;
+                    }
+                    const float   w_slot = weights_dev[slot];
+                    const float * y      = (const float *) ((const char *) y_base + (size_t) slot * src1_row_stride);
+                    const char *  wa     = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
+                    const auto    pa     = traits::make_ptrs(wa, nb);
+
+                    simd<float, 256> y_vec = block_load<float, 256>(y + (size_t) ib * QK_K) * w_slot;
+                    const size_t     bi_a  = (size_t) row_a * num_blocks_per_row + ib;
+                    const size_t     bi_b  = (size_t) row_b * num_blocks_per_row + ib;
+                    traits::mac_pair(pa, bi_a, pa, bi_b, has_b, y_vec, acc_a, acc_b);
+                }
+
+                lmem[tid * 2 + 0] = reduce<float>(acc_a, std::plus<>{});
+                lmem[tid * 2 + 1] = reduce<float>(acc_b, std::plus<>{});
+                sycl::group_barrier(it.get_group());
+
+                if (tid == 0) {
+                    float sum_a = 0.0f;
+                    float sum_b = 0.0f;
+                    for (int p = 0; p < GGML_SYCL_DMMV_ESIMD_WG_SIZE; ++p) {
+                        sum_a += lmem[p * 2 + 0];
+                        sum_b += lmem[p * 2 + 1];
+                    }
+                    dst_base[row_a] = sum_a;
+                    if (has_b) {
+                        dst_base[row_a + 1] = sum_b;
+                    }
+                }
+            });
+    });
+}
+
+bool ggml_sycl_mul_mat_vec_q_id_weighted_sum_reorder_esimd(
+        enum ggml_type src0_type, const void * vx_base, const float * y_base, const int32_t * ids_dev,
+        const float * weights_dev, float * dst_base, int ncols, int nrows, int n_experts_used,
+        size_t expert_weight_stride, size_t src1_row_stride, dpct::queue_ptr stream) {
+    if (ncols % QK_K != 0 || ((uintptr_t) vx_base % 16) != 0 || (expert_weight_stride % 16) != 0 ||
+        ((uintptr_t) y_base % 16) != 0 || (src1_row_stride % 16) != 0) {
+        return false;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_Q2_K:
+            moe_down_weighted_sum_reorder_esimd_launch<GGML_TYPE_Q2_K>(
+                vx_base, y_base, ids_dev, weights_dev, dst_base, ncols, nrows, n_experts_used,
+                expert_weight_stride, src1_row_stride, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            moe_down_weighted_sum_reorder_esimd_launch<GGML_TYPE_Q3_K>(
+                vx_base, y_base, ids_dev, weights_dev, dst_base, ncols, nrows, n_experts_used,
+                expert_weight_stride, src1_row_stride, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            moe_down_weighted_sum_reorder_esimd_launch<GGML_TYPE_Q4_K>(
+                vx_base, y_base, ids_dev, weights_dev, dst_base, ncols, nrows, n_experts_used,
+                expert_weight_stride, src1_row_stride, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            moe_down_weighted_sum_reorder_esimd_launch<GGML_TYPE_Q5_K>(
+                vx_base, y_base, ids_dev, weights_dev, dst_base, ncols, nrows, n_experts_used,
+                expert_weight_stride, src1_row_stride, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            moe_down_weighted_sum_reorder_esimd_launch<GGML_TYPE_Q6_K>(
+                vx_base, y_base, ids_dev, weights_dev, dst_base, ncols, nrows, n_experts_used,
+                expert_weight_stride, src1_row_stride, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type, enum ggml_glu_op glu_op,
                                                         const void * vx, const void * vgate, const float * y,
                                                         float * dst, int ncols, int nrows, dpct::queue_ptr stream) {
