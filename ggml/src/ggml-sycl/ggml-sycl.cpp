@@ -5028,6 +5028,107 @@ static bool ggml_sycl_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, gg
     return true;
 }
 
+// Fused MoE decode down projection + expert reduction:
+// {MUL_MAT_ID(w_down, act, ids), MUL(experts, weights), PERMUTE(1,0,2,3), CONT, SUM_ROWS}
+// eliminates the [n_embd, n_exp] intermediate buffer round-trip and collapses five ops into one ESIMD launch.
+static bool ggml_sycl_mul_mat_id_weighted_sum_fused(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_MOE_DOWN_WEIGHTED_SUM_FUSE", 1) != 0;
+    if (!enabled || !g_ggml_sycl_enable_fusion || !g_ggml_sycl_enable_esimd) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx,
+                                { GGML_OP_MUL_MAT_ID, GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS },
+                                { node_idx + 4 })) {
+        return false;
+    }
+
+    const ggml_tensor * experts = cgraph->nodes[node_idx + 0];
+    const ggml_tensor * mul     = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * perm    = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * cont    = cgraph->nodes[node_idx + 3];
+    ggml_tensor *       sum     = cgraph->nodes[node_idx + 4];
+
+    if (perm->src[0] != mul || cont->src[0] != perm || sum->src[0] != cont) {
+        return false;
+    }
+
+    const ggml_tensor * s0 = mul->src[0];
+    const ggml_tensor * s1 = mul->src[1];
+    if ((s0 != experts && s1 != experts) || !s0 || !s1) {
+        return false;
+    }
+    const ggml_tensor * weights = (s0 == experts) ? s1 : s0;
+
+    const ggml_tensor * w   = experts->src[0];
+    const ggml_tensor * act = experts->src[1];
+    const ggml_tensor * ids = experts->src[2];
+    if (!w || !act || !ids || experts->ne[2] != 1 || experts->ne[3] != 1 ||
+        act->ne[2] != 1 || act->ne[3] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        weights->type != GGML_TYPE_F32 || sum->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(weights) || !ggml_is_contiguous(sum) || !ggml_is_contiguous(ids)) {
+        return false;
+    }
+    if (!ggml_sycl_mul_mat_id_mmvq_eligible(w, act, ids, experts)) {
+        return false;
+    }
+
+    const int64_t n_embd = experts->ne[0];
+    const int64_t n_exp  = experts->ne[1];
+    if (n_exp < 1 || n_exp > 64 || weights->ne[0] != 1 || weights->ne[1] != n_exp ||
+        weights->ne[2] != 1 || weights->ne[3] != 1) {
+        return false;
+    }
+    if (mul->ne[0] != n_embd || mul->ne[1] != n_exp || mul->ne[2] != 1 || mul->ne[3] != 1) {
+        return false;
+    }
+    if (perm->ne[0] != n_exp || perm->ne[1] != n_embd || perm->ne[2] != 1 || perm->ne[3] != 1 ||
+        perm->nb[0] != mul->nb[1] || perm->nb[1] != mul->nb[0]) {
+        return false;
+    }
+    if (sum->ne[0] != 1 || sum->ne[1] != n_embd || sum->ne[2] != 1 || sum->ne[3] != 1) {
+        return false;
+    }
+
+    switch (w->type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            break;
+        default:
+            return false;
+    }
+
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * ab = (const char *) a->data;
+        const char * bb = (const char *) b->data;
+        return ab < bb + ggml_nbytes(b) && bb < ab + ggml_nbytes(a);
+    };
+    if (overlaps(sum, act) || overlaps(sum, ids) || overlaps(sum, weights)) {
+        return false;
+    }
+
+    opt_for_reorder_id(&ctx, w);
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
+    if (!extra || !extra->optimized_feature.reorder) {
+        return false;
+    }
+
+    const size_t src1_row_stride = act->ne[1] == 1 ? 0 : act->nb[1];
+    scope_op_debug_print scope_dbg_print(__func__, sum, /*num_src=*/3, " : fused MoE down + weighted_sum (ESIMD)");
+    return ggml_sycl_mul_mat_vec_q_id_weighted_sum_reorder_esimd(
+        w->type, w->data, (const float *) act->data, (const int32_t *) ids->data, (const float *) weights->data,
+        (float *) sum->data, (int) w->ne[0], (int) w->ne[1], (int) n_exp, w->nb[2], src1_row_stride, ctx.stream());
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(node_idx);
+    return false;
+#endif
+}
+
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
 // builds a projection of a memory layout where each expert's slice is contiguous
 static void mmid_counting_sort_rows(
@@ -6932,6 +7033,11 @@ static ggml_status ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_contex
                 }
             }
 
+            if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mul_mat_id_weighted_sum_fused(*sycl_ctx, cgraph, i)) {
+                i += 4;
+                continue;
+            }
+
             if (node->op == GGML_OP_MUL_MAT_ID && ggml_sycl_mul_mat_id_glu_fused(*sycl_ctx, cgraph, i)) {
                 i += 2;
                 continue;
@@ -7650,6 +7756,19 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 keep_until(t, match.silu);
             }
             i = match.last_idx;
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID &&
+            ggml_can_fuse_subgraph(cgraph, i,
+                                   { GGML_OP_MUL_MAT_ID, GGML_OP_MUL, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_SUM_ROWS },
+                                   { i + 4 })) {
+            ggml_tensor * mul = cgraph->nodes[i + 1];
+            ggml_tensor * sum = cgraph->nodes[i + 4];
+            ggml_tensor * weights = mul->src[0] == node ? mul->src[1] : mul->src[0];
+            keep_until(node->src[1], sum);
+            keep_until(node->src[2], sum);
+            keep_until(weights, sum);
+            i += 4;
             continue;
         }
         if (node->op == GGML_OP_MUL &&
