@@ -77,8 +77,14 @@ static void launch_gated_delta_net_esimd(const float *   q,
                     beta_val = 1.0f / (1.0f + exp(-beta_val));
 
                     const float alpha = g_log + pro_dt[h_idx];
-                    const float sp    = (alpha > 20.0f) ? alpha : ((alpha < -20.0f) ? exp(alpha) : log(1.0f + exp(alpha)));
-                    g_log             = sp * pro_a[h_idx];
+                    float       sp    = alpha;
+                    if (alpha <= 20.0f) {
+                        // Compensate for rounding in 1 + e (ESIMD has no log1p).
+                        const float e = exp(alpha);
+                        const float y = 1.0f + e;
+                        sp = y == 1.0f ? e : log(y) * (e / (y - 1.0f));
+                    }
+                    g_log = sp * pro_a[h_idx];
                 }
 
                 const float g_val = exp(g_log);

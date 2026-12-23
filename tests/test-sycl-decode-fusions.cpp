@@ -524,13 +524,16 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
     const auto h_q     = make_sin_vec(S_v * H_q * n_tokens * n_seqs, 1.3f, 0.2f);
     const auto h_k     = make_sin_vec(S_v * H_q * n_tokens * n_seqs, 1.1f, 0.9f);
     const auto h_v     = make_sin_vec(S_v * H_v * n_tokens * n_seqs, 0.9f, 1.7f);
-    const auto h_alpha = make_sin_vec(H_v * n_tokens * n_seqs, 2.5f, 0.5f);
+    auto       h_alpha = make_sin_vec(H_v * n_tokens * n_seqs, 2.5f, 0.5f);
     const auto h_dt    = make_sin_vec(H_v, 1.5f, 2.1f);
     const auto h_a     = make_sin_vec(H_v, 0.4f, 3.0f);
     std::vector<float> h_a_neg(H_v);
     for (int64_t i = 0; i < H_v; ++i) {
         h_a_neg[i] = -std::fabs(h_a[i]) - 0.05f;
     }
+    // Amplify the softplus tail where 1 + exp(-18) rounds to 1 in float.
+    h_alpha[0] = -18.0f - h_dt[0];
+    h_a_neg[0] = -1.0e7f;
     const auto h_beta  = make_sin_vec(H_v * n_tokens * n_seqs, 3.0f, 1.3f);
     const auto h_state = make_sin_vec(D * n_seqs, 0.5f, 0.4f);
 
