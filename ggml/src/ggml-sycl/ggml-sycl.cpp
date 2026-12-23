@@ -6374,7 +6374,26 @@ static bool ggml_sycl_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> 
     const auto is_moved = [&](const ggml_tensor * t) {
         return t != nullptr && std::find(run.begin(), run.end(), t) != run.end();
     };
+    // CPY, SET_ROWS and other in-place ops are views of their write destination.
+    const auto writes_view = [](const ggml_tensor * t) {
+        return t->view_src != nullptr && !ggml_sycl_is_view_or_noop(t);
+    };
+    for (const ggml_tensor * m : run) {
+        if (writes_view(m) && ggml_sycl_view_root(m) != state && !is_moved(ggml_sycl_view_root(m))) {
+            return false;
+        }
+    }
     for (const ggml_tensor * t : kept) {
+        if (writes_view(t)) {
+            const ggml_tensor * dst = ggml_sycl_view_root(t);
+            for (const ggml_tensor * m : run) {
+                for (const ggml_tensor * src : m->src) {
+                    if (ggml_sycl_view_root(src) == dst) {
+                        return false;
+                    }
+                }
+            }
+        }
         if (is_moved(t->view_src) || (state != nullptr && ggml_sycl_view_root(t) == state)) {
             return false;
         }
@@ -6391,11 +6410,20 @@ static bool ggml_sycl_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> 
     return true;
 }
 
+static bool ggml_sycl_fuse_ssm_conv_state_enabled() {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_FUSE_SSM_CONV_STATE", 1) != 0;
+    return enabled && g_ggml_sycl_enable_fusion;
+}
+
+static bool ggml_sycl_fuse_gdn_prologue_enabled() {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_FUSE_GDN_PROLOGUE", 1) != 0;
+    return enabled && g_ggml_sycl_enable_fusion;
+}
+
 // Conv history of a recurrent layer with replay (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> VIEW -> RESHAPE -> VIEW -> CPY -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_sycl_try_fuse_ssm_conv_hist(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
-    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_FUSE_SSM_CONV_STATE", 1) != 0;
-    if (!enabled || !g_ggml_sycl_enable_fusion) {
+    if (!ggml_sycl_fuse_ssm_conv_state_enabled()) {
         return 0;
     }
     static constexpr ggml_op ops[] = {
@@ -6494,8 +6522,7 @@ static int ggml_sycl_try_fuse_ssm_conv_hist(ggml_backend_sycl_context & ctx, ggm
 // Conv state of a recurrent layer without rollback (build_conv_state):
 // CONCAT(state, x^T) -> VIEW(tail) -> VIEW(store) -> CPY -> SSM_CONV -> SILU
 static int ggml_sycl_try_fuse_ssm_conv_state(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
-    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_FUSE_SSM_CONV_STATE", 1) != 0;
-    if (!enabled || !g_ggml_sycl_enable_fusion) {
+    if (!ggml_sycl_fuse_ssm_conv_state_enabled()) {
         return 0;
     }
     static constexpr ggml_op ops[] = {
@@ -6589,8 +6616,7 @@ static int ggml_sycl_try_fuse_ssm_conv_state(ggml_backend_sycl_context & ctx, gg
 // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate),
 // SIGMOID (beta), GATED_DELTA_NET -> cache/replay stores of ggml_sycl_try_gdn_cache_fusion.
 static int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int i) {
-    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_FUSE_GDN_PROLOGUE", 1) != 0;
-    if (!enabled || !g_ggml_sycl_enable_fusion) {
+    if (!ggml_sycl_fuse_gdn_prologue_enabled()) {
         return 0;
     }
     static constexpr ggml_op ops[] = {
@@ -6702,6 +6728,11 @@ static int ggml_sycl_try_fuse_gdn_prologue(ggml_backend_sycl_context & ctx, ggml
         if (ggml_sycl_tensors_overlap(gdn, src)) {
             return 0;
         }
+        for (int o = 1; o < n_out; ++o) {
+            if (ggml_sycl_tensors_overlap(cgraph->nodes[outs[o]]->src[1], src)) {
+                return 0;
+            }
+        }
     }
 
     ggml_sycl_gated_delta_net_prologue pro = {};
@@ -6784,7 +6815,17 @@ static void ggml_sycl_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
     }
 
     if (ggml_sycl_gather_nodes(cgraph, moved, end, ggml_sycl_view_root(cpy->src[1]))) {
-        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_sycl_view_root(x)), silu);
+        auto keep = [&](const ggml_tensor * t) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_sycl_view_root(t)), silu);
+        };
+        keep(x);
+        keep(cpy->src[1]);
+        if (hist) {
+            keep(win->src[0]);
+            keep(win->src[1]);
+        } else {
+            keep(win);
+        }
     }
 }
 
@@ -6819,7 +6860,8 @@ static void ggml_sycl_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
     }
 
     if (ggml_sycl_gather_nodes(cgraph, moved, gdn_idx, nullptr)) {
-        for (const ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], add->src[0], beta->src[0] }) {
+        for (const ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], add->src[0],
+                                       add->src[1], mul->src[1], beta->src[0] }) {
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(ggml_sycl_view_root(t)), gdn);
         }
     }
@@ -7745,8 +7787,12 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     };
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_sycl_gather_ssm_conv_state(cgraph, i, params);
-        ggml_sycl_gather_gdn_prologue(cgraph, i, params);
+        if (ggml_sycl_fuse_ssm_conv_state_enabled()) {
+            ggml_sycl_gather_ssm_conv_state(cgraph, i, params);
+        }
+        if (ggml_sycl_fuse_gdn_prologue_enabled()) {
+            ggml_sycl_gather_gdn_prologue(cgraph, i, params);
+        }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];

@@ -456,6 +456,14 @@ void check_alloc_deps(ggml_backend_t sycl, ggml_cgraph * graph, ggml_tensor * un
     }
 }
 
+bool fusion_enabled(const char * name) {
+    auto enabled = [](const char * key) {
+        const char * value = std::getenv(key);
+        unsigned n;
+        return !value || std::sscanf(value, "%u", &n) != 1 || n != 0;
+    };
+    return enabled("GGML_SYCL_ENABLE_FUSION") && enabled(name);
+}
 
 // 6. Fused MoE down projection + weighted sum: {MUL_MAT_ID, MUL, PERMUTE, CONT, SUM_ROWS}
 void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, bool with_skip, bool scaled = false) {
@@ -577,7 +585,7 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
         std::vector<float> state;
     };
 
-    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff, bool alias_dt = false) {
         struct ggml_init_params p = { 16 * 1024 * 1024, nullptr, true };
         struct ggml_context * ctx = ggml_init(p);
 
@@ -585,11 +593,11 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
         ggml_tensor * k_in   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_q, n_tokens, n_seqs);
         ggml_tensor * v_in   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_v, n_tokens, n_seqs);
         ggml_tensor * alp_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H_v, n_tokens, n_seqs);
-        ggml_tensor * dt_in  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
         ggml_tensor * a_in   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
         ggml_tensor * bet_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_tokens, n_seqs);
         ggml_tensor * s_in   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H_v, n_seqs);
         ggml_tensor * s_buf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, n_seqs);
+        ggml_tensor * dt_in  = alias_dt ? ggml_view_1d(ctx, s_buf, H_v, 0) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H_v);
 
         ggml_tensor * q_n    = ggml_rms_norm(ctx, q_in, eps);
         ggml_tensor * q_s    = ggml_scale(ctx, q_n, qk_scale);
@@ -603,6 +611,23 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
 
         ggml_tensor * gdn    = ggml_gated_delta_net_ext(ctx, q_s, k_s, v_in, g_r, b_sig, s_in,
                                                         nullptr, nullptr, nullptr, nullptr, false);
+        if (backend == sycl && !alias_dt) {
+            auto probe = [&](ggml_tensor * net, ggml_tensor * middle, bool safe) {
+                ggml_cgraph * graph = ggml_new_graph_custom(ctx, 64, false);
+                ggml_build_forward_expand(graph, net->src[0]);
+                ggml_build_forward_expand(graph, middle);
+                ggml_build_forward_expand(graph, net);
+                const bool gather = safe && fusion_enabled("GGML_SYCL_FUSE_GDN_PROLOGUE");
+                check_alloc_deps(sycl, graph, net, { q_in, k_in, alp_in, dt_in, a_in, bet_in }, gather);
+                GGML_ASSERT(ggml_graph_node(graph, 0) == (gather ? middle : net->src[0]->src[0]));
+            };
+            ggml_tensor * read = ggml_scale(ctx, q_in, 2.0f);
+            probe(gdn, read, true);
+            probe(gdn, ggml_cpy(ctx, k_in, q_in), false);
+            probe(gdn, ggml_set_rows(ctx, q_in, k_in, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, H_q)), false);
+            ggml_tensor * q_ip = ggml_scale(ctx, ggml_rms_norm_inplace(ctx, q_in, eps), qk_scale);
+            probe(ggml_gated_delta_net(ctx, q_ip, k_s, v_in, g_r, b_sig, s_in, 1), read, false);
+        }
         ggml_tensor * attn_v = ggml_view_4d(ctx, gdn, S_v, H_v, n_tokens, n_seqs,
                                             ggml_row_size(GGML_TYPE_F32, S_v),
                                             ggml_row_size(GGML_TYPE_F32, S_v * H_v),
@@ -616,6 +641,9 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
         ggml_tensor * attn_o = ggml_cont(ctx, attn_v);
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
+        if (alias_dt) {
+            ggml_build_forward_expand(gf, dt_in); // keep the prologue contiguous
+        }
         ggml_build_forward_expand(gf, st_cpy);
         ggml_build_forward_expand(gf, attn_o);
 
@@ -624,17 +652,20 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
         ggml_backend_tensor_set(k_in,   h_k.data(),     0, ggml_nbytes(k_in));
         ggml_backend_tensor_set(v_in,   h_v.data(),     0, ggml_nbytes(v_in));
         ggml_backend_tensor_set(alp_in, h_alpha.data(), 0, ggml_nbytes(alp_in));
-        ggml_backend_tensor_set(dt_in,  h_dt.data(),    0, ggml_nbytes(dt_in));
         ggml_backend_tensor_set(a_in,   h_a_neg.data(), 0, ggml_nbytes(a_in));
         ggml_backend_tensor_set(bet_in, h_beta.data(),  0, ggml_nbytes(bet_in));
         ggml_backend_tensor_set(s_in,   h_state.data(), 0, ggml_nbytes(s_in));
 
+        // With separate allocations only the fused prologue leaves q_s unwritten.
+        float q_probe = 0.0f;
+        ggml_backend_tensor_set(q_s, &q_probe, 0, sizeof(q_probe));
         gdn_out first, cur;
         cur.attn.resize(S_v * H_v * n_tokens * n_seqs);
         cur.state.resize(D * n_seqs);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_tensor_set(dt_in, h_dt.data(), 0, ggml_nbytes(dt_in));
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(attn_o, cur.attn.data(), 0, ggml_nbytes(attn_o));
             ggml_backend_tensor_get(s_buf,  cur.state.data(), 0, ggml_nbytes(s_buf));
             if (r == 0) {
@@ -644,6 +675,11 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
                 const float ds = compare_f32(first.state, cur.state).max_abs;
                 det_diff = std::fmax(det_diff, std::fmax(da, ds));
             }
+        }
+
+        if (backend == sycl) {
+            ggml_backend_tensor_get(q_s, &q_probe, 0, sizeof(q_probe));
+            GGML_ASSERT((q_probe == 0.0f) == (!alias_dt && fusion_enabled("GGML_SYCL_FUSE_GDN_PROLOGUE")));
         }
 
         ggml_backend_buffer_free(buf);
@@ -657,6 +693,30 @@ void test_gdn_prologue(ggml_backend_t sycl, ggml_backend_t cpu) {
     const auto got = run_on(sycl, 5, gpu_det);
     check_result("gdn_prologue (attn, Hq=16, Hv=32)",  compare_f32(ref.attn,  got.attn),  1e-7f, 0.999999f, gpu_det);
     check_result("gdn_prologue (state, Hq=16, Hv=32)", compare_f32(ref.state, got.state), 1e-7f, 0.999999f, gpu_det);
+    const auto alias = run_on(sycl, 2, gpu_det, true);
+    check_result("gdn_prologue (dt aliases cache)", compare_f32(ref.state, alias.state), 1e-7f, 0.999999f, gpu_det);
+}
+
+// 8. Replay window inputs and the delayed store must survive through SILU.
+void test_ssm_gather(ggml_backend_t sycl) {
+    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
+    ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 4);
+    ggml_tensor * cols = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+    ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);
+    ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 128);
+    ggml_tensor * cat  = ggml_concat(ctx, ggml_get_rows(ctx, hist, cols), x, 1);
+    ggml_tensor * tail = ggml_view_2d(ctx, cat, 128, 3, cat->nb[1], cat->nb[1]);
+    ggml_tensor * dst  = ggml_view_2d(ctx, ggml_reshape_2d(ctx, hist, 128, 4), 128, 3, hist->nb[1], 0);
+    ggml_tensor * read = ggml_scale(ctx, x, 2.0f);
+    ggml_tensor * silu = ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, cat)), w));
+    ggml_cgraph * gf   = ggml_new_graph_custom(ctx, 64, false);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, tail, dst));
+    ggml_build_forward_expand(gf, read);
+    ggml_build_forward_expand(gf, silu);
+    const bool gather = fusion_enabled("GGML_SYCL_FUSE_SSM_CONV_STATE");
+    check_alloc_deps(sycl, gf, silu, { x, hist, cols }, gather);
+    GGML_ASSERT((ggml_graph_node(gf, 0) == read) == gather);
+    ggml_free(ctx);
 }
 
 } // namespace
@@ -688,6 +748,7 @@ int main() {
     test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q6_K, false);
     test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q4_K, false, true);
     test_gdn_prologue(sycl, cpu);
+    test_ssm_gather(sycl);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 1, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 32, 2048);
