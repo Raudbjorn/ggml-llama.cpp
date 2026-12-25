@@ -7368,3 +7368,278 @@ def validate_json_schema(val: object, schema: dict, path: str = "$") -> list[str
         if not isinstance(val, bool):
             return [f"{path}: expected boolean, got {type(val).__name__}"]
     return errs
+
+
+
+# Minimal smoke-only visible harnesses for tasks whose original main() starts
+# with a multi-edge-case vector loop, keeping all edge cases strictly hidden.
+_VISIBLE_HARNESS_OVERRIDES: dict[str, str] = {
+    "C005": r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+int main() {
+    auto enc = uleb128_encode(128);
+    auto dec = uleb128_decode(enc, 0);
+    assert(dec && dec->first == 128 && dec->second == enc.size());
+    return 0;
+}
+""",
+    "C009": r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+int main() {
+    std::vector<uint8_t> sample = {0x11, 0x22, 0x00, 0x33};
+    auto enc = cobs_encode(sample);
+    assert(!enc.empty());
+    assert(std::find(enc.begin(), enc.end(), 0x00) == enc.end());
+    auto dec = cobs_decode(enc);
+    assert(dec && *dec == sample);
+    return 0;
+}
+""",
+    "C010": r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+int main() {
+    std::vector<int64_t> sample = {-1, 0, 1, 5};
+    auto enc = delta_zigzag_encode(sample);
+    auto dec = delta_zigzag_decode(enc);
+    assert(dec && *dec == sample);
+    return 0;
+}
+""",
+    "C084": r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+int main() {
+    std::vector<uint8_t> sample = {1, 1, 1, 2, 3};
+    auto enc = packbits_encode(sample);
+    auto dec = packbits_decode(enc);
+    assert(dec && *dec == sample);
+    return 0;
+}
+""",
+}
+
+
+def _parse_main_statements(harness: str) -> tuple[str, list[str], str]:
+    import re
+
+    m = re.search(r"(int\s+main\s*\(\s*\)\s*\{)", harness)
+    if not m:
+        raise ValueError("test_harness missing int main()")
+    prefix = harness[: m.end()]
+    rest = harness[m.end() :]
+    i = 0
+    n = len(rest)
+    depth = 1
+    body_end = None
+    in_str = None
+    in_line_cmt = False
+    in_blk_cmt = False
+    while i < n:
+        ch = rest[i]
+        nxt = rest[i + 1] if i + 1 < n else ""
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+        elif in_blk_cmt:
+            if ch == "*" and nxt == "/":
+                in_blk_cmt = False
+                i += 1
+        elif in_str:
+            if ch == "\\":
+                i += 1
+            elif ch == in_str:
+                in_str = None
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_cmt = True
+                i += 1
+            elif ch == "/" and nxt == "*":
+                in_blk_cmt = True
+                i += 1
+            elif ch in ('"', "'"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    body_end = i
+                    break
+        i += 1
+    if body_end is None:
+        raise ValueError("unclosed int main() in test_harness")
+    body = rest[:body_end]
+    suffix = rest[body_end:]
+
+    stmts: list[str] = []
+    start = 0
+    i = 0
+    m_len = len(body)
+    depth = 0
+    paren = 0
+    in_str = None
+    in_line_cmt = False
+    in_blk_cmt = False
+    while i < m_len:
+        ch = body[i]
+        nxt = body[i + 1] if i + 1 < m_len else ""
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+        elif in_blk_cmt:
+            if ch == "*" and nxt == "/":
+                in_blk_cmt = False
+                i += 1
+        elif in_str:
+            if ch == "\\":
+                i += 1
+            elif ch == in_str:
+                in_str = None
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_cmt = True
+                i += 1
+            elif ch == "/" and nxt == "*":
+                in_blk_cmt = True
+                i += 1
+            elif ch in ('"', "'"):
+                in_str = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and paren == 0:
+                    j = i + 1
+                    while j < m_len and body[j].isspace():
+                        j += 1
+                    if j < m_len and body[j] == ";":
+                        i = j
+                    if not body[j : j + 4].startswith("else"):
+                        stmts.append(body[start : i + 1])
+                        start = i + 1
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif ch == ";" and depth == 0 and paren == 0:
+                stmts.append(body[start : i + 1])
+                start = i + 1
+        i += 1
+    return prefix, stmts, suffix
+
+
+def _neutralize_visible_checks(stmt: str) -> str:
+    import re
+
+    st = stmt.strip()
+    if re.match(r"^(verify_\w+|check\w*)\s*\(", st):
+        return "\n"
+    out = []
+    i = 0
+    n = len(stmt)
+    in_str = None
+    in_line_cmt = False
+    in_blk_cmt = False
+    while i < n:
+        ch = stmt[i]
+        nxt = stmt[i + 1] if i + 1 < n else ""
+        if in_line_cmt:
+            out.append(ch)
+            if ch == "\n":
+                in_line_cmt = False
+            i += 1
+        elif in_blk_cmt:
+            out.append(ch)
+            if ch == "*" and nxt == "/":
+                out.append(nxt)
+                in_blk_cmt = False
+                i += 2
+            else:
+                i += 1
+        elif in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(stmt[i + 1])
+                i += 2
+            else:
+                if ch == in_str:
+                    in_str = None
+                i += 1
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_cmt = True
+                out.append("//")
+                i += 2
+            elif ch == "/" and nxt == "*":
+                in_blk_cmt = True
+                out.append("/*")
+                i += 2
+            elif ch in ('"', "'"):
+                in_str = ch
+                out.append(ch)
+                i += 1
+            elif stmt[i : i + 6] == "assert" and (i == 0 or not (stmt[i - 1].isalnum() or stmt[i - 1] == "_")):
+                j = i + 6
+                while j < n and stmt[j].isspace():
+                    j += 1
+                if j < n and stmt[j] == "(":
+                    out.append("(void)")
+                    i = j
+                    continue
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def split_visible_hidden_harness(task: dict[str, str]) -> tuple[str, str]:
+    """Return (visible_test_harness, hidden_test_harness) for a coding task.
+
+    - visible_test_harness contains only minimal smoke checks (1-2 basic cases)
+      so llama-fission's verifier/repair loop never sees held-out edge cases.
+    - hidden_test_harness contains the remaining held-out assertions (edge
+      cases, boundary inputs, and stress loops) for independent final grading.
+    """
+    import re
+
+    tid = task["id"]
+    harness = task["test_harness"]
+    if tid in _VISIBLE_HARNESS_OVERRIDES:
+        return _VISIBLE_HARNESS_OVERRIDES[tid], harness
+
+    prefix, stmts, suffix = _parse_main_statements(harness)
+    ret_stmt = "\n    return 0;\n"
+    if stmts and re.match(r"^\s*return\s+0\s*;\s*$", stmts[-1]):
+        ret_stmt = stmts[-1]
+        stmts = stmts[:-1]
+
+    def _is_check(s: str) -> bool:
+        code = re.sub(r"//.*", "", s)
+        code = re.sub(r"/\*.*?\*/", "", code, flags=re.S)
+        return bool(re.search(r"\b(assert|verify_\w+|check\w*)\s*\(", code))
+
+    check_idxs = [i for i, s in enumerate(stmts) if _is_check(s)]
+    if len(check_idxs) < 2:
+        raise ValueError(f"Task {tid} has fewer than 2 check statements ({len(check_idxs)})")
+
+    n_vis = 1 if len(check_idxs) <= 4 else 2
+    split_at = check_idxs[n_vis - 1]
+    vis_harness = prefix + "".join(stmts[: split_at + 1]) + ret_stmt + suffix
+    hid_prefix = [_neutralize_visible_checks(s) for s in stmts[: split_at + 1]]
+    hid_harness = prefix + "".join(hid_prefix) + "".join(stmts[split_at + 1 :]) + ret_stmt + suffix
+    return vis_harness, hid_harness
