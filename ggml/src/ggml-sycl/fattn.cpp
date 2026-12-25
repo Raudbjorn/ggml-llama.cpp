@@ -592,7 +592,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
-    if (kv_rows != nullptr) {
+    const bool direct_kv_rows_tile =
+        kv_rows != nullptr && ggml_sycl_flash_attn_ext_kv_rows_use_direct_tile(dst);
+    if (kv_rows != nullptr && !direct_kv_rows_tile) {
         ggml_tensor K_g;
         ggml_tensor V_g;
         ggml_tensor dst_g;
@@ -684,12 +686,12 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // Prefer fused oneDNN SDPA over oneMKL FA when supported: oneDNN runs systolic SDPA
     // in a single fused partition (up to 1.96x faster than parallel MKL FA on Arc A770).
     // MKL FA remains the fallback for unsupported shapes (e.g. MLA 576/512) or GGML_SYCL_FA_ONEDNN=0.
-    if (allow_onednn && Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
+    if (!direct_kv_rows_tile && allow_onednn && Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device) &&
         ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 
-    if (g_ggml_sycl_enable_mkl_fa == 1 && kv_types_ok && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
+    if (!direct_kv_rows_tile && g_ggml_sycl_enable_mkl_fa == 1 && kv_types_ok && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
         (standard_shape || glm_mla_shape) &&
         Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
         max_bias == 0.0f && logit_softcap == 0.0f &&
@@ -775,8 +777,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // only the tile kernel implements the indexed bias
-    if (bias_indexed) {
+    // only the tile kernel implements the indexed bias or direct kv_rows indirection
+    if (bias_indexed || direct_kv_rows_tile) {
         return BEST_FATTN_KERNEL_TILE;
     }
 
@@ -1053,7 +1055,9 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
         return extra;
     }
 
-    if (dst->src[5] != nullptr) {
+    const bool direct_kv_rows_tile =
+        dst->src[5] != nullptr && ggml_sycl_flash_attn_ext_kv_rows_use_direct_tile(dst);
+    if (dst->src[5] != nullptr && !direct_kv_rows_tile) {
         ggml_tensor K_g;
         ggml_tensor V_g;
         ggml_tensor dst_g;
@@ -1073,7 +1077,7 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     const int64_t q = Q->ne[1];
 
     // calculate the worst-case memory consumption across all kernels
-    const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+    const bool onednn_supported = !direct_kv_rows_tile && ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
     if (!onednn_supported && (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type))) {
         return extra; // Native Turbo VEC/XMX consume K and V in place.
     }

@@ -3,6 +3,10 @@
 
 #include "common.hpp"
 
+// Return true when FLASH_ATTN_EXT with kv_rows (src[5]) should skip pool gather
+// and execute directly in fattn-tile with in-kernel row indirection (prefill/multi-slice).
+bool ggml_sycl_flash_attn_ext_kv_rows_use_direct_tile(const ggml_tensor * dst);
+
 // Build shallow gathered-view headers for FLASH_ATTN_EXT with K/V row lists (src[5]).
 // Returns false if the tensor shapes, types, or alignment are unsupported.
 bool ggml_sycl_flash_attn_ext_kv_rows_make_view(const ggml_tensor * dst,

@@ -347,6 +347,39 @@ static void kv_rows_gather_rows(sycl::queue * stream,
     }
 }
 
+bool ggml_sycl_flash_attn_ext_kv_rows_use_direct_tile(const ggml_tensor * dst) {
+    if (!dst) {
+        return false;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!Q || !K || !V || !kv_rows) {
+        return false;
+    }
+    if (kv_rows->type != GGML_TYPE_I32 || kv_rows->nb[0] != sizeof(int32_t) ||
+        (kv_rows->nb[1] % sizeof(int32_t)) != 0) {
+        return false;
+    }
+    if (kv_rows->ne[0] <= 0 || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1) {
+        return false;
+    }
+    if (kv_rows->ne[1] != 1 && kv_rows->ne[1] != Q->ne[3]) {
+        return false;
+    }
+    if (K->ne[0] != Q->ne[0] || (V->ne[0] != K->ne[0] && !(K->ne[0] == 576 && V->ne[0] == 512))) {
+        return false;
+    }
+    if (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type)) {
+        return false;
+    }
+    // Single-slice decode stays on pool gather + VEC (reads small selected q8_0 rows directly).
+    // Multi-query prefill and multi-slice QSA use zero-copy direct TILE indirection so K/V are
+    // dequantized once at their original shape and mask_to_KV_max skips trailing padding rows.
+    return Q->ne[1] > 2 || kv_rows->ne[1] > 1;
+}
+
 bool ggml_sycl_flash_attn_ext_kv_rows_make_view(const ggml_tensor * dst,
                                                 ggml_tensor &       K_g,
                                                 ggml_tensor &       V_g,
@@ -435,7 +468,7 @@ bool ggml_sycl_flash_attn_ext_kv_rows_make_view(const ggml_tensor * dst,
 }
 
 bool ggml_sycl_flash_attn_ext_kv_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    if (!dst || dst->src[5] == nullptr) {
+    if (!dst || dst->src[5] == nullptr || ggml_sycl_flash_attn_ext_kv_rows_use_direct_tile(dst)) {
         return false;
     }
 
