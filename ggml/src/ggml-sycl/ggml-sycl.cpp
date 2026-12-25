@@ -187,6 +187,7 @@ int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
 int g_ggml_sycl_graph_max_cached = 16;
 int g_ggml_sycl_graph_record_threshold = 8;
+int g_ggml_sycl_dnnl_q4k_u4 = 1;
 
 int g_ggml_sycl_fa_force_vec_standard = 0;
 int g_ggml_sycl_fa_q8_gqa_tile = 0;
@@ -625,6 +626,7 @@ static void ggml_check_sycl() try {
                           __func__, g_ggml_sycl_graph_max_cached);
             g_ggml_sycl_graph_max_cached = 16;
         }
+        g_ggml_sycl_dnnl_q4k_u4 = ggml_sycl_get_env("GGML_SYCL_DNNL_Q4K_U4", 1);
 
         g_ggml_sycl_usm_system = ggml_sycl_get_env("GGML_SYCL_USM_SYSTEM", 0);
         // GGML_SYCL_BMG_VRAM_CHECK is the former name
@@ -709,6 +711,7 @@ static void ggml_check_sycl() try {
 
 #if GGML_SYCL_DNNL
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
+        GGML_LOG_INFO("  GGML_SYCL_DNNL_Q4K_U4: %d\n", g_ggml_sycl_dnnl_q4k_u4);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
@@ -3109,6 +3112,19 @@ inline void ggml_sycl_op_mul_mat_sycl(
         const sycl::half *src1_ptr = src1->type == GGML_TYPE_F16
                 ? (const sycl::half *)src1_ddf_i
                 : src1_as_f16.get();
+
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+        if (g_ggml_sycl_dnnl_q4k_u4 && src0->type == GGML_TYPE_Q4_K &&
+            g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
+            src1_ncols >= 32 && (ne10 % QK_K) == 0 &&
+            DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
+                                             src0_dd_i, src0_reordered, src1_ptr, dst_dd_i, stream)) {
+            GGML_UNUSED(dst);
+            GGML_UNUSED(src1_ddq_i);
+            GGML_UNUSED(src1_padded_row_size);
+            return;
+        }
+#endif
 
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
         if (src0->type != GGML_TYPE_F16) {

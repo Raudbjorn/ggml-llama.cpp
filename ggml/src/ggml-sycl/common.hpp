@@ -188,6 +188,7 @@ extern int g_ggml_sycl_fa_force_vec_standard;
 extern int g_ggml_sycl_fa_q8_gqa_tile;
 extern int g_ggml_sycl_graph_eviction_timeout;
 extern int g_ggml_sycl_graph_max_cached;
+extern int g_ggml_sycl_dnnl_q4k_u4;
 
 
 #define CHECK_TRY_ERROR(expr)                                            \
