@@ -185,6 +185,7 @@ int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
+int g_ggml_sycl_graph_max_cached = 16;
 int g_ggml_sycl_graph_record_threshold = 8;
 
 int g_ggml_sycl_fa_force_vec_standard = 0;
@@ -618,6 +619,12 @@ static void ggml_check_sycl() try {
                           __func__, g_ggml_sycl_graph_eviction_timeout);
             g_ggml_sycl_graph_eviction_timeout = 10;
         }
+        g_ggml_sycl_graph_max_cached = ggml_sycl_get_env("GGML_SYCL_GRAPH_MAX_CACHED", 16);
+        if (g_ggml_sycl_graph_max_cached <= 0) {
+            GGML_LOG_WARN("%s: ignoring invalid GGML_SYCL_GRAPH_MAX_CACHED=%d, using 16\n",
+                          __func__, g_ggml_sycl_graph_max_cached);
+            g_ggml_sycl_graph_max_cached = 16;
+        }
 
         g_ggml_sycl_usm_system = ggml_sycl_get_env("GGML_SYCL_USM_SYSTEM", 0);
         // GGML_SYCL_BMG_VRAM_CHECK is the former name
@@ -733,6 +740,7 @@ static void ggml_check_sycl() try {
 #ifdef GGML_SYCL_GRAPH
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
+        GGML_LOG_INFO("  GGML_SYCL_GRAPH_MAX_CACHED: %d\n", g_ggml_sycl_graph_max_cached);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_RECORD_THRESHOLD: %d\n", g_ggml_sycl_graph_record_threshold);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");
@@ -7394,8 +7402,29 @@ static bool graph_needs_reorder(ggml_backend_sycl_context * ctx, const ggml_cgra
     return false;
 }
 
-static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+static ggml_backend_sycl_context::ggml_sycl_graph_key ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+
+    mix(static_cast<uint64_t>(cgraph->n_nodes));
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        mix((static_cast<uint64_t>(node->op) << 16) | static_cast<uint64_t>(node->type));
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            mix(static_cast<uint64_t>(node->ne[d]));
+        }
+        if (node->src[0] != nullptr) {
+            mix(static_cast<uint64_t>(node->src[0]->ne[0]));
+            mix(static_cast<uint64_t>(node->src[0]->ne[1]));
+        }
+        if (node->src[1] != nullptr) {
+            mix(static_cast<uint64_t>(node->src[1]->ne[1]));
+        }
+    }
+    return { cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr, h };
 }
 
 // Detects whether the cgraph's nodes changed since the last call that used this ggml_sycl_graph
