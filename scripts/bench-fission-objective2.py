@@ -35,7 +35,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from fission_bench_tasks import CODING_TASKS, ROUTE_TASKS, TOOL_CALL_TASKS, TOOL_CATALOG  # noqa: E402
+from fission_bench_tasks import (  # noqa: E402
+    CODING_TASKS,
+    ROUTE_TASKS,
+    TOOL_CALL_TASKS,
+    TOOL_CATALOG,
+    split_visible_hidden_harness,
+)
 
 CODING_SYSTEM_PROMPT = (
     "You are an expert systems and software engineer. Write clean, idiomatic, "
@@ -174,12 +180,23 @@ def http_post_json(url: str, payload: dict, timeout_sec: int = 300) -> tuple[int
 
 
 def validate_tasks(verify_script: Path, workers: int) -> int:
-    print(f"Validating {len(CODING_TASKS)} C++17 coding tasks inside {verify_script} (workers={workers})...")
+    print(
+        f"Validating {len(CODING_TASKS)} C++17 coding tasks (full + visible + hidden split) "
+        f"inside {verify_script} (workers={workers})..."
+    )
     t0 = time.monotonic()
 
     def _one(task: dict[str, str]) -> tuple[str, bool, int, str]:
-        ok, rc, out = run_bwrap_verify(task["reference_solution"], task["test_harness"], verify_script)
-        return task["id"], ok, rc, out
+        vis_h, hid_h = split_visible_hidden_harness(task)
+        if "assert(" not in vis_h and "verify_" not in vis_h:
+            return task["id"], False, 2, "visible_test_harness has no checks"
+        if "assert(" not in hid_h and "verify_" not in hid_h:
+            return task["id"], False, 2, "hidden_test_harness has no checks"
+        for label, h in (("full", task["test_harness"]), ("visible", vis_h), ("hidden", hid_h)):
+            ok, rc, out = run_bwrap_verify(task["reference_solution"], h, verify_script)
+            if not ok:
+                return task["id"], False, rc, f"[{label}] {out}"
+        return task["id"], True, 0, ""
 
     failed = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
@@ -188,7 +205,7 @@ def validate_tasks(verify_script: Path, workers: int) -> int:
                 failed.append((tid, rc, out))
                 print(f"FAIL {tid} (rc={rc}):\n{out}")
     dt = time.monotonic() - t0
-    print(f"Validation complete in {dt:.1f}s: {len(CODING_TASKS) - len(failed)}/{len(CODING_TASKS)} passed.")
+    print(f"Validation complete in {dt:.1f}s: {len(CODING_TASKS) - len(failed)}/{len(CODING_TASKS)} passed (full + visible + hidden).")
     return 0 if not failed else 1
 
 
@@ -268,7 +285,17 @@ def run_coding_arm(args: argparse.Namespace) -> int:
             had_reasoning = bool(reasoning) or bool(inline_think) or ("<think>" in content)
             code = extract_primary_cpp(visible_content)
             v0 = time.monotonic()
-            ok, rc, vout = run_bwrap_verify(code, task["test_harness"], verify_script) if code else (False, 2, "empty")
+            if args.split_mode == "hidden":
+                vis_h, hid_h = split_visible_hidden_harness(task)
+                vis_ok, vis_rc, vis_out = run_bwrap_verify(code, vis_h, verify_script) if code else (False, 2, "empty")
+                hid_ok, hid_rc, hid_out = run_bwrap_verify(code, hid_h, verify_script) if code else (False, 2, "empty")
+                ok = vis_ok and hid_ok
+                rc = 0 if ok else (hid_rc if vis_ok else vis_rc)
+                vout = "" if ok else (hid_out if vis_ok else vis_out)
+            else:
+                ok, rc, vout = run_bwrap_verify(code, task["test_harness"], verify_script) if code else (False, 2, "empty")
+                vis_ok = ok
+                hid_ok = ok
             ver_ms = (time.monotonic() - v0) * 1000.0
             wall_ms = (time.monotonic() - t0) * 1000.0
             delivered_tok = pred_tok
@@ -280,7 +307,10 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 "id": tid,
                 "category": task["category"],
                 "arm": args.arm,
+                "split_mode": args.split_mode,
                 "solved": ok,
+                "visible_solved": vis_ok,
+                "hidden_solved": hid_ok,
                 "round_1_passed": 1 if ok else 0,
                 "repaired": False,
                 "exit_code": rc,
@@ -298,10 +328,12 @@ def run_coding_arm(args: argparse.Namespace) -> int:
             assert fission_bin is not None, "--fission-bin is required for fission arms"
             samples = 3 if args.arm in ("arm3_fission_bo3", "arm5_fission_adaptive") else 1
             rounds = 1
+            vis_h, hid_h = split_visible_hidden_harness(task)
+            verifier_harness = vis_h if args.split_mode == "hidden" else task["test_harness"]
             with tempfile.TemporaryDirectory(prefix="fission-arm-") as td:
                 harness_path = Path(td) / "harness.cpp"
                 prompt_path = Path(td) / "prompt.txt"
-                harness_path.write_text(task["test_harness"], encoding="utf-8")
+                harness_path.write_text(verifier_harness, encoding="utf-8")
                 prompt_path.write_text(task["prompt"], encoding="utf-8")
                 verify_cmd = f"FISSION_VERIFY_APPEND_FILE={harness_path} {verify_script} {{file}}"
                 cmd = [
@@ -333,7 +365,21 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     rep = json.loads(proc.stdout)
                 except Exception:
                     rep = {"parse_error": proc.stderr[:400]}
-                ok = bool(rep.get("verified", False)) and proc.returncode == 0
+                vis_ok = bool(rep.get("verified", False)) and proc.returncode == 0
+                hidden_err = ""
+                if args.split_mode == "hidden":
+                    ans_text = str(rep.get("answer", "") or "")
+                    ans_code = extract_primary_cpp(ans_text) if ans_text else ""
+                    if vis_ok and ans_code:
+                        hid_ok, _hrc, hout = run_bwrap_verify(ans_code, hid_h, verify_script)
+                        if not hid_ok:
+                            hidden_err = f"[hidden] {hout[:300]}"
+                    else:
+                        hid_ok = False
+                    ok = vis_ok and hid_ok
+                else:
+                    hid_ok = vis_ok
+                    ok = vis_ok
                 r1_pass = int(rep.get("round_1_passed", 0))
                 escalated = bool(rep.get("escalated", False))
                 repaired = ok and any(
@@ -366,7 +412,10 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     "id": tid,
                     "category": task["category"],
                     "arm": args.arm,
+                    "split_mode": args.split_mode,
                     "solved": ok,
+                    "visible_solved": vis_ok,
+                    "hidden_solved": hid_ok,
                     "round_1_passed": r1_pass,
                     "repaired": repaired,
                     "escalated": escalated,
@@ -377,7 +426,7 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                     "predicted_tokens": pred_tok,
                     "delivered_tokens": delivered_tok,
                     "total_tokens": prompt_tok + pred_tok,
-                    "error": "" if ok else (proc.stderr[:300] or str(rep.get("parse_error", ""))),
+                    "error": "" if ok else (hidden_err or proc.stderr[:300] or str(rep.get("parse_error", ""))),
                 }
 
         with out_path.open("a", encoding="utf-8") as f:
@@ -602,8 +651,8 @@ def summarize_dir(summary_dir: Path) -> int:
         "arm5_fission_adaptive",
         "arm6_v2_think_single",
     ]
-    print("| Arm | Solved | Pass Rate | 95% Wilson CI | Mean Wall (s) | p95 Wall (s) | Eff. Delivered t/s | Gen t/s (all pred) | Pred Tok / Solved | Total Tok / Solved |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    print("| Arm | Solved (Hidden) | Visible Pass | Pass Rate | 95% Wilson CI | Mean Wall (s) | p95 Wall (s) | Eff. Delivered t/s | Gen t/s (all pred) | Pred Tok / Solved | Total Tok / Solved |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     summary = {"coding": {}, "tools": {}}
     for arm in arm_order:
         p = summary_dir / f"{arm}.jsonl"
@@ -612,6 +661,7 @@ def summarize_dir(summary_dir: Path) -> int:
         rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
         n = len(rows)
         k = sum(1 for r in rows if r["solved"])
+        kv = sum(1 for r in rows if r.get("visible_solved", r["solved"]))
         lo, hi = wilson_ci(k, n)
         walls_s = [r["wall_ms"] / 1000.0 for r in rows]
         mean_w = statistics.mean(walls_s) if walls_s else 0.0
@@ -626,7 +676,7 @@ def summarize_dir(summary_dir: Path) -> int:
         tot_per_solved = (tot_all / k) if k > 0 else float("inf")
         repaired_n = sum(1 for r in rows if r.get("repaired"))
         summary["coding"][arm] = {
-            "n": n, "solved": k, "repaired": repaired_n,
+            "n": n, "solved": k, "visible_solved": kv, "repaired": repaired_n,
             "pass_rate": k / n if n else 0.0, "ci_lo": lo, "ci_hi": hi,
             "mean_wall_s": mean_w, "p95_wall_s": p95_w,
             "eff_delivered_tps": eff_tps, "all_pred_tps": gen_tps,
@@ -634,7 +684,7 @@ def summarize_dir(summary_dir: Path) -> int:
             "pred_tokens_per_solved": pred_per_solved, "total_tokens_per_solved": tot_per_solved,
         }
         print(
-            f"| `{arm}` | {k}/{n} | {100*k/n:.1f}% | [{100*lo:.1f}%, {100*hi:.1f}%] | "
+            f"| `{arm}` | {k}/{n} | {kv}/{n} | {100*k/n:.1f}% | [{100*lo:.1f}%, {100*hi:.1f}%] | "
             f"{mean_w:.2f} | {p95_w:.2f} | {eff_tps:.2f} | {gen_tps:.2f} | "
             f"{pred_per_solved:.0f} | {tot_per_solved:.0f} |"
         )
@@ -683,6 +733,12 @@ def main() -> int:
     p_cod.add_argument("--enable-thinking", action="store_true")
     p_cod.add_argument("--reasoning-budget", type=int, default=-1)
     p_cod.add_argument("--repair-reasoning-budget", type=int, default=-2)
+    p_cod.add_argument(
+        "--split-mode",
+        choices=["hidden", "legacy"],
+        default="hidden",
+        help="hidden: verifier sees only visible smoke asserts, final grader scores on held-out hidden asserts; legacy: single harness",
+    )
     p_cod.add_argument("--limit", type=int, default=0)
     p_cod.add_argument("--resume", action="store_true")
 
