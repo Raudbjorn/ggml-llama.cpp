@@ -585,12 +585,22 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
     if(!g_ggml_sycl_enable_flash_attention) return BEST_FATTN_KERNEL_NONE;
 
-    const ggml_tensor * KQV   = dst;
-    const ggml_tensor * Q     = dst->src[0];
-    const ggml_tensor * K     = dst->src[1];
-    const ggml_tensor * V     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * KQV     = dst;
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (kv_rows != nullptr) {
+        ggml_tensor K_g;
+        ggml_tensor V_g;
+        ggml_tensor dst_g;
+        if (!ggml_sycl_flash_attn_ext_kv_rows_make_view(dst, K_g, V_g, dst_g)) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return ggml_sycl_get_best_fattn_kernel(device, &dst_g, allow_onednn);
+    }
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
 
     const int gqa_ratio = Q->ne[2] / K->ne[2];
@@ -928,6 +938,12 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         V->ne[2] = n_heads;
     }
 
+    // K/V row lists (src[5], e.g. qwen4exp QSA and unified-KV slices) are gathered
+    // without host synchronization and re-dispatched here.
+    if (ggml_sycl_flash_attn_ext_kv_rows(ctx, dst)) {
+        return;
+    }
+
     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here
     if (ggml_sycl_flash_attn_ext_sparse(ctx, dst)) {
         return;
@@ -1035,6 +1051,15 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 
     if (dst->op != GGML_OP_FLASH_ATTN_EXT) {
         return extra;
+    }
+
+    if (dst->src[5] != nullptr) {
+        ggml_tensor K_g;
+        ggml_tensor V_g;
+        ggml_tensor dst_g;
+        if (ggml_sycl_flash_attn_ext_kv_rows_make_view(dst, K_g, V_g, dst_g)) {
+            return ggml_sycl_fattn_get_extra(&dst_g);
+        }
     }
 
     const ggml_tensor * Q = dst->src[0];

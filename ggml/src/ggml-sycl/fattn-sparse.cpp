@@ -120,7 +120,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
-    if (!Q || !K || !V || !mask || ggml_flash_attn_ext_has_bias(dst)) {
+    if (!Q || !K || !V || !mask || dst->src[5] != nullptr || ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
 
@@ -277,5 +277,210 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
 
     ggml_sycl_flash_attn_ext(ctx, &dst_g);
 
+    return true;
+}
+
+template <typename WordT>
+static void kv_rows_gather_rows_typed(sycl::queue * stream,
+                                      const uint8_t * __restrict__ src,
+                                      uint8_t * __restrict__ dst,
+                                      const uint8_t * __restrict__ kv_rows_base,
+                                      const size_t  kv_rows_nb1,
+                                      const int64_t kv_rows_ne1,
+                                      const int64_t src_ne1,
+                                      const int64_t src_ne3,
+                                      const size_t  row_size,
+                                      const size_t  src_nb1,
+                                      const size_t  src_nb2,
+                                      const size_t  src_nb3,
+                                      const int64_t n_kv_cols,
+                                      const int64_t n_head,
+                                      const int64_t n_slices) {
+    GGML_ASSERT(row_size % sizeof(WordT) == 0);
+    const size_t words = row_size / sizeof(WordT);
+
+    stream->parallel_for(
+        sycl::range<3>((size_t) (n_slices * n_head), (size_t) n_kv_cols, words),
+        [=](sycl::id<3> id) {
+            const int64_t sh   = (int64_t) id[0];
+            const int64_t slot = (int64_t) id[1];
+            const size_t  w    = id[2];
+
+            const int64_t s = sh / n_head;
+            const int64_t h = sh % n_head;
+
+            const int32_t * rows = (const int32_t *) (kv_rows_base + (size_t) (s % kv_rows_ne1) * kv_rows_nb1);
+            int32_t r = rows[slot];
+            if (r < 0 || r >= src_ne1) {
+                r = 0;
+            }
+
+            const size_t src_s = (size_t) (s % src_ne3);
+            const WordT * src_row = (const WordT *) (src + (size_t) r * src_nb1 + (size_t) h * src_nb2 + src_s * src_nb3);
+            WordT *       dst_row = (WordT *) (dst + ((size_t) sh * (size_t) n_kv_cols + (size_t) slot) * row_size);
+            dst_row[w] = src_row[w];
+        });
+}
+
+static void kv_rows_gather_rows(sycl::queue * stream,
+                                const uint8_t * src,
+                                uint8_t * dst,
+                                const ggml_tensor * kv_rows,
+                                const int64_t src_ne1,
+                                const int64_t src_ne3,
+                                const size_t  row_size,
+                                const size_t  src_nb1,
+                                const size_t  src_nb2,
+                                const size_t  src_nb3,
+                                const int64_t n_kv_cols,
+                                const int64_t n_head,
+                                const int64_t n_slices) {
+    const uint8_t * rows_base = (const uint8_t *) kv_rows->data;
+    if (row_size % sizeof(uint32_t) == 0) {
+        kv_rows_gather_rows_typed<uint32_t>(stream, src, dst, rows_base, kv_rows->nb[1], kv_rows->ne[1],
+                                            src_ne1, src_ne3, row_size, src_nb1, src_nb2, src_nb3,
+                                            n_kv_cols, n_head, n_slices);
+    } else {
+        kv_rows_gather_rows_typed<uint16_t>(stream, src, dst, rows_base, kv_rows->nb[1], kv_rows->ne[1],
+                                            src_ne1, src_ne3, row_size, src_nb1, src_nb2, src_nb3,
+                                            n_kv_cols, n_head, n_slices);
+    }
+}
+
+bool ggml_sycl_flash_attn_ext_kv_rows_make_view(const ggml_tensor * dst,
+                                                ggml_tensor &       K_g,
+                                                ggml_tensor &       V_g,
+                                                ggml_tensor &       dst_g) {
+    if (!dst) {
+        return false;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!Q || !K || !V || !kv_rows) {
+        return false;
+    }
+
+    if (kv_rows->type != GGML_TYPE_I32 || kv_rows->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    if (kv_rows->ne[0] <= 0 || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1) {
+        return false;
+    }
+    if (kv_rows->ne[1] != 1 && kv_rows->ne[1] != Q->ne[3]) {
+        return false;
+    }
+    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
+        return false;
+    }
+
+    int64_t k_ne0 = K->ne[0];
+    int64_t k_ne2 = K->ne[2];
+    if (k_ne0 != Q->ne[0] && Q->ne[0] > 0 && k_ne0 % Q->ne[0] == 0 && k_ne2 == 1) {
+        k_ne2 = k_ne0 / Q->ne[0];
+        k_ne0 = Q->ne[0];
+    }
+    int64_t v_ne0 = V->ne[0];
+    int64_t v_ne2 = V->ne[2];
+    if (v_ne0 != Q->ne[0] && Q->ne[0] > 0 && v_ne0 % Q->ne[0] == 0 && v_ne2 == 1) {
+        v_ne2 = v_ne0 / Q->ne[0];
+        v_ne0 = Q->ne[0];
+    }
+
+    const size_t k_row = ggml_row_size(K->type, k_ne0);
+    const size_t v_row = ggml_row_size(V->type, v_ne0);
+    if (k_row == 0 || v_row == 0 || (k_row % sizeof(uint16_t)) != 0 || (v_row % sizeof(uint16_t)) != 0) {
+        return false;
+    }
+
+    const int64_t n_kv_cols  = kv_rows->ne[0];
+    const int64_t n_slices_k = (kv_rows->ne[1] > 1 || K->ne[3] > 1) ? Q->ne[3] : 1;
+    const int64_t n_slices_v = (kv_rows->ne[1] > 1 || V->ne[3] > 1) ? Q->ne[3] : 1;
+
+    K_g           = *K;
+    K_g.ne[0]     = k_ne0;
+    K_g.ne[1]     = n_kv_cols;
+    K_g.ne[2]     = k_ne2;
+    K_g.ne[3]     = n_slices_k;
+    K_g.nb[1]     = k_row;
+    K_g.nb[2]     = (size_t) n_kv_cols * k_row;
+    K_g.nb[3]     = (size_t) k_ne2 * (size_t) n_kv_cols * k_row;
+    K_g.view_src  = nullptr;
+    K_g.view_offs = 0;
+    if (ggml_sycl_tensor_is_kv_q8_quants_first(K)) {
+        K_g.flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+    }
+
+    V_g           = *V;
+    V_g.ne[0]     = v_ne0;
+    V_g.ne[1]     = n_kv_cols;
+    V_g.ne[2]     = v_ne2;
+    V_g.ne[3]     = n_slices_v;
+    V_g.nb[1]     = v_row;
+    V_g.nb[2]     = (size_t) n_kv_cols * v_row;
+    V_g.nb[3]     = (size_t) v_ne2 * (size_t) n_kv_cols * v_row;
+    V_g.view_src  = nullptr;
+    V_g.view_offs = 0;
+    if (ggml_sycl_tensor_is_kv_q8_quants_first(V)) {
+        V_g.flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+    }
+
+    dst_g              = *dst;
+    dst_g.src[1]       = &K_g;
+    dst_g.src[2]       = &V_g;
+    dst_g.src[5]       = nullptr;
+    dst_g.op_params[4] = 0;
+    return true;
+}
+
+bool ggml_sycl_flash_attn_ext_kv_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    if (!dst || dst->src[5] == nullptr) {
+        return false;
+    }
+
+    ggml_tensor K_g;
+    ggml_tensor V_g;
+    ggml_tensor dst_g;
+    if (!ggml_sycl_flash_attn_ext_kv_rows_make_view(dst, K_g, V_g, dst_g)) {
+        GGML_ABORT("Unsupported FLASH_ATTN_EXT kv_rows configuration");
+    }
+
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const size_t k_row   = K_g.nb[1];
+    const size_t v_row   = V_g.nb[1];
+    const size_t k_bytes = (size_t) K_g.ne[3] * (size_t) K_g.ne[2] * (size_t) K_g.ne[1] * k_row;
+    const size_t v_bytes = (size_t) V_g.ne[3] * (size_t) V_g.ne[2] * (size_t) V_g.ne[1] * v_row;
+
+    const bool share_kv =
+        K->data == V->data && K->type == V->type &&
+        K->ne[0] == V->ne[0] && K->ne[1] == V->ne[1] && K->ne[2] == V->ne[2] && K->ne[3] == V->ne[3] &&
+        K->nb[1] == V->nb[1] && K->nb[2] == V->nb[2] && K->nb[3] == V->nb[3];
+
+    dpct::queue_ptr stream = ctx.stream();
+
+    ggml_sycl_pool_alloc<uint8_t> k_alloc(ctx.pool(), k_bytes);
+    ggml_sycl_pool_alloc<uint8_t> v_alloc(ctx.pool(), share_kv ? 0 : v_bytes);
+
+    K_g.data = k_alloc.get();
+    V_g.data = share_kv ? k_alloc.get() : v_alloc.get();
+
+    const size_t k_src_nb2 = (K->ne[0] != K_g.ne[0] && K->ne[2] == 1) ? k_row : K->nb[2];
+    const size_t v_src_nb2 = (V->ne[0] != V_g.ne[0] && V->ne[2] == 1) ? v_row : V->nb[2];
+
+    kv_rows_gather_rows(stream, (const uint8_t *) K->data, (uint8_t *) K_g.data, kv_rows,
+                        K->ne[1], K->ne[3], k_row, K->nb[1], k_src_nb2, K->nb[3],
+                        K_g.ne[1], K_g.ne[2], K_g.ne[3]);
+
+    if (!share_kv) {
+        kv_rows_gather_rows(stream, (const uint8_t *) V->data, (uint8_t *) V_g.data, kv_rows,
+                            V->ne[1], V->ne[3], v_row, V->nb[1], v_src_nb2, V->nb[3],
+                            V_g.ne[1], V_g.ne[2], V_g.ne[3]);
+    }
+
+    ggml_sycl_flash_attn_ext(ctx, &dst_g);
     return true;
 }
