@@ -3013,6 +3013,13 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *dst,
 // (<= MMVQ_MAX_BATCH_SIZE) take the graph-capturable batched DMMV kernel instead of oneMKL.
 static constexpr int64_t SYCL_F32_DNNL_MIN_GEMM_FLOPS = 256 * 256 * 256;
 
+// oneMKL GEMM is not run-to-run deterministic on this path; with GGML_SYCL_DNNL_DETERMINISTIC=1
+// (default) small F32 GEMMs take the deterministic oneDNN matmul instead.
+static bool ggml_sycl_f32_gemm_uses_mkl(int64_t gemm_flops) {
+    static const bool deterministic = ggml_sycl_get_env("GGML_SYCL_DNNL_DETERMINISTIC", 1) != 0;
+    return gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS && !deterministic;
+}
+
 inline void ggml_sycl_op_mul_mat_sycl(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -3160,7 +3167,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
         {
 #if GGML_SYCL_DNNL
             const int64_t gemm_flops = (int64_t)row_diff * src1_ncols * ne10;
-            const bool use_mkl_direct = gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
+            const bool use_mkl_direct = ggml_sycl_f32_gemm_uses_mkl(gemm_flops);
             if (g_ggml_sycl_enable_dnn && !use_mkl_direct && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                 DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10, src0_ddf_i,
                                           DnnlGemmWrapper::to_dt<float>(), src1_ddf1_i, DnnlGemmWrapper::to_dt<float>(),
@@ -7191,7 +7198,7 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
         }
 #endif
         const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
-        return gemm_flops < SYCL_F32_DNNL_MIN_GEMM_FLOPS;
+        return ggml_sycl_f32_gemm_uses_mkl(gemm_flops);
     }
 #endif
     return true;
