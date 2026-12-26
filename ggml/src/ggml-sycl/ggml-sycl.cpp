@@ -4483,6 +4483,22 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
         return false;
     }
 
+    // Step aside when K-split plain ESIMD handles narrow dense batches (M >= 2).
+    if (act->ne[1] >= 2) {
+        bool wu_reordered = false;
+        bool wg_reordered = false;
+        if (const auto * e = static_cast<const ggml_tensor_extra_gpu *>(wu->extra)) {
+            wu_reordered = e->optimized_feature.reorder;
+        }
+        if (const auto * e = static_cast<const ggml_tensor_extra_gpu *>(wg->extra)) {
+            wg_reordered = e->optimized_feature.reorder;
+        }
+        if (ggml_sycl_plain_esimd_supported(wu->type, wu_reordered, wu->ne[1], act->ne[1], wu->ne[0]) ||
+            ggml_sycl_plain_esimd_supported(wg->type, wg_reordered, wg->ne[1], act->ne[1], wg->ne[0])) {
+            return false;
+        }
+    }
+
     // Mixed pairs and devices without Q5_K reuse can still fuse plain weights.
     const bool reorder_pair = wg->type == wu->type &&
         (wu->type == GGML_TYPE_Q4_K || (wu->type == GGML_TYPE_Q5_K &&

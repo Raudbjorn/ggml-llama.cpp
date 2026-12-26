@@ -1466,10 +1466,199 @@ bool ggml_sycl_grouped_gemm_esimd(const char *                        src0_dd,
         src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, reordered, n_tiles, stream);
 }
 
+template <typename block_q_t, typename T, bool AOS, typename A> struct plain_gemm_esimd_ksplit_kernel {
+    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
+
+    const char *  src0_dd;
+    const T *     packed;
+    const float * epilogue_scales;
+    float *       out_buf;
+    int           M;
+    int           N;
+    int           Npad;
+    int           K;
+    int           k_splits;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        if constexpr (grouped_gemm_built<A>()) {
+            run(it);
+        }
+    }
+
+    ESIMD_INLINE void run(sycl::nd_item<1> it) const {
+        using namespace sycl::ext::intel::esimd;
+        constexpr int MR  = A::MR;
+        constexpr int NW  = A::NW;
+        constexpr int BN  = GGML_SYCL_PLAIN_ESIMD_BN;
+        constexpr int NT  = BN / NW;
+        constexpr int KPB = F::qk / GROUPED_GEMM_QK;
+
+        if constexpr (F::slm_bytes > 0) {
+            slm_init<F::slm_bytes>();
+            F::init_slm();
+        }
+
+        const int mblocks = M / MR;
+        const int n_tiles = Npad / BN;
+        const int gid     = it.get_global_id(0);
+        const int tm      = gid % (n_tiles * mblocks);
+        const int ks      = gid / (n_tiles * mblocks);
+        const int t       = tm / mblocks;
+        const int m0      = (tm % mblocks) * MR;
+
+        const int nblocks = K / F::qk;
+        const int ib0     = (ks * nblocks) / k_splits;
+        const int ib1     = ((ks + 1) * nblocks) / k_splits;
+        if (ib0 >= ib1) {
+            return;
+        }
+        const int kb0   = ib0 * KPB;
+        const int kb1   = ib1 * KPB;
+        const int b0    = t * BN;
+        const int ncols = (b0 + BN < N) ? BN : (N - b0);
+
+        const grouped_gemm_esimd::slice<MR, typename A::HW> sl = {
+            (const uint8_t *) src0_dd,
+            M,
+            nblocks,
+            M * nblocks,
+            m0,
+            AOS,
+            F::bytes
+        };
+        const uint32_t * bp = (const uint32_t *) packed;
+
+        grouped_gemm_core<F, T, A, NT, 1, false> core;
+        core.init(kb1 - kb0);
+        for (int kb = kb0; kb < kb1; ++kb) {
+            core.step(sl, bp, Npad, K, b0, kb);
+        }
+
+#pragma unroll
+        for (int c = 0; c < BN; ++c) {
+            if (c >= ncols) {
+                continue;
+            }
+            simd<float, MR> col = core.column(c);
+            const int       n   = b0 + c;
+            if constexpr (std::is_same_v<T, sycl::half>) {
+                if (epilogue_scales) {
+                    col *= epilogue_scales[n];
+                }
+            }
+            block_store<float, MR>(out_buf + ((size_t) (ks * N + n) * M + m0), col, element_aligned_tag{});
+        }
+    }
+
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+static void plain_gemm_esimd_reduce(const float * partials, const float * scales, float * dst,
+                                    int M, int N, int k_splits, dpct::queue_ptr stream) {
+    const size_t total = (size_t) N * (size_t) M;
+    const size_t wg    = 256;
+    const size_t nwg   = (total + wg - 1) / wg;
+    stream->parallel_for(sycl::nd_range<1>(nwg * wg, wg), [=](sycl::nd_item<1> item) {
+        const size_t idx = item.get_global_id(0);
+        if (idx >= total) {
+            return;
+        }
+        const int n = (int) (idx / (size_t) M);
+        const int m = (int) (idx - (size_t) n * (size_t) M);
+        float     acc = 0.0f;
+        for (int ks = 0; ks < k_splits; ++ks) {
+            acc += partials[((size_t) ks * (size_t) N + (size_t) n) * (size_t) M + (size_t) m];
+        }
+        if (scales) {
+            acc *= scales[n];
+        }
+        dst[idx] = acc;
+    });
+}
+
+template <typename block_q_t, typename T, typename A>
+static bool plain_gemm_esimd_run(const char * src0_dd, const T * packed, const float * scales, float * dst,
+                                 int M, int N, int Npad, int K, bool reordered, ggml_sycl_pool & pool,
+                                 dpct::queue_ptr stream) {
+    if constexpr (!grouped_gemm_built<A>()) {
+        return false;
+    }
+    using F   = grouped_gemm_esimd_a<block_q_t, A::MR>;
+    reordered = reordered || F::plain;
+    if (M <= 0 || N <= 0 || Npad < N || (Npad % GGML_SYCL_PLAIN_ESIMD_BN) != 0 || (M % A::MR) != 0 ||
+        !F::ok(K, !reordered && !F::plain) || !grouped_gemm_esimd_weights_ok(src0_dd, 0, reordered && A::L2D) ||
+        ((uintptr_t) packed % 64) != 0 || (Npad % 16) != 0) {
+        return false;
+    }
+
+    const int mblocks      = M / A::MR;
+    const int n_tiles      = Npad / GGML_SYCL_PLAIN_ESIMD_BN;
+    const int nblocks      = K / F::qk;
+    const int base_threads = mblocks * n_tiles;
+
+    static const int ksplit_env     = ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_KSPLIT", 0);
+    static const int target_threads = std::max(512, ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_TARGET_THREADS", 20480));
+    const int        min_blk        = (F::slm_bytes > 0) ? 2 : 1;
+    const int        max_splits_k   = std::max(1, nblocks / min_blk);
+
+    int k_splits = 1;
+    if (ksplit_env > 0) {
+        k_splits = std::min(ksplit_env, nblocks);
+    } else if (M < 65536 && base_threads < target_threads && max_splits_k > 1) {
+        k_splits = (target_threads + base_threads - 1) / base_threads;
+        k_splits = std::min(k_splits, std::min(8, max_splits_k));
+    }
+    if (k_splits < 1) {
+        k_splits = 1;
+    }
+
+    ggml_sycl_pool_alloc<float> partials(pool);
+    float *                     out_buf         = dst;
+    const float *               epilogue_scales = scales;
+    if (k_splits > 1) {
+        const size_t part_elems = (size_t) k_splits * (size_t) N * (size_t) M;
+        if (!partials.alloc(part_elems)) {
+            k_splits = 1;
+        } else {
+            out_buf         = partials.get();
+            epilogue_scales = nullptr;
+        }
+    }
+
+    const sycl::nd_range<1> range((size_t) k_splits * (size_t) n_tiles * (size_t) mblocks, 1);
+    if (F::plain || reordered) {
+        stream->parallel_for(range, plain_gemm_esimd_ksplit_kernel<block_q_t, T, false, A>{
+                                        src0_dd, packed, epilogue_scales, out_buf, M, N, Npad, K, k_splits });
+    } else if constexpr (!F::plain) {
+        stream->parallel_for(range, plain_gemm_esimd_ksplit_kernel<block_q_t, T, true, A>{
+                                        src0_dd, packed, epilogue_scales, out_buf, M, N, Npad, K, k_splits });
+    }
+
+    if (k_splits > 1) {
+        plain_gemm_esimd_reduce(partials.get(), std::is_same_v<T, sycl::half> ? scales : nullptr, dst, M, N, k_splits,
+                                stream);
+    }
+    return true;
+}
+
+template <typename block_q_t, typename T, int NW>
+bool ggml_sycl_plain_gemm_esimd(const char * src0_dd, const T * packed, const float * scales, float * dst,
+                                int M, int N, int Npad, int K, bool reordered, ggml_sycl_pool & pool,
+                                dpct::queue_ptr stream) {
+    static_assert(grouped_gemm_esimd_a<block_q_t>::supported == ggml_sycl_grouped_gemm_esimd_has<block_q_t>,
+                  "the header's format list and the formats implemented here must agree");
+    static_assert(NW == 8 || NW == 16, "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
+    return plain_gemm_esimd_run<block_q_t, T, grouped_gemm_arch_of<NW>>(
+        src0_dd, packed, scales, dst, M, N, Npad, K, reordered, pool, stream);
+}
+
 #define GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, T, NW)                                               \
     template bool ggml_sycl_grouped_gemm_esimd<block_q_t, T, NW>(                                     \
         const char *, size_t, const ggml_sycl_grouped_gemm_tile *, const T *, float *, int, int, int, \
-        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr);
+        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr);                         \
+    template bool ggml_sycl_plain_gemm_esimd<block_q_t, T, NW>(                                       \
+        const char *, const T *, const float *, float *, int, int, int, int, bool, ggml_sycl_pool &,  \
+        dpct::queue_ptr);
 #define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                                  \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, GGML_SYCL_GROUPED_GEMM_ESIMD_NW) \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, GGML_SYCL_GROUPED_GEMM_ESIMD_NW)

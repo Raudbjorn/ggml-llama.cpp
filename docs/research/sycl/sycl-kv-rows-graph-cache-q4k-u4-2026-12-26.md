@@ -26,7 +26,7 @@
 4. **Bounded large-weight `MUL_MAT` scratch + `Q4_K u4` at `M >= 5` + DG2 FFN fusion cliff fix (`596e9ad70d`, `b8162872f4`)**:
    - Routes huge quantized weights (`ne0 * ne1 > 256M` elements, e.g., 202k-vocab `output.weight` which otherwise allocates `2.63 GiB` of FP16 scratch) on speculative verify batches (`M = 9..32`) through `MMVQ` stripped in `MMVQ_MAX_BATCH_SIZE=8` column chunks (`0` bytes weight-dequant scratch), plus caps non-reordered FP16/`u4` dequant scratch via row-tiling (`<= 128 MiB` F16 / `<= 64 MiB` `u4`).
    - Bypasses the register-spilling multi-column fused `Q4_K` MMVQ on DG2 (`acm-g10`) for `M >= 2` (keeping `M == 1` on fast ESIMD `FFN_FUSION`) and lowers `GGML_SYCL_DNNL_Q4K_U4_MIN_M` default from `9` to `5`. This fixes the `M=2..8` verify cliff (`Muse-Glimmer UD-Q4_K_XL` `pp8`: `11.60 -> 38.30 t/s`, `+230.2%`; `Ornith Q4K_DENSE` `ngram-mod` edit: `71.6 -> 97.39 t/s`; `DFlash-Q8` edit: `63.5 -> 90.31 t/s`).
-   - Routes non-`Q4_K` narrow dense batches (`M = 9..32`, `GGML_SYCL_PLAIN_ESIMD_MIN_N=9`, `MAX_N=32`) to `ggml_sycl_grouped_gemm_esimd` via a SYCL-Graph-safe device tile kernel (`Muse-Glimmer UD-IQ3_XXS` `pp16`: `+33.4%`; `UD-Q3_K_XL` `pp16`: `+17.3%`).
+   - Routes non-`Q4_K` narrow dense batches (`M = 9..32`, `GGML_SYCL_PLAIN_ESIMD_MIN_N=9`, `MAX_N=32`) to a dedicated K-split (`<= 8` splits across whole stored blocks, `target_threads=20480` for `M < 65536`) + narrow `BN = 16` (`NT = 2` on Xe-HPG / `NT = 1` on Xe2) register-direct ESIMD DPAS kernel (`ggml_sycl_plain_gemm_esimd`) with direct `plain_esimd_pack_b` (no `tiles_dev` indirection) and deterministic 1D partial reduction. Raises `Muse-Glimmer` `M = 16` / `M = 32` default-flag throughput from `37.1 / 73.3` to **`60.4 / 96.6 t/s`** (`63.8 / 101.6` w/ `KSPLIT=8`, `UD-Q3_K_XL`), **`59.7 / 90.7 t/s`** (`62.8 / 94.8` w/ `KSPLIT=8`, `UD-IQ3_XXS`), and **`69.4 / 100.6 t/s`** (`NVFP4`, `2.10x` vs prior `PLAIN_ESIMD`).
 5. **Hybrid QSA prefill/decode routing in `qwen4exp` (`06a0aba69b`)**:
    - Routes `qwen4exp` QSA prefill (`ubatch.n_tokens > 64`) to the dense `TOP_K_MASK` + oneDNN XMX FA path while keeping `kv_rows` on decode and small speculative draft/verify batches (`ubatch.n_tokens <= 8 * n_seqs_unq && <= 64`, overridable via `LLAMA_KV_ROWS_PREFILL=1`). Recovers full prefill speed at depth (`Swift-Qwen4 IQ2_S` `d4k pp512`: `308.2 -> 643.1 t/s`, `+108.7%`; `d16k pp512`: `222.6 -> 580.3 t/s`, `+160.7%`; `d32k pp512`: `480.5 t/s` vs prior timeout) while preserving the `+20-27%` `kv_rows` decode speedup.
 
@@ -83,7 +83,18 @@
 | `Ornith Q4K_DENSE` `draft-dflash` (official Q8_0) | `novel` | `26.07` (`MAX_CACHED=1`) -> `31.52` (`=16`) | -- | `+20.9%` (LRU cache) |
 | `Ornith Q6K_SENS_v2` `ngram-mod` | `edit` | -- | **`100.47 t/s`** (`82/84`, `nospec=74.64`) | **`+34.6%` vs nospec** |
 
-`Muse-Glimmer-1.5-30B` non-`Q4_K` `PLAIN_ESIMD` (`M=9..32`): `UD-IQ3_XXS` `pp16` `27.80 -> 37.08 t/s` (`+33.4%`), `pp32` `54.98 -> 73.27 t/s` (`+33.3%`); `UD-Q3_K_XL` `pp16` `31.61 -> 37.08 t/s` (`+17.3%`), `pp32` `62.44 -> 73.26 t/s` (`+17.3%`).
+`Muse-Glimmer-1.5-30B` non-`Q4_K` K-split `BN = 16` `PLAIN_ESIMD` (`M = 9..32`, `r = 3`, `xe` driver):
+
+| Quant | Test | Baseline (`596e9ad70d`) | Old `PLAIN_ESIMD` (`BN=32, ks=1`) | K-split `BN=16` (default flags) | K-split `BN=16` (`KSPLIT=8` cold) | Default Gain vs Baseline / Old |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `UD-Q3_K_XL` | `pp16` | `31.61 t/s` (`506 ms`) | `37.08 t/s` (`431 ms`) | **`60.38 +/- 0.01 t/s`** (`265 ms`) | `63.77 +/- 0.08 t/s` (`251 ms`) | **`+91.0%` / `+62.8%`** |
+| `UD-Q3_K_XL` | `pp32` | `62.44 t/s` | `73.26 t/s` | **`96.57 +/- 0.13 t/s`** | `101.58 +/- 0.11 t/s` | **`+54.7%` / `+31.8%`** |
+| `UD-IQ3_XXS` | `pp16` | `27.80 t/s` (`576 ms`) | `37.08 t/s` (`431 ms`) | **`59.65 +/- 0.02 t/s`** (`268 ms`) | `62.83 +/- 0.03 t/s` (`255 ms`) | **`+114.6%` / `+60.9%`** |
+| `UD-IQ3_XXS` | `pp32` | `54.98 t/s` | `73.27 t/s` | **`90.74 +/- 0.14 t/s`** | `94.82 +/- 0.06 t/s` | **`+65.0%` / `+23.8%`** |
+| `NVFP4` (`-ot token_embd=CPU`) | `pp16` | -- | `33.08 t/s` (`484 ms`) | **`69.40 +/- 0.05 t/s`** (`231 ms`) | `69.07 +/- 0.57 t/s` (`232 ms`) | **`-- / +109.8%`** |
+| `NVFP4` (`-ot token_embd=CPU`) | `pp32` | -- | `64.80 t/s` | **`100.55 +/- 0.02 t/s`** | `100.15 +/- 0.61 t/s` | **`-- / +55.2%`** |
+
+*(Crossover checks: `MMVQ` stays faster for `M = 2..8` (`Q3_K_XL` `pp2/4/8 = 25.85/32.97/44.54`, `IQ3_XXS` `26.35/34.58/45.17`) and `row_gemm_q4k_u4` stays faster for `Q4_K` (`38.30/66.14` vs `30.82/59.23`), confirming `MIN_N = 9` and `Q4K = 0` defaults. On live `llama-server` `draft-dflash2` (`n-max 15`, 320 tokens, `reasoning-budget 128`), K-split lifted `UD-Q3_K_XL` edit from `14.26` to **`19.20 t/s`** (`+34.6%`, `53.3%` acc, slightly above `18.79 t/s` nospec) and `UD-IQ3_XXS` edit from `7.90` to **`15.11 t/s`** (`+91.3%`, `40.3%` acc), while novel-code `dflash2` remained `8.61-8.74 t/s` (`19-20%` acc + ~220 ms 2.8B draft overhead). `ngram-mod` remains the recommended zero-VRAM drafter for `Muse-Glimmer` (`23.36 t/s` on `UD-Q3_K_XL` and `25.78-31.77 t/s` on `UD-Q4_K_XL` edits with zero novel regression).)*
 
 ### 3.3 `Swift-Qwen4-35B-A3B` (`qwen4exp`, QSA `kv_rows` + Hybrid Prefill `06a0aba69b`, matched `-b 512 -ub 256 -fitt 1024 -fitc 4096 --moe-cache off -fa 1 -ctk q8_0 -ctv q8_0 -r 3`)
 
