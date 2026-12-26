@@ -7,7 +7,7 @@
 - **Kernel driver**: `xe` (`basename "$(readlink /sys/bus/pci/devices/0000:03:00.0/driver)"`).
 - **Software stack**: Intel oneAPI 2026.2 (`icx`/`icpx`), IGC 2.43.9, level-zero-loader 1.34.0, oneDNN 3.13.2.
 - **Baseline**: `origin/master` (`ec7fb83465`, JIT build with `GGML_SYCL_XMX_GATHER=AUTO`).
-- **Candidate**: `feat/sycl-kv-rows-graph-cache` (`361848f5af`, `acm-g10` AOT build with `-DGGML_SYCL_F16=ON -DGGML_SYCL_DEVICE_ARCH=acm-g10 -DGGML_SYCL_XMX_GATHER=ON`).
+- **Candidate**: `feat/sycl-kv-rows-graph-cache` (`596e9ad70d`, `acm-g10` AOT build with `-DGGML_SYCL_F16=ON -DGGML_SYCL_DEVICE_ARCH=acm-g10 -DGGML_SYCL_XMX_GATHER=ON`).
 - **GPU tenancy**: Verified sole tenancy via `scripts/perf/gpu_tenancy.py` before timed runs.
 
 ---
@@ -22,7 +22,11 @@
    - Keys `sycl_graphs` by `(first_node_ptr, shape_hash)` with LRU eviction bounded by `GGML_SYCL_GRAPH_MAX_CACHED` (default `16`, `1` restores legacy single-entry behavior).
    - Keeps variable-width speculative verification batches (`draft-dflash`, `ngram-mod`) on SYCL Graph replay instead of repeatedly re-recording the same `cgraph` slot.
 3. **Exact `Q4_K` asymmetric `u4` oneDNN GEMM (`518e93bbb6`)**:
-   - Implements exact `w = s_g * q - m_g` (`G=32` sub-blocks) for `GGML_TYPE_Q4_K` prefill (`M >= 32`): unpacks nibbles + row-major `f16` scales/mins, computes `-GroupSum_32(X) @ M^T` via `f16` oneDNN GEMM, and accumulates `X @ (S * Q)^T` via oneDNN `dt::u4` matmul with `append_sum(1.0f)`. Controlled by `GGML_SYCL_DNNL_Q4K_U4` (default `1`).
+   - Implements exact `w = s_g * q - m_g` (`G=32` sub-blocks) for `GGML_TYPE_Q4_K` prefill (`M >= 9`): unpacks nibbles + row-major `f16` scales/mins, computes `-GroupSum_32(X) @ M^T` via `f16` oneDNN GEMM, and accumulates `X @ (S * Q)^T` via oneDNN `dt::u4` matmul with `append_sum(1.0f)`. Controlled by `GGML_SYCL_DNNL_Q4K_U4` (default `1`).
+4. **Bounded large-weight `MUL_MAT` scratch + `Q4_K u4` at `M >= 9` (`596e9ad70d`)**:
+   - Routes huge quantized weights (`ne0 * ne1 > 256M` elements, e.g., 202k-vocab `output.weight` which otherwise allocates `2.63 GiB` of FP16 scratch) on speculative verify batches (`M = 9..32`) through `MMVQ` stripped in `MMVQ_MAX_BATCH_SIZE=8` column chunks (`0` bytes weight-dequant scratch), plus caps non-reordered FP16/`u4` dequant scratch via row-tiling (`<= 128 MiB` F16 / `<= 64 MiB` `u4`).
+   - Lowers `row_gemm_q4k_u4` minimum batch size from `32` to `9` so `Q4_K` FFN layers stay on XMX `u4` GEMM during `ngram-mod` and `draft-dflash2` verification.
+   - Eliminates `result_output` OOM crashes on `Muse-Glimmer-1.5-30B` and lifts `UD-Q4_K_XL` `ngram-mod` edit decode from `22.40` to **`31.77 t/s`** (`+41.8%`, `100%` acceptance).
 
 ---
 
@@ -40,13 +44,16 @@
 
 ## 3. Targeted Kernel A/B Benchmarks (Sole Tenancy, `xe` Driver)
 
-### 3.1 Exact `Q4_K` `u4` oneDNN GEMM (`Mistral-7B-Instruct-v0.3-Q4_K_M`, `r=3`)
+### 3.1 Exact `Q4_K` `u4` oneDNN GEMM (`Mistral-7B Q4_K_M` & `Muse-Glimmer-1.5-30B UD-Q4_K_XL`, `r=3`)
 
-| Test | `GGML_SYCL_DNNL_Q4K_U4=0` | `GGML_SYCL_DNNL_Q4K_U4=1` | Delta |
-| --- | ---: | ---: | ---: |
-| `pp512` | `1250.47 +/- 1.03 t/s` | **`1420.68 +/- 1.71 t/s`** | **`+13.6%`** |
-| `pp2048` | `1289.48 +/- 2.37 t/s` | **`1477.46 +/- 0.82 t/s`** | **`+14.6%`** |
-| `tg128` | `70.00 +/- 0.04 t/s` | `70.01 +/- 0.03 t/s` | `0.0%` |
+| Model | Test | `GGML_SYCL_DNNL_Q4K_U4=0` | `GGML_SYCL_DNNL_Q4K_U4=1` | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `Mistral-7B-Instruct-v0.3-Q4_K_M` | `pp512` | `1250.47 +/- 1.03 t/s` | **`1420.68 +/- 1.71 t/s`** | **`+13.6%`** |
+| `Mistral-7B-Instruct-v0.3-Q4_K_M` | `pp2048` | `1289.48 +/- 2.37 t/s` | **`1477.46 +/- 0.82 t/s`** | **`+14.6%`** |
+| `Mistral-7B-Instruct-v0.3-Q4_K_M` | `tg128` | `70.00 +/- 0.04 t/s` | `70.01 +/- 0.03 t/s` | `0.0%` |
+| `Muse-Glimmer-1.5-30B UD-Q4_K_XL` (100% `Q4_K`, `-ot token_embd=CPU`) | `pp512` | `457.69 +/- 0.26 t/s` | **`591.59 +/- 0.38 t/s`** | **`+29.3%`** |
+| `Muse-Glimmer-1.5-30B UD-Q4_K_XL` (100% `Q4_K`, `-ot token_embd=CPU`) | `pp2048` | `478.36 +/- 0.53 t/s` | **`624.55 +/- 1.02 t/s`** | **`+30.6%`** |
+| `Muse-Glimmer-1.5-30B UD-Q4_K_XL` (100% `Q4_K`, `-ot token_embd=CPU`) | `tg128` | `22.56 +/- 0.04 t/s` | `22.59 +/- 0.04 t/s` | `+0.1%` |
 
 *(Isolated ceiling checks on A770: OpenVINO GPU `u4_g32` vs `FP16` MatMul `M=256, N=4096, K=4096`: `1.74x`; standalone oneDNN 3.13.2 `Q4_K` exact `u4` + `-GroupSum @ M^T`: `rel_l2 = 7.39e-4..8.63e-4`, `1.22x..1.70x` with unpack.)*
 
@@ -88,7 +95,16 @@
 | `NemoChonk-Nano-95B-A7B UD-IQ2_XXS` | 24.90 GiB | `--fit` (`moe-cache off`) | `342.45` (`227.21` cache auto) | `29.66` (`19.81` cache auto) | -- | `MTP Q8_0` (3.3 GiB): `16.70 edit (47.5%) / 15.03 novel (39.8%)` (slower) |
 | `NemoChonk-Nano-95B-A7B UD-IQ3_XXS` | 38.54 GiB | `--fit` (`moe-cache off`) | `213.89` | `23.90` | -- | -- |
 | `NemoChonk-Nano-95B-A7B UD-Q2_K_XL` | 35.68 GiB | `--fit` (`moe-cache off`) | `111.32` | `18.45` | -- | -- |
-| `Muse-Glimmer-1.5-30B UD-IQ3_XXS` | 12.21 GiB | All-VRAM (`-ngl 99`) | `319.63` (`476.65 @ d4k`) | `18.39` | `17.52 @ d4k` | `DFlash Q8_0` (2.8 GiB): `16.98 edit (97.7%) / 8.12 novel (37.4%)` (slower) |
+| `Muse-Glimmer-1.5-30B UD-Q4_K_XL` (INT4 QAT) | 14.60 GiB | All-VRAM (`-ot token_embd=CPU`) | **`591.59`** (`608.9 @ d4k`) | **`22.59`** | **`21.21 @ d4k`** | **`ngram-mod`: `31.77 edit (+41.8%, 100%)` / `22.47 novel`** |
+| `Muse-Glimmer-1.5-30B UD-IQ4_XS` | 14.59 GiB | All-VRAM (`-ot token_embd=CPU`) | `510.10` (`580.3 @ d4k`) | `21.18` | `20.01 @ d4k` | -- |
+| `Muse-Glimmer-1.5-30B NVFP4` | 15.22 GiB | All-VRAM (`-ot token_embd=CPU`) | `206.98` (`208.5 @ d4k`) | `19.22` | `18.30 @ d4k` | -- |
+| `Muse-Glimmer-1.5-30B UD-Q3_K_XL` | 13.13 GiB | All-VRAM (`-ngl 99`) | `346.88` (`530.6 @ d4k`) | `18.95` | `18.01 @ d4k` | `ngram-mod`: `25.68 edit (+36.7%)`; `dflash2 Q4_K_M`: `14.26 edit (n15)` |
+| `Muse-Glimmer-1.5-30B UD-IQ3_XXS` | 12.21 GiB | All-VRAM (`-ngl 99`) | `312.31` (`475.9 @ d4k`) | `18.41` | `17.54 @ d4k` | `DFlash Q8_0`: `16.98 edit / 8.12 novel`; `dflash2 Q4_K_M`: `7.90 edit` |
+| `Muse-Glimmer-1.5-30B UD-IQ3_M` | 12.42 GiB | All-VRAM (`-ngl 99`) | `313.96` (`514.1 @ d4k`) | `18.31` | `17.44 @ d4k` | -- |
+| `Muse-Glimmer-1.5-30B UD-Q2_K_XL` | 11.57 GiB | All-VRAM (`-ngl 99`) | `276.34` (`459.4 @ d4k`) | `17.51` | `16.71 @ d4k` | -- |
+| `Muse-Glimmer-1.5-30B UD-IQ2_XS` | 10.71 GiB | All-VRAM (`-ngl 99`) | `277.88` (`403.0 @ d4k`) | `17.50` | `16.69 @ d4k` | -- |
+| `Muse-Glimmer-1.5-30B UD-IQ2_M` | 11.40 GiB | All-VRAM (`-ngl 99`) | `272.54` (`471.0 @ d4k`) | `17.40` | `16.62 @ d4k` | -- |
+| `Muse-Glimmer-1.5-30B UD-IQ2_XXS` | 9.99 GiB | All-VRAM (`-ngl 99`) | `262.60` (`375.8 @ d4k`) | `16.94` | `16.18 @ d4k` | -- |
 | `Nanbeige4.3-33B IQ3_XXS` | 13.49 GiB | All-VRAM (`-ngl 99`) | `223.74` (`382.02 @ d4k`) | `14.91` | `13.60 @ d4k` | -- |
 
 *(Note on `NemoChonk-Nano` baseline: the initial `origin/master` run recorded `49.97 / 17.22 t/s` during concurrent QLC SSD saturation; clean sole-tenancy throughput on `UD-IQ2_XXS` is `342.45 / 29.66 t/s`, as `NemoChonk-Nano` does not use `kv_rows` or `Q4_K` dense GEMMs.)*
@@ -102,6 +118,7 @@ All coding runs used the PR `#183` visible/hidden assert split (`--split-mode hi
 | Model & Arm | Reasoning Mode | Tools (`N=50`) | Coding Solved (`N=100`, Hidden) | 95% Wilson CI | Visible / Hidden | Avg t/s | Wall (s/task) | Pred Tok / Solved |
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
 | **`Muse-Glimmer-1.5-30B UD-IQ3_XXS` (`arm1`)** | `effort=low, b=512` | **`50/50` (100.0%)** | **`89/100` (89.0%)** | `[81.4%, 93.7%]` | `92 / 89` | `18.2` | `44.7` | **`888`** |
+| **`Muse-Glimmer-1.5-30B UD-Q4_K_XL` (`arm1`)** | `effort=low, b=512` | `49/50` (98.0%) | **`86/100` (86.0%)** | `[77.9%, 91.5%]` | `88 / 86` | **`22.3`** | **`36.6`** | `918` |
 | **`NemoChonk-Nano-95B-A7B UD-IQ2_XXS` (`arm1`)** | `effort=low, b=512` | `49/50` (98.0%) | **`75/100` (75.0%)** | `[65.7%, 82.5%]` | `80 / 76` | `29.7` | `35.4` | `1,343` |
 | **`Swift-Qwen4-35B-A3B IQ2_S` (`arm5` adaptive)** | `off -> b=512 repair` | **`50/50` (100.0%)** | **`72/100` (72.0%)** | `[62.5%, 79.9%]` | `88 / 72` | `41.7` | `48.2` | `2,788` |
 | `Ornith-1.5-35B-A3B Q4K_DENSE` (`arm5` adaptive) | `off -> b=512 repair` | `49/50` (98.0%) | `60/100` (60.0%) | `[50.2%, 69.1%]` | `79 / 60` | `~70` | `36.0` | `4,212` |
@@ -115,7 +132,10 @@ All coding runs used the PR `#183` visible/hidden assert split (`--split-mode hi
 
 ## 6. Key Recommendations for Arc A770 16 GiB
 
-1. **Peak Coding Accuracy (All-VRAM)**: **`Muse-Glimmer-1.5-30B-UD-IQ3_XXS`** (`12.21 GiB`, `89/100` single-shot hidden-assert C++17, `50/50` tools, `888 tok/solved`, `18.4 t/s`, ~3.8 GiB VRAM headroom for KV cache). Do not pair with its 2.8 GiB Q8_0 DFlash drafter on 16 GiB VRAM.
+1. **Peak Coding Accuracy (All-VRAM)**: **`Muse-Glimmer-1.5-30B`** (`unsloth/Muse-Glimmer-1.5-30B-GGUF`) leads by a wide margin:
+   - **`UD-Q4_K_XL`** (Meta INT4 QAT, `14.60 GiB`, `-ngl 99 -ot token_embd.weight=CPU --spec-type ngram-mod`): **`86/100`** single-shot hidden-assert C++17, `49/50` tools, fastest all-VRAM quant (`22.6 t/s` novel, **`31.8 t/s`** code edits with `ngram-mod`, `591.6 / 624.6 t/s` prefill via PR `#184` `Q4_K u4`).
+   - **`UD-IQ3_XXS`** (`12.21 GiB`, `-ngl 99`): **`89/100`** single-shot (`exact McNemar p = 0.5811` vs `UD-Q4_K_XL`, statistically tied), `50/50` tools, `888 tok/solved`, `18.4 t/s`, frees `2.4 GiB` extra VRAM (enough to load `mmproj-Q4_K_M` `1.6 GiB` for multimodal vision/video all-VRAM on A770).
+   - Do not pair `Muse-Glimmer` with its `2.8B` DFlash-2 drafter (`Q8_0`/`Q4_K_M`/`NVFP4`) on 16 GiB A770; `ngram-mod` is faster (`31.8 t/s` vs `14.3 t/s`) with zero extra VRAM.
 2. **Best Speed + Accuracy Balance (Long-Context & Edits)**: **`Swift-Qwen4-35B-A3B-IQ2_S`** (`52/100` non-thinking single-shot, `72/100` adaptive `llama-fission`, `50/50` tools, `48.2 t/s` at d0, `44.5 t/s` at d16k via QSA `kv_rows`, and `61.8 t/s` on edits with `MTP Q8_0`).
 3. **Peak Interactive Decode Speed**: **`Ornith-1.5-35B-A3B-Q3K_EXPS_Q4K_DENSE`** (`15.04 GiB`, `78.8 t/s` d0, `63.7 t/s` d16k, `34/100` single-shot / `60/100` adaptive -- beats `Q6K_SENS_v2` on both speed and task pass rate while freeing `530 MiB` VRAM).
 4. **AOT Build Flag**: On IGC 2.43.9 / oneAPI 2026.2, pass `-DGGML_SYCL_DEVICE_ARCH=acm-g10 -DGGML_SYCL_XMX_GATHER=ON` explicitly so AOT builds retain full XMX gather MoE prefill speed (`952-973 t/s` vs `374 t/s` under `AUTO`).
