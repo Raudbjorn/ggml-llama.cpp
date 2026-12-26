@@ -1126,9 +1126,115 @@ static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * 
     });
 }
 
+static int ggml_sycl_plain_esimd_min_n() {
+    static const int v = ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_MIN_N", 9);
+    return v;
+}
+
+static int ggml_sycl_plain_esimd_max_n() {
+    static const int v = ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_MAX_N", 32);
+    return std::min(v, GGML_SYCL_FG_MAX_N);
+}
+
+bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, int64_t M, int64_t N, int64_t K) {
+    const int min_n = ggml_sycl_plain_esimd_min_n();
+    const int max_n = ggml_sycl_plain_esimd_max_n();
+    if (min_n <= 0 || max_n < min_n || N < min_n || N > max_n) {
+        return false;
+    }
+    // Q4_K uses the faster exact u4 oneDNN GEMM (242 ms vs 428 ms at M=16 on DG2).
+    if (src0_type == GGML_TYPE_Q4_K && g_ggml_sycl_dnnl_q4k_u4) {
+        return false;
+    }
+    if (!ggml_sycl_grouped_gemm_esimd_enabled() ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        M % 32 != 0 || K < 128 ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, M)) {
+        return false;
+    }
+    bool covered = false;
+    fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+        covered = ggml_sycl_grouped_gemm_esimd_has<typename decltype(tag)::type>;
+    });
+    return covered;
+}
+
+template <typename S>
+static bool fg_plain_esimd_run(ggml_type src0_type, bool src0_reordered, const void * src0, const float * src1,
+                               float * dst, int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool,
+                               dpct::queue_ptr stream) {
+    if constexpr (!fg_esimd_combo<S>()) {
+        return false;
+    }
+    const int64_t n_tiles = (N + S::BN - 1) / S::BN;
+    const int     Npad    = (int) (n_tiles * S::BN);
+
+    ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, n_tiles);
+    ggml_sycl_pool_alloc<typename S::tsb>             packed_b(pool, (size_t) K * Npad);
+    ggml_sycl_pool_alloc<float>                       scales(pool);
+    if (!tiles_dev.get() || !packed_b.get() || (std::is_same_v<typename S::tsb, fg_half> && !scales.alloc(N))) {
+        return false;
+    }
+
+    // Populate the tile table on device so SYCL Graph capture records no host-stack memcpy.
+    auto *    tiles_out = tiles_dev.get();
+    const int N_i       = (int) N;
+    stream->parallel_for(sycl::range<1>((size_t) n_tiles), [=](sycl::id<1> id) {
+        const int t  = (int) id[0];
+        const int n0 = t * S::BN;
+        const int n1 = n0 + S::BN < N_i ? n0 + S::BN : N_i;
+        tiles_out[t] = { 0, n0, n1 };
+    });
+
+    grouped_gemm_pack_b<S>(src1, packed_b.get(), tiles_dev.get(), Npad, (int) K, scales.get(), (size_t) N, stream);
+    ggml_sycl_grouped_gemm_rows dst_rows = {};
+    dst_rows.scales                      = scales.get();
+
+    const typename S::tsb *             packed    = packed_b.get();
+    const ggml_sycl_grouped_gemm_tile * tiles_ptr = tiles_dev.get();
+    const char *                        src0_dd   = (const char *) src0;
+    bool launched = false;
+    fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+            launched = ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(
+                src0_dd, /*expert_stride=*/ 0, tiles_ptr, packed, dst, (int) M, Npad, (int) K, dst_rows,
+                decltype(tag)::reordered, n_tiles, stream);
+        }
+    });
+    return launched;
+}
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    // Narrow dense batches (speculative verify M=9..32): run the register-direct ESIMD DPAS
+    // kernel directly (zero SLM staging, zero FP16 weight dequant) across supported non-Q4_K formats.
+    const int plain_esimd_min_n = ggml_sycl_plain_esimd_min_n();
+    const int plain_esimd_max_n = ggml_sycl_plain_esimd_max_n();
+    const bool skip_q4k_for_u4  = src0_type == GGML_TYPE_Q4_K && g_ggml_sycl_dnnl_q4k_u4;
+    if (plain_esimd_min_n > 0 && plain_esimd_max_n >= plain_esimd_min_n &&
+        N >= plain_esimd_min_n && N <= plain_esimd_max_n && !skip_q4k_for_u4 &&
+        src1_type == GGML_TYPE_F32 && ldd == M &&
+        ggml_sycl_grouped_gemm_esimd_enabled() &&
+        g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0_type) &&
+        ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
+        const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, src1_type, src1_prec),
+                                         src0_type, src0_reordered);
+        if (combo >= 0) {
+            bool launched = false;
+            fg_visit_combo(combo, [&](auto s) {
+                launched = fg_plain_esimd_run<decltype(s)>(src0_type, src0_reordered, src0, (const float *) src1,
+                                                           dst, M, N, K, pool, stream);
+            });
+            if (launched) {
+                return true;
+            }
+        }
+    }
+
     // every BN columns dequantize A again, so wide N is left to the library GEMM.
     // src0_reordered: the persistent weight reorder may have been installed on this
     // tensor by an earlier small-batch mul_mat; the A stage then has to decode the

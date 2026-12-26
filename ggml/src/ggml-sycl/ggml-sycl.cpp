@@ -3114,9 +3114,10 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 : src1_as_f16.get();
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+        static const int q4k_u4_min_m = std::max(1, ggml_sycl_get_env("GGML_SYCL_DNNL_Q4K_U4_MIN_M", 5));
         if (g_ggml_sycl_dnnl_q4k_u4 && src0->type == GGML_TYPE_Q4_K &&
             g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
-            src1_ncols >= 9 && (ne10 % QK_K) == 0) {
+            src1_ncols >= q4k_u4_min_m && (ne10 % QK_K) == 0) {
             // Tile very large non-reordered Q4_K weights (e.g. 202k-vocab lm_head) so u4 scratch stays bounded.
             const size_t max_q4k_elems = (size_t) 128 * 1024 * 1024;
             if (!src0_reordered && (size_t) row_diff * (size_t) ne00 > max_q4k_elems &&
@@ -4121,6 +4122,28 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
 }
 
 static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    bool src0_reordered = false;
+    if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
+        src0_reordered = src0_extra->optimized_feature.reorder;
+    }
+    const bool plain_2d_contig =
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src0) && !ggml_backend_buffer_is_sycl_split(src0->buffer);
+    // Prefer register-direct ESIMD DPAS over multi-col MMVQ on narrow dense batches (M=2..32).
+    if (plain_2d_contig && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
+        ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, src0->ne[1], src1->ne[1], src0->ne[0])) {
+        return false;
+    }
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+    static const int q4k_u4_min_m = std::max(1, ggml_sycl_get_env("GGML_SYCL_DNNL_Q4K_U4_MIN_M", 5));
+    if (g_ggml_sycl_dnnl_q4k_u4 && q4k_u4_min_m <= MMVQ_MAX_BATCH_SIZE &&
+        plain_2d_contig && src0->type == GGML_TYPE_Q4_K &&
+        src1->ne[1] >= q4k_u4_min_m && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+        (src0->ne[0] % QK_K) == 0 && g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(device)) {
+        return false;
+    }
+#endif
     // Huge quantized weights (e.g. 202k-vocab lm_head > 512 MiB in FP16) avoid multi-GiB FP16
     // dequant scratch OOMs on speculative verify batches (9..32) by stripping across
     // MMVQ_MAX_BATCH_SIZE columns in-place, while FFN matrices stay on XMX GEMM.
@@ -4449,6 +4472,14 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
 
     // the kernels below take up to MMVQ_MAX_BATCH_SIZE columns, a wider batch got here for the XMX kernel
     if (act->ne[1] > MMVQ_MAX_BATCH_SIZE) {
+        return false;
+    }
+
+    // On DG2 (acm-g10), multi-column fused Q4_K MMVQ spills registers at M=2..8 (pp4 1.76x slower
+    // than unfused MMVQ, pp8 3.30x slower than Q4_K u4 GEMM). Keep M==1 on ESIMD above and fall
+    // back to unfused MMVQ (M=2..4) / oneDNN Q4_K u4 GEMM (M>=5).
+    if (wu->type == GGML_TYPE_Q4_K && wg->type == GGML_TYPE_Q4_K && act->ne[1] >= 2 &&
+        ggml_sycl_info().devices[ctx.device].hw_info.arch == gpu_arch::intel_gpu_acm_g10) {
         return false;
     }
 
