@@ -2513,6 +2513,22 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     }
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 
+    // Strip wider batches (e.g. speculative verify M=9..32 on large weights) into MMVQ_MAX_BATCH_SIZE chunks
+    // so every quant type uses its multi-column kernel with zero weight-dequant scratch.
+    if (src1_ncols > MMVQ_MAX_BATCH_SIZE) {
+        const size_t q8_1_col_bytes = (size_t) src1_padded_col_size * sizeof(block_q8_1) / QK8_1;
+        for (int64_t col = 0; col < src1_ncols; col += MMVQ_MAX_BATCH_SIZE) {
+            const int64_t chunk = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, src1_ncols - col);
+            ggml_sycl_op_mul_mat_vec_q(
+                ctx, src0, src1, dst, src0_dd_i,
+                src1_ddf_i ? src1_ddf_i + col * src1->ne[0] : nullptr,
+                src1_ddq_i + col * q8_1_col_bytes,
+                dst_dd_i + col * dst->ne[0],
+                row_low, row_high, chunk, src1_padded_col_size, stream);
+        }
+        return;
+    }
+
     const int id = get_current_device_id();
     const size_t q8_1_ts = sizeof(block_q8_1);
     const size_t q8_1_bs = QK8_1;

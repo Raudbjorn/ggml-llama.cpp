@@ -38,7 +38,8 @@ public:
     static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
-        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b) {
+        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b,
+        dnnl_dim_t ldc = 0) {
 
         auto stream = ctx.stream_dnnl(q);
         auto eng = ctx.engine_dnnl(q);
@@ -57,8 +58,9 @@ public:
         dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
         const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
 
+        const dnnl_dim_t c_ld = ldc > 0 ? ldc : m;
         dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
-        dnnl::memory::dims   c_strides = { m * n * std::max(ra, rb), m * n, 1, m };
+        dnnl::memory::dims   c_strides = { c_ld * n * std::max(ra, rb), c_ld * n, 1, c_ld };
         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
@@ -90,9 +92,10 @@ public:
     }
 
     static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
-        const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q) {
+        const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q,
+        int ldc = 0) {
 
-        gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
+        gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1, ldc);
     }
 
 #ifdef GGML_SYCL_F16
@@ -115,7 +118,8 @@ public:
                                 const void * src0_q4k, bool src0_reordered,
                                 const sycl::half * src1_f16,
                                 float * dst_f32,
-                                const queue_ptr & q) {
+                                const queue_ptr & q,
+                                int ldc = 0) {
         if (m_rows <= 0 || n_cols <= 0 || k <= 0 || (k % QK_K) != 0) {
             return false;
         }
@@ -123,6 +127,7 @@ public:
         const int nb_k = k / QK_K;
         const int ng_k = k / 32;
         const size_t total_blks = (size_t) m_rows * (size_t) nb_k;
+        const dnnl_dim_t c_ld = ldc > 0 ? ldc : m_rows;
 
         auto stream = ctx.stream_dnnl(q);
         auto eng    = ctx.engine_dnnl(q);
@@ -132,7 +137,7 @@ public:
         const auto s_md   = dnnl::memory::desc({ ng_k, m_rows },   dt::f16, { m_rows, 1 });
         const auto xs_md  = dnnl::memory::desc({ n_cols, ng_k },   dt::f16, { ng_k, 1 });
         const auto mn_md  = dnnl::memory::desc({ ng_k, m_rows },   dt::f16, { m_rows, 1 });
-        const auto c_md   = dnnl::memory::desc({ n_cols, m_rows }, dt::f32, { m_rows, 1 });
+        const auto c_md   = dnnl::memory::desc({ n_cols, m_rows }, dt::f32, { c_ld, 1 });
 
         dnnl::primitive_attr attr_u4;
         attr_u4.set_scratchpad_mode(dnnl::scratchpad_mode::user);

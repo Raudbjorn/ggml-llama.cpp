@@ -3116,15 +3116,79 @@ inline void ggml_sycl_op_mul_mat_sycl(
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
         if (g_ggml_sycl_dnnl_q4k_u4 && src0->type == GGML_TYPE_Q4_K &&
             g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
-            src1_ncols >= 32 && (ne10 % QK_K) == 0 &&
-            DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
-                                             src0_dd_i, src0_reordered, src1_ptr, dst_dd_i, stream)) {
+            src1_ncols >= 9 && (ne10 % QK_K) == 0) {
+            // Tile very large non-reordered Q4_K weights (e.g. 202k-vocab lm_head) so u4 scratch stays bounded.
+            const size_t max_q4k_elems = (size_t) 128 * 1024 * 1024;
+            if (!src0_reordered && (size_t) row_diff * (size_t) ne00 > max_q4k_elems &&
+                (size_t) ne00 <= max_q4k_elems) {
+                const int64_t rows_per_tile = std::max<int64_t>(1, (int64_t) (max_q4k_elems / (size_t) ne00));
+                const size_t row_bytes = ggml_row_size(src0->type, ne00);
+                bool all_ok = true;
+                for (int64_t r0 = 0; r0 < row_diff; r0 += rows_per_tile) {
+                    const int64_t r_cnt = std::min(rows_per_tile, row_diff - r0);
+                    if (!DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) r_cnt, (int) src1_ncols, (int) ne10,
+                                                          src0_dd_i + (size_t) r0 * row_bytes, false,
+                                                          src1_ptr, dst_dd_i + r0, stream, (int) ldc)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    GGML_UNUSED(dst);
+                    GGML_UNUSED(src1_ddq_i);
+                    GGML_UNUSED(src1_padded_row_size);
+                    return;
+                }
+            } else if (DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
+                                                        src0_dd_i, src0_reordered, src1_ptr, dst_dd_i, stream)) {
+                GGML_UNUSED(dst);
+                GGML_UNUSED(src1_ddq_i);
+                GGML_UNUSED(src1_padded_row_size);
+                return;
+            }
+        }
+#endif
+
+        // Bound temporary FP16 dequant scratch for huge non-reordered weights (e.g. 202k-vocab lm_head
+        // during speculative verify where M > 8 would otherwise allocate >2.5 GiB of FP16 scratch).
+        const size_t max_src0_f16_elems = (size_t) 64 * 1024 * 1024; // 128 MiB of sycl::half
+        if (src0->type != GGML_TYPE_F16 && !src0_reordered &&
+            (size_t) row_diff * (size_t) ne00 > max_src0_f16_elems &&
+            (size_t) ne00 <= max_src0_f16_elems) {
+            const int64_t rows_per_tile = std::max<int64_t>(1, (int64_t) (max_src0_f16_elems / (size_t) ne00));
+            const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, src0);
+            GGML_ASSERT(to_fp16_sycl != nullptr);
+            ggml_sycl_pool_alloc<sycl::half> src0_tile_f16(ctx.pool(), (size_t) rows_per_tile * (size_t) ne00);
+            const size_t row_bytes = ggml_row_size(src0->type, ne00);
+            for (int64_t r0 = 0; r0 < row_diff; r0 += rows_per_tile) {
+                const int64_t r_cnt = std::min(rows_per_tile, row_diff - r0);
+                const char * src0_tile = src0_dd_i + (size_t) r0 * row_bytes;
+                float * dst_tile = dst_dd_i + r0;
+                to_fp16_sycl(src0_tile, src0_tile_f16.get(), (size_t) r_cnt * (size_t) ne00, stream);
+#if GGML_SYCL_DNNL
+                if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+                    DnnlGemmWrapper::row_gemm(ctx, r_cnt, src1_ncols, ne10, src0_tile_f16.get(),
+                        DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
+                        dst_tile, DnnlGemmWrapper::to_dt<float>(), stream, (int) ldc);
+                } else
+#endif
+                {
+                    const float alpha = 1.0f;
+                    const float beta  = 0.0f;
+                    dpct::gemm(
+                        *stream, oneapi::mkl::transpose::trans,
+                        oneapi::mkl::transpose::nontrans, r_cnt, src1_ncols, ne10,
+                        &alpha, src0_tile_f16.get(), dpct::library_data_t::real_half, ne00,
+                        src1_ptr, dpct::library_data_t::real_half, ne10, &beta,
+                        dst_tile, dpct::library_data_t::real_float, ldc,
+                        dpct::library_data_t::real_float);
+                }
+            }
             GGML_UNUSED(dst);
             GGML_UNUSED(src1_ddq_i);
             GGML_UNUSED(src1_padded_row_size);
             return;
         }
-#endif
 
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
         if (src0->type != GGML_TYPE_F16) {
@@ -4057,9 +4121,15 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
 }
 
 static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // Huge quantized weights (e.g. 202k-vocab lm_head > 512 MiB in FP16) avoid multi-GiB FP16
+    // dequant scratch OOMs on speculative verify batches (9..32) by stripping across
+    // MMVQ_MAX_BATCH_SIZE columns in-place, while FFN matrices stay on XMX GEMM.
+    const bool large_weight_small_batch =
+        (size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024 &&
+        src1->ne[1] <= 32;
     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            !ggml_type_is_turbo(src0->type) && !is_tq_weight(src0->type) && ggml_sycl_src1_allows(dst, GGML_PREC_Q8) &&
-           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || can_use_xmx_batch(device, src0, src1));
+           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || large_weight_small_batch || can_use_xmx_batch(device, src0, src1));
 }
 
 static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
