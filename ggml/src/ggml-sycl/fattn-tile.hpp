@@ -194,7 +194,10 @@ template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check
 static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const __restrict__ KV,
                                                       sycl::half2 * const __restrict__ tile_KV,
                                                       const int stride_KV,
-                                                      const int i_sup) {
+                                                      const int i_sup,
+                                                      const int row_0,
+                                                      const int32_t * const __restrict__ kv_rows,
+                                                      const int kv_ne1) {
     auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int cpy_nb = ggml_sycl_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -220,6 +223,13 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
                           (stride_j == warp_size ? 0 : item_ct1.get_local_id(2) / stride_j);
 
             if (i0 + nwarps*stride_i <= I || i < I) {
+                bool valid = !oob_check || i < i_sup;
+                int64_t src_row = int64_t(row_0) + i;
+                if (kv_rows != nullptr && valid) {
+                    const int32_t r = kv_rows[src_row];
+                    valid = (r >= 0 && r < kv_ne1);
+                    src_row = valid ? int64_t(r) : 0;
+                }
 #pragma unroll
                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
                     const int j = j0 * cpy_ne + (stride_j == warp_size ? item_ct1.get_local_id(2) :
@@ -231,7 +241,7 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
                     };
                     ggml_sycl_memcpy_1<cpy_nb>(
                         tile_KV + i*(J/2 + J_padding) + j,
-                        !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
+                        valid ? KV + src_row*stride_KV + j : zero);
                 }
             }
         }
@@ -252,7 +262,10 @@ template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check
 static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const __restrict__ KV,
                                                       float * const __restrict__ tile_KV,
                                                       const int stride_KV,
-                                                      const int i_sup) {
+                                                      const int i_sup,
+                                                      const int row_0,
+                                                      const int32_t * const __restrict__ kv_rows,
+                                                      const int kv_ne1) {
     constexpr int cpy_nb = ggml_sycl_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
 
@@ -278,6 +291,13 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
                           (stride_j == warp_size ? 0 : item_ct1.get_local_id(2) / stride_j);
 
             if (i0 + nwarps*stride_i <= I || i < I) {
+                bool valid = !oob_check || i < i_sup;
+                int64_t src_row = int64_t(row_0) + i;
+                if (kv_rows != nullptr && valid) {
+                    const int32_t r = kv_rows[src_row];
+                    valid = (r >= 0 && r < kv_ne1);
+                    src_row = valid ? int64_t(r) : 0;
+                }
 #pragma unroll
                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
                     const int j = j0 * (cpy_ne / 2) + (stride_j == warp_size ? item_ct1.get_local_id(2) :
@@ -289,7 +309,7 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const 
                     };
                     __dpct_align__(16) sycl::half2 tmp_h2[cpy_ne / 2];
                     ggml_sycl_memcpy_1<sizeof(tmp_h2)>(
-                        tmp_h2, !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
+                        tmp_h2, valid ? KV + src_row*stride_KV + j : zero);
 
                     __dpct_align__(16) sycl::float2 tmp_f2[cpy_ne / 2];
 #pragma unroll
@@ -330,7 +350,9 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
                                                     const int         k_VKQ_0,
                                                     const int         k_VKQ_sup,
                                                     const int         k_KQ_0,
-                                                    float *           KQ_acc) {
+                                                    float *           KQ_acc,
+                                                    const int32_t * const __restrict__ kv_rows_slice,
+                                                    const int         kv_ne1) {
     auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -340,7 +362,7 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
-        (K_h2 + int64_t(k_VKQ_0)*stride_K2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup);
+        (K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup, k_VKQ_0, kv_rows_slice, kv_ne1);
     sycl::group_barrier(item_ct1.get_group());
 
 #ifdef SYCL_FAST_FP16
@@ -433,7 +455,9 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
                                                  const int         k_VKQ_max,
                                                  const int         col_Q_0,
                                                  float *           KQ_max_new_shared,
-                                                 const fattn_bias_indexed bias) {
+                                                 const fattn_bias_indexed bias,
+                                                 const int32_t * const __restrict__ kv_rows_slice,
+                                                 const int         kv_ne1) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
     constexpr int cpy_ne = cpy_nb / 4;
@@ -465,12 +489,12 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
 #pragma unroll
     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, type_K>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_rows_slice, kv_ne1);
     }
     if (nbatch_K_last > 0) {
         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, type_K>(
-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
+            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, kv_rows_slice, kv_ne1);
     }
 
     // Apply logit softcap + mask, update KQ_max:
@@ -589,7 +613,7 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
         flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
-            (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0);
+            (V_h2, KV_tmp, stride_V2, k_VKQ_sup - k0, k_VKQ_0 + k0, kv_rows_slice, kv_ne1);
         sycl::group_barrier(item_ct1.get_group());
 
 #ifdef SYCL_FAST_FP16
@@ -704,8 +728,10 @@ static void flash_attn_tile(const char *  Q,
                             const int32_t        nb32,
                             const int64_t        nb33,
                             const fattn_bias_indexed bias,
+                            const fattn_kv_rows  kv_rows,
                             const float /* sparse_v_threshold */) {
     GGML_UNUSED(bias);
+    GGML_UNUSED(kv_rows);
 #ifdef SYCL_FLASH_ATTN
     // Skip unused kernel variants for faster compilation:
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -739,9 +765,12 @@ static void flash_attn_tile(const char *  Q,
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence) * int64_t(ne01.z()), head0) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     const float * Q_f  = (const float *) (Q + nb03*sequence + nb02* head0);
-    const sycl::half2 * K_h2      = (const sycl::half2 *) (K + nb13 * sequence + nb12 * (head0 / gqa_ratio));
+    const int kv_seq   = sequence % ne13;
+    const sycl::half2 * K_h2      = (const sycl::half2 *) (K + nb13 * kv_seq + nb12 * (head0 / gqa_ratio));
     const sycl::half2 * V_h2 =
-        (const sycl::half2 *) (V + nb23 * sequence + nb22 * (head0 / gqa_ratio));  // K and V have same shape
+        (const sycl::half2 *) (V + nb23 * kv_seq + nb22 * (head0 / gqa_ratio));  // K and V have same shape
+    const int32_t * kv_rows_slice =
+        kv_rows.data ? (kv_rows.data + int64_t(sequence % kv_rows.ne1) * kv_rows.stride) : nullptr;
 
     const sycl::half * maskh = mask ? (const sycl::half *) (mask + nb33 * (sequence % ne33)) : nullptr;
 
@@ -881,7 +910,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, type_K, bias_indexed>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, head_bias);
+                                            KQ_max_new_shared, head_bias, kv_rows_slice, kv_rows.k_ne1);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
@@ -889,7 +918,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, type_K, bias_indexed>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, head_bias);
+                                            KQ_max_new_shared, head_bias, kv_rows_slice, kv_rows.k_ne1);
         }
     } else {
         // Branch without out-of-bounds checks for full chunks; the trailing partial
@@ -901,7 +930,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, type_K, bias_indexed>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, head_bias);
+                                            KQ_max_new_shared, head_bias, kv_rows_slice, kv_rows.k_ne1);
             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
@@ -909,7 +938,7 @@ static void flash_attn_tile(const char *  Q,
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
                                  oob_check, type_K, bias_indexed>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
-                                            KQ_max_new_shared, head_bias);
+                                            KQ_max_new_shared, head_bias, kv_rows_slice, kv_rows.k_ne1);
         }
     }
 

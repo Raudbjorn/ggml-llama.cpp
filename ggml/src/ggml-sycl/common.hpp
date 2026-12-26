@@ -187,6 +187,8 @@ extern int g_ggml_sycl_memtrace_step;
 extern int g_ggml_sycl_fa_force_vec_standard;
 extern int g_ggml_sycl_fa_q8_gqa_tile;
 extern int g_ggml_sycl_graph_eviction_timeout;
+extern int g_ggml_sycl_graph_max_cached;
+extern int g_ggml_sycl_dnnl_q4k_u4;
 
 
 #define CHECK_TRY_ERROR(expr)                                            \
@@ -651,14 +653,31 @@ struct ggml_backend_sycl_context {
     }
 
 #ifdef GGML_SYCL_GRAPH
-    // Map from first node pointer to graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g. with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
+    // Key by (first_node_ptr, shape_hash) so graphs sharing a scheduler slot across
+    // varying batch widths (e.g. speculative decode verify n=1..8) stay warm and replay
+    // independently instead of resetting each other's warmup and re-recording.
+    struct ggml_sycl_graph_key {
+        const void * first_node;
+        uint64_t     shape_hash;
+
+        bool operator==(const ggml_sycl_graph_key & o) const {
+            return first_node == o.first_node && shape_hash == o.shape_hash;
+        }
+    };
+
+    struct ggml_sycl_graph_key_hash {
+        size_t operator()(const ggml_sycl_graph_key & k) const noexcept {
+            const uint64_t p = reinterpret_cast<uintptr_t>(k.first_node);
+            return static_cast<size_t>(k.shape_hash ^ (p * 11400714819323198485ULL));
+        }
+    };
+
+    std::unordered_map<ggml_sycl_graph_key, std::unique_ptr<ggml_sycl_graph>, ggml_sycl_graph_key_hash> sycl_graphs;
 
     int64_t last_graph_eviction_sweep = 0;
     std::optional<bool> graph_compatible;
 
-    ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
+    ggml_sycl_graph * sycl_graph(const ggml_sycl_graph_key & key) {
         const int64_t time_now = ggml_time_us();
         const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
 
@@ -669,7 +688,7 @@ struct ggml_backend_sycl_context {
         if (time_now - last_graph_eviction_sweep >= eviction_timeout_us / 2) {
             last_graph_eviction_sweep = time_now;
             for (auto it = sycl_graphs.begin(); it != sycl_graphs.end(); ) {
-                if (it->first != first_node_ptr && time_now - it->second->last_used_time >= eviction_timeout_us) {
+                if (!(it->first == key) && time_now - it->second->last_used_time >= eviction_timeout_us) {
                     it = sycl_graphs.erase(it);
                 } else {
                     ++it;
@@ -677,9 +696,22 @@ struct ggml_backend_sycl_context {
             }
         }
 
-        auto it = sycl_graphs.find(first_node_ptr);
+        auto it = sycl_graphs.find(key);
         if (it == sycl_graphs.end()) {
-            it = sycl_graphs.emplace(first_node_ptr, std::make_unique<ggml_sycl_graph>()).first;
+            const size_t max_cached = static_cast<size_t>(std::max(1, g_ggml_sycl_graph_max_cached));
+            while (sycl_graphs.size() >= max_cached) {
+                auto victim = sycl_graphs.end();
+                for (auto cand = sycl_graphs.begin(); cand != sycl_graphs.end(); ++cand) {
+                    if (victim == sycl_graphs.end() || cand->second->last_used_time < victim->second->last_used_time) {
+                        victim = cand;
+                    }
+                }
+                if (victim == sycl_graphs.end()) {
+                    break;
+                }
+                sycl_graphs.erase(victim);
+            }
+            it = sycl_graphs.emplace(key, std::make_unique<ggml_sycl_graph>()).first;
         }
         it->second->last_used_time = time_now;
         return it->second.get();

@@ -185,7 +185,9 @@ int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
 int g_ggml_sycl_sparse_fa_margin = 256;
 int g_ggml_sycl_graph_eviction_timeout = 10;
+int g_ggml_sycl_graph_max_cached = 16;
 int g_ggml_sycl_graph_record_threshold = 8;
+int g_ggml_sycl_dnnl_q4k_u4 = 1;
 
 int g_ggml_sycl_fa_force_vec_standard = 0;
 int g_ggml_sycl_fa_q8_gqa_tile = 0;
@@ -618,6 +620,13 @@ static void ggml_check_sycl() try {
                           __func__, g_ggml_sycl_graph_eviction_timeout);
             g_ggml_sycl_graph_eviction_timeout = 10;
         }
+        g_ggml_sycl_graph_max_cached = ggml_sycl_get_env("GGML_SYCL_GRAPH_MAX_CACHED", 16);
+        if (g_ggml_sycl_graph_max_cached <= 0) {
+            GGML_LOG_WARN("%s: ignoring invalid GGML_SYCL_GRAPH_MAX_CACHED=%d, using 16\n",
+                          __func__, g_ggml_sycl_graph_max_cached);
+            g_ggml_sycl_graph_max_cached = 16;
+        }
+        g_ggml_sycl_dnnl_q4k_u4 = ggml_sycl_get_env("GGML_SYCL_DNNL_Q4K_U4", 1);
 
         g_ggml_sycl_usm_system = ggml_sycl_get_env("GGML_SYCL_USM_SYSTEM", 0);
         // GGML_SYCL_BMG_VRAM_CHECK is the former name
@@ -702,6 +711,7 @@ static void ggml_check_sycl() try {
 
 #if GGML_SYCL_DNNL
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
+        GGML_LOG_INFO("  GGML_SYCL_DNNL_Q4K_U4: %d\n", g_ggml_sycl_dnnl_q4k_u4);
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
@@ -733,6 +743,7 @@ static void ggml_check_sycl() try {
 #ifdef GGML_SYCL_GRAPH
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
+        GGML_LOG_INFO("  GGML_SYCL_GRAPH_MAX_CACHED: %d\n", g_ggml_sycl_graph_max_cached);
         GGML_LOG_INFO("  GGML_SYCL_GRAPH_RECORD_THRESHOLD: %d\n", g_ggml_sycl_graph_record_threshold);
 #else
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");
@@ -3102,6 +3113,83 @@ inline void ggml_sycl_op_mul_mat_sycl(
                 ? (const sycl::half *)src1_ddf_i
                 : src1_as_f16.get();
 
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+        if (g_ggml_sycl_dnnl_q4k_u4 && src0->type == GGML_TYPE_Q4_K &&
+            g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
+            src1_ncols >= 9 && (ne10 % QK_K) == 0) {
+            // Tile very large non-reordered Q4_K weights (e.g. 202k-vocab lm_head) so u4 scratch stays bounded.
+            const size_t max_q4k_elems = (size_t) 128 * 1024 * 1024;
+            if (!src0_reordered && (size_t) row_diff * (size_t) ne00 > max_q4k_elems &&
+                (size_t) ne00 <= max_q4k_elems) {
+                const int64_t rows_per_tile = std::max<int64_t>(1, (int64_t) (max_q4k_elems / (size_t) ne00));
+                const size_t row_bytes = ggml_row_size(src0->type, ne00);
+                bool all_ok = true;
+                for (int64_t r0 = 0; r0 < row_diff; r0 += rows_per_tile) {
+                    const int64_t r_cnt = std::min(rows_per_tile, row_diff - r0);
+                    if (!DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) r_cnt, (int) src1_ncols, (int) ne10,
+                                                          src0_dd_i + (size_t) r0 * row_bytes, false,
+                                                          src1_ptr, dst_dd_i + r0, stream, (int) ldc)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if (all_ok) {
+                    GGML_UNUSED(dst);
+                    GGML_UNUSED(src1_ddq_i);
+                    GGML_UNUSED(src1_padded_row_size);
+                    return;
+                }
+            } else if (DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
+                                                        src0_dd_i, src0_reordered, src1_ptr, dst_dd_i, stream)) {
+                GGML_UNUSED(dst);
+                GGML_UNUSED(src1_ddq_i);
+                GGML_UNUSED(src1_padded_row_size);
+                return;
+            }
+        }
+#endif
+
+        // Bound temporary FP16 dequant scratch for huge non-reordered weights (e.g. 202k-vocab lm_head
+        // during speculative verify where M > 8 would otherwise allocate >2.5 GiB of FP16 scratch).
+        const size_t max_src0_f16_elems = (size_t) 64 * 1024 * 1024; // 128 MiB of sycl::half
+        if (src0->type != GGML_TYPE_F16 && !src0_reordered &&
+            (size_t) row_diff * (size_t) ne00 > max_src0_f16_elems &&
+            (size_t) ne00 <= max_src0_f16_elems) {
+            const int64_t rows_per_tile = std::max<int64_t>(1, (int64_t) (max_src0_f16_elems / (size_t) ne00));
+            const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, src0);
+            GGML_ASSERT(to_fp16_sycl != nullptr);
+            ggml_sycl_pool_alloc<sycl::half> src0_tile_f16(ctx.pool(), (size_t) rows_per_tile * (size_t) ne00);
+            const size_t row_bytes = ggml_row_size(src0->type, ne00);
+            for (int64_t r0 = 0; r0 < row_diff; r0 += rows_per_tile) {
+                const int64_t r_cnt = std::min(rows_per_tile, row_diff - r0);
+                const char * src0_tile = src0_dd_i + (size_t) r0 * row_bytes;
+                float * dst_tile = dst_dd_i + r0;
+                to_fp16_sycl(src0_tile, src0_tile_f16.get(), (size_t) r_cnt * (size_t) ne00, stream);
+#if GGML_SYCL_DNNL
+                if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+                    DnnlGemmWrapper::row_gemm(ctx, r_cnt, src1_ncols, ne10, src0_tile_f16.get(),
+                        DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
+                        dst_tile, DnnlGemmWrapper::to_dt<float>(), stream, (int) ldc);
+                } else
+#endif
+                {
+                    const float alpha = 1.0f;
+                    const float beta  = 0.0f;
+                    dpct::gemm(
+                        *stream, oneapi::mkl::transpose::trans,
+                        oneapi::mkl::transpose::nontrans, r_cnt, src1_ncols, ne10,
+                        &alpha, src0_tile_f16.get(), dpct::library_data_t::real_half, ne00,
+                        src1_ptr, dpct::library_data_t::real_half, ne10, &beta,
+                        dst_tile, dpct::library_data_t::real_float, ldc,
+                        dpct::library_data_t::real_float);
+                }
+            }
+            GGML_UNUSED(dst);
+            GGML_UNUSED(src1_ddq_i);
+            GGML_UNUSED(src1_padded_row_size);
+            return;
+        }
+
         ggml_sycl_pool_alloc<sycl::half> src0_as_f16(ctx.pool());
         if (src0->type != GGML_TYPE_F16) {
             scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -4033,9 +4121,15 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
 }
 
 static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // Huge quantized weights (e.g. 202k-vocab lm_head > 512 MiB in FP16) avoid multi-GiB FP16
+    // dequant scratch OOMs on speculative verify batches (9..32) by stripping across
+    // MMVQ_MAX_BATCH_SIZE columns in-place, while FFN matrices stay on XMX GEMM.
+    const bool large_weight_small_batch =
+        (size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024 &&
+        src1->ne[1] <= 32;
     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            !ggml_type_is_turbo(src0->type) && !is_tq_weight(src0->type) && ggml_sycl_src1_allows(dst, GGML_PREC_Q8) &&
-           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || can_use_xmx_batch(device, src0, src1));
+           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || large_weight_small_batch || can_use_xmx_batch(device, src0, src1));
 }
 
 static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -7394,8 +7488,29 @@ static bool graph_needs_reorder(ggml_backend_sycl_context * ctx, const ggml_cgra
     return false;
 }
 
-static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+static ggml_backend_sycl_context::ggml_sycl_graph_key ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&h](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+
+    mix(static_cast<uint64_t>(cgraph->n_nodes));
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        mix((static_cast<uint64_t>(node->op) << 16) | static_cast<uint64_t>(node->type));
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            mix(static_cast<uint64_t>(node->ne[d]));
+        }
+        if (node->src[0] != nullptr) {
+            mix(static_cast<uint64_t>(node->src[0]->ne[0]));
+            mix(static_cast<uint64_t>(node->src[0]->ne[1]));
+        }
+        if (node->src[1] != nullptr) {
+            mix(static_cast<uint64_t>(node->src[1]->ne[1]));
+        }
+    }
+    return { cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr, h };
 }
 
 // Detects whether the cgraph's nodes changed since the last call that used this ggml_sycl_graph
@@ -8675,8 +8790,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
-            // K/V row lists and dense bias are not supported
-            return op->src[5] == nullptr && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);
+            // Dense bias is not supported; K/V row lists (src[5]) are supported via gather-and-dispatch.
+            return (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);
         case GGML_OP_TURBO_WHT:
             {
                 const ggml_tensor * scale = op->src[1];

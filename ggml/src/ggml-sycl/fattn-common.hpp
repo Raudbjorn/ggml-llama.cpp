@@ -46,6 +46,13 @@ struct fattn_bias_indexed {
     }
 };
 
+struct fattn_kv_rows {
+    const int32_t * data = nullptr;
+    int32_t stride       = 0;
+    int32_t ne1          = 1;
+    int32_t k_ne1        = 0;
+};
+
 static inline float fattn_normalize(float value, float rowsum) {
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value / rowsum;
 }
@@ -89,6 +96,7 @@ typedef void (*fattn_kernel_t)(
     const int32_t nb32,
     const int64_t nb33,
     const fattn_bias_indexed bias,
+    const fattn_kv_rows kv_rows,
     const float sparse_v_threshold);
 
 bool ggml_sycl_fattn_profile_enabled();
@@ -1131,6 +1139,7 @@ static void lauch_kernel(
     const int32_t nb32,
     const int64_t nb33,
     const fattn_bias_indexed bias,
+    const fattn_kv_rows kv_rows,
     const float sparse_v_threshold) {
     GGML_UNUSED(local_mem_size);
 
@@ -1144,7 +1153,7 @@ static void lauch_kernel(
                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
-                     ne31, ne32, ne33, nb31, nb32, nb33, bias, sparse_v_threshold);
+                     ne31, ne32, ne33, nb31, nb32, nb33, bias, kv_rows, sparse_v_threshold);
     };
 
     q->submit([&](sycl::handler &cgh) {
@@ -1168,8 +1177,10 @@ void launch_fattn(
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const int64_t n_kv_eff      = kv_rows ? kv_rows->ne[0] : K->ne[1];
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     const ggml_tensor * bias      = bias_indexed ? dst->src[6] : nullptr;
     const ggml_tensor * bias_idxs = bias_indexed ? dst->src[7] : nullptr;
@@ -1308,7 +1319,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (!bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
+    if (!bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x && n_kv_eff % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows != nullptr)) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
         const int s33 = mask->ne[3] > 1 ? (mask->nb[3] / sizeof(sycl::half2)) : 0;
 
@@ -1316,7 +1327,7 @@ void launch_fattn(
         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
 
         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
-        const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
+        const int iter_k = n_kv_eff / FATTN_KQ_STRIDE;
 
         KV_max.alloc(ne_KV_max);
         {
@@ -1369,7 +1380,7 @@ void launch_fattn(
             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
         }
     } else {
-        const int ntiles_KQ = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
+        const int ntiles_KQ = (n_kv_eff + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
 
         // Split-K is a way to manufacture parallelism when the tile count alone
         // cannot fill the device; it is not free. Every extra split multiplies the
@@ -1486,7 +1497,7 @@ void launch_fattn(
         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
-        K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
+        n_kv_eff, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
         mask ? mask->nb[3] : 0,
         fattn_bias_indexed{
@@ -1494,7 +1505,13 @@ void launch_fattn(
             bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
             bias_indexed ? bias->ne[0] : 0,
             bias_indexed ? bias_idxs->ne[0] : 0,
-            bias_indexed ? bias->ne[0] * bias->ne[1] : 0}, sparse_v_threshold);
+            bias_indexed ? bias->ne[0] * bias->ne[1] : 0},
+        fattn_kv_rows{
+            kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+            kv_rows ? int32_t(kv_rows->nb[1] / sizeof(int32_t)) : 0,
+            kv_rows ? int32_t(kv_rows->ne[1]) : 1,
+            int32_t(K->ne[1])},
+        sparse_v_threshold);
     SYCL_CHECK(0);
     if (profile) {
         main_stream->wait_and_throw();
@@ -1512,7 +1529,7 @@ void launch_fattn(
                 auto Q_ne_ct2             = Q->ne[1];
                 auto Q_ne_ct3             = Q->ne[2];
                 auto Q_ne_ct4             = Q->ne[3];
-                auto K_ne_ct5             = K->ne[1];
+                auto K_ne_ct5             = n_kv_eff;
                 auto K_ne_ct6             = K->ne[2];
 
                 cgh.parallel_for(sycl::nd_range<3>(blocks_num_combine * block_dim_combine, block_dim_combine),
