@@ -1038,7 +1038,16 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        // On SYCL DG2, dense XMX oneDNN FA is 2.5x faster than SIMT kv_rows TILE on prefill up to
+        // deep contexts; default prefill to the dense mask path unless LLAMA_KV_ROWS_PREFILL=1.
+        static const bool kv_rows_prefill = []() {
+            const char * v = std::getenv("LLAMA_KV_ROWS_PREFILL");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return kv_rows_prefill ? 8 : 0;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
