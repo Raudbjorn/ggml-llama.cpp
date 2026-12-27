@@ -1103,6 +1103,12 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         break;
     }
+    case GGML_OP_TOP_K_MASK: {
+        op_case = (node->src[2] != nullptr ? 1 : 0) |
+                  (node->src[3] != nullptr ? 2 : 0) |
+                  (node->src[4] != nullptr ? 4 : 0);
+        break;
+    }
     default:
         break;
     }
@@ -1574,18 +1580,21 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
                                           mask == model_params.swa_mask ? get_tensor_ov_name(cgraph, mask) + "_swa" :
                                                                           get_tensor_ov_name(cgraph, mask);
             // gemma-4's KV-shared layers come last and take their mask rows from the input masks with GET_ROWS: keep
-            // the name and window read from the input
+            // the name and window read from the input. For kv_rows attention (src[5]), mask->ne[0] is only the
+            // selected-list width whereas kv_rows indexes absolute cache cells up to cache_k_permute->ne[1].
             const bool derived_mask = mask_name.empty();
+            const bool has_kv_rows = node->op == GGML_OP_FLASH_ATTN_EXT && node->src[5] != nullptr;
+            const int64_t attn_len = has_kv_rows ? cache_k_permute->ne[1] : mask->ne[0];
             if (layer_is_swa) {
-                compute_params.attention_size_swa = mask->ne[0];
+                compute_params.attention_size_swa = attn_len;
                 if (!derived_mask || compute_params.mask_swa_name.empty()) {
                     compute_params.swa_window = get_swa_window_from_mask(mask);
-                    compute_params.mask_swa_name = mask_name;
+                    compute_params.mask_swa_name = has_kv_rows ? std::string() : mask_name;
                 }
             } else {
-                compute_params.attention_size = mask->ne[0];
+                compute_params.attention_size = attn_len;
                 if (!derived_mask || compute_params.mask_name.empty()) {
-                    compute_params.mask_name = mask_name;
+                    compute_params.mask_name = has_kv_rows ? std::string() : mask_name;
                 }
             }
             if (is_static) {
@@ -3691,6 +3700,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_SOLVE_TRI:
+        case GGML_OP_TOP_K_MASK:
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
             break;
         case GGML_OP_CPY:

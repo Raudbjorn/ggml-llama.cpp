@@ -2362,11 +2362,19 @@ static bool is_supported_flash_attn_pattern(const ggml_tensor * op) {
     //   PERMUTE -> VIEW -> RESHAPE -> base              (Q of a layer without RoPE, e.g. SmolLM3)
     //   PERMUTE -> ROPE (view_src==nullptr)              (cacheless vision Q/K)
     //   PERMUTE -> RMS_NORM (view_src==nullptr)          (Gemma4 vision V)
+    //   NONE / PERMUTE -> NONE                          (kv_rows direct / test-backend-ops inputs)
+    const bool has_kv_rows = op->src[5] != nullptr;
     for (int i = 0; i < 3; i++) {
         const ggml_tensor * src = op->src[i];
+        if (has_kv_rows && src->op == GGML_OP_NONE) {
+            continue;
+        }
         if (src->op == GGML_OP_PERMUTE) {
             if (src->src[0] == nullptr) {
                 return false;
+            }
+            if (has_kv_rows && src->src[0]->op == GGML_OP_NONE && src->src[0]->view_src == nullptr) {
+                continue;
             }
             if (src->src[0]->op == GGML_OP_ROPE && src->src[0]->view_src == nullptr) {
                 continue;
@@ -2598,6 +2606,23 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         break;
     }
+    case GGML_OP_TOP_K_MASK: {
+        if (ggml_openvino_is_npu()) {
+            return {false, "TOP_K_MASK is not supported on NPU"};
+        }
+        if (op->src[0] == nullptr || op->src[1] == nullptr ||
+            (op->src[0]->type != GGML_TYPE_F16 && op->src[0]->type != GGML_TYPE_F32) ||
+            op->src[1]->type != GGML_TYPE_I32 || op->type != op->src[0]->type) {
+            return {false, "TOP_K_MASK requires F16/F32 mask and I32 top_k"};
+        }
+        if (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1]) ||
+            (op->src[2] != nullptr && (op->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[2]))) ||
+            (op->src[3] != nullptr && (op->src[3]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[3]))) ||
+            (op->src[4] != nullptr && (op->src[4]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[4])))) {
+            return {false, "TOP_K_MASK requires contiguous inputs"};
+        }
+        break;
+    }
     case GGML_OP_CONCAT: {
         if (op->type == GGML_TYPE_I64) {
             return {false, "CONCAT with I64 type is not supported"};
@@ -2665,6 +2690,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     case GGML_OP_ADD:
     case GGML_OP_MUL:
     case GGML_OP_SUB: {
+        // The result is copied back densely, so an in-place op on a strided view would corrupt storage.
+        if (op->view_src != nullptr && !ggml_is_contiguous(op)) {
+            return {false, "ADD/MUL/SUB in place on a non-contiguous view is not supported"};
+        }
         if (op->src[1]->op == GGML_OP_PERMUTE) {
             return {false, "ADD/MUL/SUB with PERMUTE src1 is not supported"};
         }
@@ -2783,9 +2812,12 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
             return {false, "FLASH_ATTN_EXT with bias is not supported"};
         }
 
-        // K/V row lists (ggml_flash_attn_ext_rows) are not supported
+        // K/V row lists (ggml_flash_attn_ext_rows): supported on CPU and GPU via Gather before SDPA/MatMul
         if (op->src[5] != nullptr) {
-            return {false, "FLASH_ATTN_EXT with K/V row lists is not supported"};
+            if (ggml_openvino_is_npu() || op->src[3] == nullptr || op->src[3]->ne[2] != 1 ||
+                op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5])) {
+                return {false, "FLASH_ATTN_EXT with K/V row lists requires single-head mask and I32 contiguous kv_rows on CPU or GPU"};
+            }
         }
 
         if (op->src[4] != nullptr && op->src[3] == nullptr) {

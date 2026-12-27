@@ -720,6 +720,12 @@ ov::Tensor convert_ggml_input_to_ov(const std::shared_ptr<GgmlOvDecoder> & ggml_
         }
     }
 
+    if ((ggml_decoder->is_splited_model() || ggml_decoder->m_naive) &&
+        ggml_tensor->op != GGML_OP_VIEW && !ggml_is_contiguous(ggml_tensor) &&
+        ggml_blck_size(ggml_tensor->type) == 1) {
+        return make_contiguous_split_input_tensor(ggml_tensor, GgmlOvDecoder::get_shape(ggml_tensor));
+    }
+
     if (ggml_tensor->extra != nullptr && !ggml_decoder->is_splited_model()) {
         auto * extra_base = static_cast<ggml_openvino_extra_base *>(ggml_tensor->extra);
         if (extra_base->type == ggml_openvino_extra_base::Type::TENSOR) {
@@ -1112,12 +1118,22 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     return get_ov_input_tensor(ggml_decoder, param_name);
 }
 
+static bool cgraph_has_kv_rows(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[5] != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 enum ggml_status naive_compute(ggml_cgraph * cgraph,
                                ov::Core & core,
                                const std::string & device,
                                const ov::AnyMap & config,
                                ov_compiled_model_cache & cache) {
-    if (cgraph->n_nodes == 1 && (cgraph->nodes[0]->op == GGML_OP_NONE || cgraph->nodes[0]->op == GGML_OP_VIEW)) {
+    if (cgraph->n_nodes == 1 && ggml_op_is_empty(cgraph->nodes[0]->op)) {
         return GGML_STATUS_SUCCESS;
     }
 
@@ -1140,6 +1156,10 @@ enum ggml_status naive_compute(ggml_cgraph * cgraph,
         compile_config[ov::hint::execution_mode.name()] = ov::hint::ExecutionMode::PERFORMANCE;
     } else {
         compile_config[ov::hint::execution_mode.name()] = ov::hint::ExecutionMode::ACCURACY;
+    }
+    if (device == "CPU" && compile_config.count("SNIPPETS_MODE") == 0 && cgraph_has_kv_rows(cgraph)) {
+        // OpenVINO CPU Snippets MHA fusion miscompiles gathered kv_rows attention at larger query counts (nb >= 512).
+        compile_config["SNIPPETS_MODE"] = "DISABLE";
     }
     if (remote_context.has_value()) {
         infer_request = std::make_shared<ov::InferRequest>(
@@ -1728,7 +1748,10 @@ enum ggml_status ov_graph_compute_dynamic(ggml_cgraph * cgraph, const std::share
 
                 // Use the cache-stripped config when the frontend model cache is active, so
                 // the resulting CompiledModel can be exported and later re-imported.
-                const ov::AnyMap & compile_config = model_cache_dir.empty() ? config : mc_config;
+                ov::AnyMap compile_config = model_cache_dir.empty() ? config : mc_config;
+                if (device == "CPU" && compile_config.count("SNIPPETS_MODE") == 0 && cgraph_has_kv_rows(cgraph)) {
+                    compile_config["SNIPPETS_MODE"] = "DISABLE";
+                }
                 ov::CompiledModel compiled_model;
                 auto remote_context = ggml_openvino_get_remote_context(device);
                 {
