@@ -38,7 +38,8 @@ public:
     static void gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
         const void * a, dt at, dnnl_dim_t stra0, dnnl_dim_t stra1, dnnl_dim_t stra2,
         const void * b, dt bt, dnnl_dim_t strb0, dnnl_dim_t strb1, dnnl_dim_t strb2,
-        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b) {
+        void * c, dt ct, const queue_ptr & q, dnnl_dim_t batches_a, dnnl_dim_t batches_b,
+        int ldc = 0) {
 
         auto stream = ctx.stream_dnnl(q);
         auto eng = ctx.engine_dnnl(q);
@@ -57,11 +58,20 @@ public:
         dnnl::memory::dims b_strides = { strb2 * rb, strb2, strb0, strb1 };
         const auto b_in_md = dnnl::memory::desc(b_dims, bt, b_strides);
 
+        const dnnl_dim_t c_ld = ldc > 0 ? ldc : m;
         dnnl::memory::dims   c_dims    = { outer, std::max(ra, rb), m, n };
-        dnnl::memory::dims   c_strides = { m * n * std::max(ra, rb), m * n, 1, m };
+        dnnl::memory::dims   c_strides = { c_ld * n * std::max(ra, rb), c_ld * n, 1, c_ld };
         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        // Without this, oneDNN may split K across work-groups and reduce with atomics, so
+        // identical batched inputs give run-to-run different results (small-M BF16 GDN gates).
+#if defined(DNNL_VERSION_MAJOR) && (DNNL_VERSION_MAJOR > 3 || (DNNL_VERSION_MAJOR == 3 && DNNL_VERSION_MINOR >= 4))
+        static const bool deterministic = ggml_sycl_get_env("GGML_SYCL_DNNL_DETERMINISTIC", 1) != 0;
+        if (deterministic) {
+            primitive_attr.set_deterministic(true);
+        }
+#endif
 
 #ifdef GGML_SYCL_F16
         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
@@ -90,9 +100,10 @@ public:
     }
 
     static void row_gemm(ggml_backend_sycl_context & ctx, int m, int n, int k,
-        const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q) {
+        const void * a, dt at, const void * b, dt bt, void * c, dt ct, const queue_ptr & q,
+        int ldc = 0) {
 
-        gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1);
+        gemm(ctx, m, n, k, a, at, 1, k, k * m, b, bt, 1, k, n * k, c, ct, q, 1, 1, ldc);
     }
 };
 
