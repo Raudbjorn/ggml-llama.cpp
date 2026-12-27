@@ -424,6 +424,7 @@ if (TARGET cpp-httplib)
 endif()
 
 llama_build_and_test(test-speculative-adaptive.cpp)
+llama_build_and_test(test-mtp-export-policy.cpp)
 llama_build_and_test(test-server-memory.cpp)
 llama_build_and_test(test-speculative-cycle.cpp)
 llama_build_and_test(test-speculative-logits.cpp ARGS --self-test)
