@@ -174,6 +174,9 @@ LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// device assigned to the model's output layer (nullptr if model is null or has no output device)
+LLAMA_API ggml_backend_dev_t llama_model_dev_output(const struct llama_model * model);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
@@ -205,6 +208,14 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
+
+// True iff the model contains real MTP layers with a supported DECODER_MTP graph
+// (n_layer_nextn > 0, not repurposed as a router layer, and not an unsupported MTP arch).
+LLAMA_API bool llama_model_has_mtp(const struct llama_model * model);
+
+// True iff llama_context retains params.ctx_other for this model (shared KV, layer-input
+// device sharing, or borrowing missing token/output tables from the target).
+LLAMA_API bool llama_model_uses_ctx_other(const struct llama_model * model);
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
 

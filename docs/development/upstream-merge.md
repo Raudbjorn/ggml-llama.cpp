@@ -104,6 +104,8 @@ confuse these file-type IDs with tensor-type IDs 48/49/50.
 At minimum, preserve these files or their current replacements:
 
 ```text
+common/speculative-mtp-policy.h
+common/speculative-mtp-policy.cpp
 ggml/include/ggml-innerq.h
 ggml/src/ggml-innerq.c
 ggml/src/ggml-turbo-quant.c
