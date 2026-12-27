@@ -21,6 +21,11 @@
 #include <openvino/runtime/properties.hpp>
 #include <optional>
 #include <sstream>
+#include <thread>
+
+#if defined(__linux__)
+#    include <sched.h>
+#endif
 
 #if defined(__APPLE__)
 #    include <crt_externs.h>
@@ -462,6 +467,22 @@ static void ggml_openvino_build_compile_config_for_device(ggml_openvino_device_c
 
     // Plugin properties of the selected device, applied last.
     const bool gpu = ggml_openvino_is_gpu_device(cfg.device_name);
+#if defined(__linux__)
+    // Respect CPU affinity masks (e.g. taskset / systemd CPUAffinity) on CPU so oneTBB does
+    // not oversubscribe pinned cores unless INFERENCE_NUM_THREADS is explicitly overridden.
+    if (!gpu) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            const int n_aff = CPU_COUNT(&cpuset);
+            const unsigned int n_hw = std::thread::hardware_concurrency();
+            if (n_aff > 0 && (n_hw == 0 || (unsigned int) n_aff < n_hw)) {
+                cfg.compile_config.insert(ov::inference_num_threads(n_aff));
+                GGML_LOG_INFO("GGML OpenVINO: auto-derived INFERENCE_NUM_THREADS=%d from CPU affinity mask\n", n_aff);
+            }
+        }
+    }
+#endif
     ggml_openvino_apply_config_overrides(
         cfg.compile_config, ggml_openvino_getenv_str(gpu ? "GGML_OPENVINO_GPU_CONFIG" : "GGML_OPENVINO_CPU_CONFIG"),
         gpu ? "GPU" : "CPU");
