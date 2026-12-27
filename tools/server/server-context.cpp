@@ -5806,6 +5806,7 @@ private:
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             size_t verified_drafts = 0;
+            size_t n_accepted = 0;
             bool stops_at_eog = false;
             bool clear_on_eog = false;
             // verify and try to accept the draft
@@ -5918,7 +5919,12 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_original_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, verified_drafts);
+                n_accepted = verified_drafts;
+                if (slot.spec_is_replay && n_accepted >= n_draft) {
+                    n_accepted--;
+                }
+
+                common_speculative_accept(spec.get(), slot.id, verified_drafts, n_accepted);
                 accepted.resize(effective_size);
 
                 slot.spec_draft = std::move(accepted);
@@ -5926,10 +5932,6 @@ private:
 
             const auto ids = std::move(slot.spec_draft);
 
-            size_t n_accepted = verified_drafts;
-            if (slot.spec_is_replay && n_accepted >= n_draft) {
-                n_accepted--;
-            }
             slot.spec_is_replay = false;
 
             slot.stats.update_gen_last();
