@@ -149,6 +149,9 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// overload for callers that replay target correction tokens so circuit-breaker accounting
+// receives the replay-adjusted draft acceptance count while drafter state still indexes the batch
+void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted, uint16_t n_accepted_draft);
 
 // Immutable MTP snapshot; also available with P06 enabled and cycle logging disabled.
 struct common_sampler;

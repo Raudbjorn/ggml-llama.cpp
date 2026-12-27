@@ -4942,12 +4942,18 @@ void common_speculative_draft(common_speculative * spec) {
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    common_speculative_accept(spec, seq_id, n_accepted, n_accepted);
+}
+
+void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, uint16_t n_accepted_draft) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
-        GGML_ASSERT(n_accepted == 0);
+        GGML_ASSERT(n_accepted == 0 && n_accepted_draft == 0);
         return;
     }
+
+    GGML_ASSERT(n_accepted_draft <= n_accepted);
 
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
@@ -4971,7 +4977,7 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
     if (spec->cb_config.window > 0 && common_speculative_type_is_neural(impl->type)) {
         auto & state = spec->sequence_states[seq_id];
-        if (state.cb.record_result(spec->cb_config, state.last_draft_len, n_accepted)) {
+        if (state.cb.record_result(spec->cb_config, state.last_draft_len, n_accepted_draft)) {
             SPC_INF("circuit breaker tripped for %s on seq %d (window=%d, min_acc=%.2f, cooldown=%d)\n",
                     common_speculative_type_to_str(impl->type).c_str(),
                     seq_id, spec->cb_config.window, (double) spec->cb_config.min_acc, spec->cb_config.cooldown);
