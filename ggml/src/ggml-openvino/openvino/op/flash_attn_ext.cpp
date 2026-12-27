@@ -5,20 +5,27 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <openvino/op/add.hpp>
 #include <openvino/op/broadcast.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/gather.hpp>
+#include <openvino/op/greater.hpp>
+#include <openvino/op/greater_eq.hpp>
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
+#include <openvino/op/reduce_max.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scaled_dot_product_attention.hpp>
 #include <openvino/op/scatter_update.hpp>
+#include <openvino/op/select.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/softmax.hpp>
+#include <openvino/op/squeeze.hpp>
 #include <openvino/op/tanh.hpp>
 #include <openvino/op/tile.hpp>
 #include <openvino/op/transpose.hpp>
@@ -110,10 +117,13 @@ static ov::Output<ov::Node> reshape_flat_kv(const ov::Output<ov::Node> & kv_flat
 }
 
 OutputVector translate_flash_attn_ext(const NodeContext & context) {
-    num_inputs_check(context, 3, 5);
-    // Inputs are q, k, v, then the optional mask and sinks; supports_op rejects sinks without a mask
-    const bool has_mask = context.get_input_size() >= 4;
-    const bool has_sink = context.get_input_size() == 5;
+    num_inputs_check(context, 3, 6);
+    // Inputs are q, k, v, optional mask, optional sinks (f32), optional kv_rows (i32).
+    // ggml-decoder skips null srcs, so kv_rows is always the last input when its type is i32.
+    const size_t n_in = context.get_input_size();
+    const bool has_kv_rows = n_in >= 5 && context.get_input(n_in - 1).get_element_type() == ov::element::i32;
+    const bool has_mask = n_in >= 4;
+    const bool has_sink = has_kv_rows ? (n_in == 6) : (n_in == 5);
 
     auto q_f32 = context.get_input(0);
     auto k = context.get_input(1);
@@ -142,16 +152,60 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     const float logit_softcap = params[2];
 
     auto q = std::make_shared<ov::op::v0::Convert>(q_f32, ov::element::f16);
+    if (k.get_element_type() != ov::element::f16) {
+        k = std::make_shared<ov::op::v0::Convert>(k, ov::element::f16);
+    }
+    if (v.get_element_type() != ov::element::f16) {
+        v = std::make_shared<ov::op::v0::Convert>(v, ov::element::f16);
+    }
     auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{}, std::vector<float>{scale});
 
     ov::Output<ov::Node> res;
 
     ov::Output<ov::Node> mask;
+    ov::Output<ov::Node> row_valid_scale;
     if (has_mask) {
         mask = get_kq_mask_input(context, 3);
         if (mask.get_element_type() != ov::element::f16) {
             mask = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
         }
+    }
+
+    if (has_kv_rows) {
+        // kv_rows has OV shape [1, 1, B, n_sel] (i32), where -1 marks padded/unused entries.
+        // K/V have OV shape [1, n_heads_kv, n_kv_total, head_size].
+        auto kv_rows = context.get_input(n_in - 1);
+        auto zero_i32 = ov::op::v0::Constant::create(ov::element::i32, {}, {int32_t(0)});
+        auto kv_rows_valid = std::make_shared<ov::op::v1::GreaterEqual>(kv_rows, zero_i32);
+        auto kv_rows_safe  = std::make_shared<ov::op::v1::Maximum>(kv_rows, zero_i32);
+        auto kv_rows_2d = std::make_shared<ov::op::v1::Reshape>(
+            kv_rows_safe,
+            get_dimensions(kv_rows.get_node_shared_ptr(), {2, 3}),
+            false);
+
+        auto gather_axis = ov::op::v0::Constant::create(ov::element::i64, {}, {2});
+        auto sq_axis     = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto perm_bhnd   = ov::op::v0::Constant::create(ov::element::i64, {4}, {1, 0, 2, 3});
+
+        auto k_g = std::make_shared<ov::op::v8::Gather>(k, kv_rows_2d, gather_axis);
+        k = std::make_shared<ov::op::v1::Transpose>(std::make_shared<ov::op::v0::Squeeze>(k_g, sq_axis), perm_bhnd);
+        auto v_g = std::make_shared<ov::op::v8::Gather>(v, kv_rows_2d, gather_axis);
+        v = std::make_shared<ov::op::v1::Transpose>(std::make_shared<ov::op::v0::Squeeze>(v_g, sq_axis), perm_bhnd);
+
+        // Ensure negative kv_rows entries are masked to -inf and zero out completely-masked query rows.
+        auto one_i64 = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto b_dim   = get_dimensions(kv_rows.get_node_shared_ptr(), {2});
+        auto sel_dim = get_dimensions(kv_rows.get_node_shared_ptr(), {3});
+        auto valid_4d_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{b_dim, one_i64, one_i64, sel_dim}, 0);
+        auto kv_valid_4d = std::make_shared<ov::op::v1::Reshape>(kv_rows_valid, valid_4d_shape, false);
+        auto ninf_f16 = ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-std::numeric_limits<float>::infinity())});
+        mask = std::make_shared<ov::op::v1::Select>(kv_valid_4d, mask, ninf_f16);
+
+        auto row_max = std::make_shared<ov::op::v1::ReduceMax>(
+            mask, ov::op::v0::Constant::create(ov::element::i64, {1}, {3}), true);
+        auto row_has_valid = std::make_shared<ov::op::v1::Greater>(
+            row_max, ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-65000.0f)}));
+        row_valid_scale = std::make_shared<ov::op::v0::Convert>(row_has_valid, ov::element::f16);
     }
 
     ov::Output<ov::Node> sink;
@@ -248,9 +302,12 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         // Reshape back to [B, num_heads, S_q, head_size] (combine num_heads_kv * factor).
         auto out_4d_shape =
             ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, num_heads, -1, head_size});
-        auto out_4d = std::make_shared<ov::op::v1::Reshape>(attn, out_4d_shape, true);
+        ov::Output<ov::Node> out_4d = std::make_shared<ov::op::v1::Reshape>(attn, out_4d_shape, true);
+        if (has_kv_rows) {
+            out_4d = std::make_shared<ov::op::v1::Multiply>(out_4d, row_valid_scale);
+        }
 
-        // The standard SDPA path's downstream is Transpose(0,2,1,3) → Convert(f32).
+        // The standard SDPA path's downstream is Transpose(0,2,1,3) -> Convert(f32).
         // Replicate it here so callers see the same output layout/dtype.
         res = std::make_shared<ov::op::v1::Transpose>(
             out_4d, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
@@ -374,27 +431,27 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
     // With n_seq_active read from the mask shape, the GPU plugin knows Q's head size and uses its fused SDPA kernel.
     // That kernel works on blocks of keys: a block fully masked with -inf for a row gives exp(-inf - -inf) = NaN,
     // which spreads to the row's result, so mask with a large finite value instead
-    if (has_mask && ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
+    if (has_mask && (has_kv_rows || (ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()))) {
         mask = std::make_shared<ov::op::v1::Maximum>(
             mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
     }
 
     constexpr auto causal = false;
+    ov::Output<ov::Node> sdpa;
     if (has_mask && has_sink) {
-        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, sink, causal);
-        res = std::make_shared<ov::op::v1::Transpose>(
-            sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+        sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, sink, causal);
     } else if (has_mask) {
-        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, causal);
-        res = std::make_shared<ov::op::v1::Transpose>(
-            sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+        sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, mask, scale_node, causal);
     } else {
         // SDPA's fourth input is a mask; use a neutral mask to pass the requested scale as input five.
         auto neutral_mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
-        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, neutral_mask, scale_node, causal);
-        res = std::make_shared<ov::op::v1::Transpose>(
-            sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
+        sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, neutral_mask, scale_node, causal);
     }
+    if (has_kv_rows) {
+        sdpa = std::make_shared<ov::op::v1::Multiply>(sdpa, row_valid_scale);
+    }
+    res = std::make_shared<ov::op::v1::Transpose>(
+        sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
     res = std::make_shared<ov::op::v0::Convert>(res, ov::element::f32);
     return rename_outputs_with_suffix({res}, context.get_name());
 }

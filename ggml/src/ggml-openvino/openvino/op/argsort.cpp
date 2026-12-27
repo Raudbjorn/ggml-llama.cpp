@@ -5,13 +5,27 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <limits>
 #include <openvino/frontend/exception.hpp>
 #include <openvino/op/add.hpp>
+#include <openvino/op/broadcast.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
+#include <openvino/op/convert.hpp>
+#include <openvino/op/gather.hpp>
 #include <openvino/op/gather_elements.hpp>
+#include <openvino/op/greater.hpp>
+#include <openvino/op/greater_eq.hpp>
+#include <openvino/op/less.hpp>
+#include <openvino/op/logical_and.hpp>
+#include <openvino/op/maximum.hpp>
+#include <openvino/op/minimum.hpp>
 #include <openvino/op/reshape.hpp>
+#include <openvino/op/scatter_elements_update.hpp>
+#include <openvino/op/select.hpp>
+#include <openvino/op/slice.hpp>
 #include <openvino/op/squeeze.hpp>
+#include <openvino/op/tile.hpp>
 #include <openvino/op/topk.hpp>
 
 namespace ov {
@@ -95,6 +109,149 @@ OutputVector translate_top_k(const NodeContext & context) {
         input, ov::op::v0::Constant::create(ov::element::i32, {}, {k}), -1,
         ov::op::v11::TopK::Mode::MAX, ov::op::v11::TopK::SortType::NONE, ov::element::i32, false);
     return rename_outputs_with_suffix({topk->output(1)}, context.get_name());
+}
+
+OutputVector translate_top_k_mask(const NodeContext & context) {
+    num_inputs_check(context, 2, 5);
+    const int op_case    = context.get_op_case();
+    const bool has_score  = (op_case & 1) != 0;
+    const bool has_blocks = (op_case & 2) != 0;
+    const bool has_extra  = (op_case & 4) != 0;
+
+    auto mask  = process_view_input_new(context, 0);
+    auto top_k = process_view_input_new(context, 1);
+
+    size_t next_idx = 2;
+    ov::Output<ov::Node> score;
+    ov::Output<ov::Node> blocks;
+    ov::Output<ov::Node> extra;
+    if (has_score)  { score  = process_view_input_new(context, next_idx++); }
+    if (has_blocks) { blocks = process_view_input_new(context, next_idx++); }
+    if (has_extra)  { extra  = process_view_input_new(context, next_idx++); }
+
+    const auto mask_et = mask.get_element_type();
+    const auto mask_shape = mask.get_partial_shape();
+    const auto topk_shape = top_k.get_partial_shape();
+    FRONT_END_OP_CONVERSION_CHECK(mask_shape.rank().is_static() && mask_shape.rank().get_length() == 4 &&
+                                  topk_shape.rank().is_static() && topk_shape.rank().get_length() == 4,
+                                  "TOP_K_MASK expects rank-4 tensors");
+
+    const auto n_kv_dim = get_dimensions(mask.get_node_shared_ptr(), {3}); // [1] i64
+    const auto out_dims_012 = get_dimensions(top_k.get_node_shared_ptr(), {0, 1, 2}); // [3] i64
+    const auto out_shape = std::make_shared<ov::op::v0::Concat>(OutputVector{out_dims_012, n_kv_dim}, 0);
+
+    // Tile mask along dims 0, 1, 2 to match top_k when mask is broadcast/repeated.
+    ov::Output<ov::Node> mask_bcast = mask;
+    if (mask_shape[0] != topk_shape[0] || mask_shape[1] != topk_shape[1] || mask_shape[2] != topk_shape[2]) {
+        const auto m0 = mask_shape[0].is_static() ? mask_shape[0].get_length() : -1;
+        const auto m1 = mask_shape[1].is_static() ? mask_shape[1].get_length() : -1;
+        const auto m2 = mask_shape[2].is_static() ? mask_shape[2].get_length() : -1;
+        const auto t0 = topk_shape[0].is_static() ? topk_shape[0].get_length() : -1;
+        const auto t1 = topk_shape[1].is_static() ? topk_shape[1].get_length() : -1;
+        const auto t2 = topk_shape[2].is_static() ? topk_shape[2].get_length() : -1;
+        if (m0 > 0 && m1 > 0 && m2 > 0 && t0 > 0 && t1 > 0 && t2 > 0) {
+            auto repeats = ov::op::v0::Constant::create(ov::element::i64, {4},
+                                                        std::vector<int64_t>{t0 / m0, t1 / m1, t2 / m2, 1});
+            mask_bcast = std::make_shared<ov::op::v0::Tile>(mask, repeats);
+        } else {
+            mask_bcast = std::make_shared<ov::op::v3::Broadcast>(mask, out_shape);
+        }
+    }
+
+    auto zero_i32 = ov::op::v0::Constant::create(ov::element::i32, {}, {int32_t(0)});
+    auto one_i32  = ov::op::v0::Constant::create(ov::element::i32, {}, {int32_t(1)});
+    auto neg1_i32 = ov::op::v0::Constant::create(ov::element::i32, {}, {int32_t(-1)});
+
+    // Determine n_pick (valid range for top_k indices).
+    ov::Output<ov::Node> n_pick_i64;
+    if (has_blocks) {
+        n_pick_i64 = get_dimensions(blocks.get_node_shared_ptr(), {2});
+    } else if (has_score) {
+        n_pick_i64 = get_dimensions(score.get_node_shared_ptr(), {3});
+    } else {
+        n_pick_i64 = n_kv_dim;
+    }
+    auto n_pick_i32 = std::make_shared<ov::op::v0::Convert>(
+        std::make_shared<ov::op::v0::Squeeze>(n_pick_i64, ov::op::v0::Constant::create(ov::element::i64, {1}, {0})),
+        ov::element::i32);
+    auto n_pick_max = std::make_shared<ov::op::v1::Maximum>(
+        std::make_shared<ov::op::v1::Add>(n_pick_i32, neg1_i32), zero_i32);
+
+    ov::Output<ov::Node> p_valid = std::make_shared<ov::op::v1::LogicalAnd>(
+        std::make_shared<ov::op::v1::GreaterEqual>(top_k, zero_i32),
+        std::make_shared<ov::op::v1::Less>(top_k, n_pick_i32));
+    ov::Output<ov::Node> p_safe = std::make_shared<ov::op::v1::Minimum>(
+        std::make_shared<ov::op::v1::Maximum>(top_k, zero_i32), n_pick_max);
+
+    if (has_score) {
+        auto gathered_score = std::make_shared<ov::op::v6::GatherElements>(score, p_safe, 3);
+        auto ninf_f32 = ov::op::v0::Constant::create(ov::element::f32, {}, {-std::numeric_limits<float>::infinity()});
+        auto score_ok = std::make_shared<ov::op::v1::Greater>(gathered_score, ninf_f32);
+        p_valid = std::make_shared<ov::op::v1::LogicalAnd>(p_valid, score_ok);
+    }
+
+    ov::Output<ov::Node> cols;
+    if (has_blocks) {
+        // blocks has OV shape [1, 1, n_pick, n_blk] -> reshape to [n_pick, n_blk]
+        auto blocks_2d = std::make_shared<ov::op::v1::Reshape>(
+            blocks, ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{-1, blocks.get_partial_shape()[3].get_length()}),
+            false);
+        // Gather(blocks_2d, p_safe, axis=0) -> [ne3, ne2, ne1, n_top, n_blk]
+        auto gathered_blks = std::make_shared<ov::op::v8::Gather>(
+            blocks_2d, p_safe, ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+        // Mask out blocks whose pick p was invalid by mapping them to -1.
+        auto p_valid_5d = std::make_shared<ov::op::v1::Reshape>(
+            p_valid,
+            std::make_shared<ov::op::v0::Concat>(OutputVector{
+                get_dimensions(top_k.get_node_shared_ptr(), {0, 1, 2, 3}),
+                ov::op::v0::Constant::create(ov::element::i64, {1}, {1})}, 0),
+            false);
+        auto masked_blks = std::make_shared<ov::op::v1::Select>(p_valid_5d, gathered_blks, neg1_i32);
+        auto flat_shape = std::make_shared<ov::op::v0::Concat>(OutputVector{
+            out_dims_012, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1})}, 0);
+        cols = std::make_shared<ov::op::v1::Reshape>(masked_blks, flat_shape, false);
+    } else {
+        cols = std::make_shared<ov::op::v1::Select>(p_valid, top_k, neg1_i32);
+    }
+
+    if (has_extra) {
+        cols = std::make_shared<ov::op::v0::Concat>(OutputVector{cols, extra}, 3);
+    }
+
+    // Build output initialized to -INFINITY with 1 extra sentinel column at index n_kv for out-of-range indices.
+    auto n_kv_i32 = std::make_shared<ov::op::v0::Convert>(
+        std::make_shared<ov::op::v0::Squeeze>(n_kv_dim, ov::op::v0::Constant::create(ov::element::i64, {1}, {0})),
+        ov::element::i32);
+    auto n_kv_max = std::make_shared<ov::op::v1::Maximum>(
+        std::make_shared<ov::op::v1::Add>(n_kv_i32, neg1_i32), zero_i32);
+    auto col_valid = std::make_shared<ov::op::v1::LogicalAnd>(
+        std::make_shared<ov::op::v1::GreaterEqual>(cols, zero_i32),
+        std::make_shared<ov::op::v1::Less>(cols, n_kv_i32));
+    auto col_gather = std::make_shared<ov::op::v1::Minimum>(
+        std::make_shared<ov::op::v1::Maximum>(cols, zero_i32), n_kv_max);
+    auto col_scatter = std::make_shared<ov::op::v1::Select>(col_valid, cols, n_kv_i32);
+
+    auto ninf_val = (mask_et == ov::element::f16)
+        ? ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-std::numeric_limits<float>::infinity())})
+        : ov::op::v0::Constant::create(ov::element::f32, {}, {-std::numeric_limits<float>::infinity()});
+
+    auto mask_vals = std::make_shared<ov::op::v6::GatherElements>(mask_bcast, col_gather, 3);
+    auto updates   = std::make_shared<ov::op::v1::Select>(col_valid, mask_vals, ninf_val);
+
+    auto one_i64 = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    auto n_kv_plus1 = std::make_shared<ov::op::v1::Add>(n_kv_dim, one_i64);
+    auto padded_shape = std::make_shared<ov::op::v0::Concat>(OutputVector{out_dims_012, n_kv_plus1}, 0);
+    auto dst_padded = std::make_shared<ov::op::v3::Broadcast>(ninf_val, padded_shape);
+
+    auto scattered = std::make_shared<ov::op::v12::ScatterElementsUpdate>(
+        dst_padded, col_scatter, updates, ov::op::v0::Constant::create(ov::element::i64, {}, {3}));
+
+    auto start_c = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto step_c  = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    auto axis_c  = ov::op::v0::Constant::create(ov::element::i64, {1}, {3});
+    auto res = std::make_shared<ov::op::v8::Slice>(scattered, start_c, n_kv_dim, step_c, axis_c);
+
+    return rename_outputs_with_suffix({res}, context.get_name());
 }
 
 }  // namespace op

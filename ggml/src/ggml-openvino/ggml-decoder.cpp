@@ -1103,6 +1103,12 @@ int GgmlOvDecoder::compute_op_case(const ggml_tensor * node) const {
         }
         break;
     }
+    case GGML_OP_TOP_K_MASK: {
+        op_case = (node->src[2] != nullptr ? 1 : 0) |
+                  (node->src[3] != nullptr ? 2 : 0) |
+                  (node->src[4] != nullptr ? 4 : 0);
+        break;
+    }
     default:
         break;
     }
@@ -3691,6 +3697,7 @@ void GgmlOvDecoder::compute_node_dynamic_dims() {
             break;
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_SOLVE_TRI:
+        case GGML_OP_TOP_K_MASK:
             m_node_dynamic_dims[node] = m_node_dynamic_dims[node->src[1]];
             break;
         case GGML_OP_CPY:
