@@ -132,8 +132,10 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
                         const int32_t nb32,
                         const int64_t nb33,
                         const fattn_bias_indexed bias,
+                        const fattn_kv_rows kv_rows,
                         const float sparse_v_threshold) {
     GGML_UNUSED(bias);
+    GGML_UNUSED(kv_rows);
 
 #ifdef SYCL_FLASH_ATTN
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();

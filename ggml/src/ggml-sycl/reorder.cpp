@@ -263,6 +263,140 @@ static bool reorder_qw_q4_k(uint8_t * data_device, size_t size, size_t offset, d
         }, stream);
 }
 
+static inline void q4k_unpack_scale_min_reorder(int j, const uint8_t * scales, uint8_t & sc, uint8_t & mn) {
+    if (j < 4) {
+        sc = scales[j] & 63;
+        mn = scales[j + 4] & 63;
+    } else {
+        sc = (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4);
+        mn = (scales[j + 4] >> 4)  | ((scales[j]     >> 6) << 4);
+    }
+}
+
+// Detect whether every block_q4_K in a 2D tensor has uniform scale and min across all 8 sub-blocks
+// (group-256 Q4_K). If so, repack in place into [u4: nblocks*128][sc_f16: nblocks*2][mn_f16: nblocks*2]
+// (132 B/block <= 144 B/block, zero extra VRAM) for zero-unpack oneDNN u4 GEMM and compact ESIMD decode.
+static bool reorder_qw_q4_k_g256_u4(const ggml_tensor * src0, dpct::queue_ptr stream) {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_Q4K_G256_U4", 1) != 0;
+    if (!enabled || !src0 || src0->type != GGML_TYPE_Q4_K ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0) ||
+        (src0->ne[0] % QK_K) != 0 || ((uintptr_t) src0->data % 16) != 0) {
+        return false;
+    }
+    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024) {
+        return false;
+    }
+
+    const size_t  size    = ggml_nbytes(src0);
+    const int64_t nblocks = (int64_t) (size / sizeof(block_q4_K));
+    if (nblocks <= 0 || size != (size_t) nblocks * sizeof(block_q4_K)) {
+        return false;
+    }
+
+    uint8_t *          data_device = static_cast<uint8_t *>(src0->data);
+    const block_q4_K * src_blk     = reinterpret_cast<const block_q4_K *>(data_device);
+
+    sycl_reorder_temp_buffer flag_tmp(stream, sizeof(uint32_t));
+    if (!flag_tmp) {
+        return false;
+    }
+    uint32_t * flag_dev = static_cast<uint32_t *>(flag_tmp.ptr);
+    stream->memset(flag_dev, 0, sizeof(uint32_t));
+    stream->parallel_for(sycl::range<1>((size_t) nblocks), [=](sycl::id<1> idx) {
+        const block_q4_K & b = src_blk[idx[0]];
+        uint8_t sc0, mn0;
+        q4k_unpack_scale_min_reorder(0, b.scales, sc0, mn0);
+        bool ok = true;
+        #pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            uint8_t sc, mn;
+            q4k_unpack_scale_min_reorder(j, b.scales, sc, mn);
+            if (sc != sc0 || mn != mn0) {
+                ok = false;
+            }
+        }
+        const float fs = (float) b.dm.x() * (float) sc0;
+        const float fm = (float) b.dm.y() * (float) mn0;
+        if (!ok || !sycl::isfinite(fs) || !sycl::isfinite(fm)) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>(*flag_dev).store(1u);
+        }
+    });
+    uint32_t non_uniform = 1;
+    stream->memcpy(&non_uniform, flag_dev, sizeof(uint32_t)).wait();
+    if (non_uniform != 0) {
+        return false;
+    }
+
+    const size_t tail_bytes = (size_t) nblocks * 2 * sizeof(float);
+    sycl_reorder_temp_buffer tail_tmp(stream, tail_bytes);
+    if (!tail_tmp) {
+        return false;
+    }
+    float * sc_tail = static_cast<float *>(tail_tmp.ptr);
+    float * mn_tail = sc_tail + nblocks;
+
+    const size_t  max_chunk_bytes = 32u << 20;
+    const int64_t chunk_blocks    = std::max<int64_t>(1, std::min<int64_t>(nblocks, (int64_t) (max_chunk_bytes / sizeof(block_q4_K))));
+    sycl_reorder_temp_buffer tmp(stream, (size_t) chunk_blocks * sizeof(block_q4_K));
+    if (!tmp) {
+        return false;
+    }
+    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
+
+    sycl::event ev = stream->parallel_for(sycl::range<1>((size_t) nblocks), [=](sycl::id<1> idx) {
+        const size_t       ib = idx[0];
+        const block_q4_K & b  = src_blk[ib];
+        uint8_t sc0, mn0;
+        q4k_unpack_scale_min_reorder(0, b.scales, sc0, mn0);
+        sc_tail[ib] = (float) b.dm.x() * (float) sc0;
+        mn_tail[ib] = (float) b.dm.y() * (float) mn0;
+    });
+    if (!g_ggml_sycl_use_async_mem_op) {
+        ev.wait_and_throw();
+    }
+
+    for (int64_t b0 = 0; b0 < nblocks; b0 += chunk_blocks) {
+        const int64_t n_chunk = std::min(chunk_blocks, nblocks - b0);
+        ev = stream->memcpy(tmp_buf, data_device + (size_t) b0 * sizeof(block_q4_K),
+                            (size_t) n_chunk * sizeof(block_q4_K));
+        if (!g_ggml_sycl_use_async_mem_op) {
+            ev.wait();
+        }
+        const block_q4_K * chunk_blk = reinterpret_cast<const block_q4_K *>(tmp_buf);
+        uint32_t *         dst_u4_32 = reinterpret_cast<uint32_t *>(data_device + (size_t) b0 * (QK_K / 2));
+        ev = stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_chunk * 16), sycl::range<1>(16)),
+            [=](sycl::nd_item<1> it) {
+                const size_t    blk  = it.get_group(0);
+                const int       tid  = (int) it.get_local_id(0);
+                const int       pair = tid >> 2;
+                const int       lane = tid & 3;
+                const uint8_t * qs   = chunk_blk[blk].qs + pair * 32 + lane * 8;
+                uint32_t lo = 0;
+                uint32_t hi = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t v = qs[i];
+                    lo |= (v & 0xFu) << (4 * i);
+                    hi |= (v >> 4)   << (4 * i);
+                }
+                uint32_t * out = dst_u4_32 + blk * 32 + pair * 8;
+                out[lane]     = lo;
+                out[lane + 4] = hi;
+            });
+        if (!g_ggml_sycl_use_async_mem_op) {
+            ev.wait_and_throw();
+        }
+    }
+
+    ev = stream->memcpy(data_device + (size_t) nblocks * (QK_K / 2), tail_tmp.ptr, tail_bytes);
+    if (!g_ggml_sycl_use_async_mem_op) {
+        ev.wait();
+    }
+    return true;
+}
+
 static bool reorder_qw_q8_0_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     return reorder_qw_moe_chunked<block_q8_0>(__func__, data_device, expert_bytes, n_expert,
         [](const block_q8_0 & x, uint8_t * base, int ib, int blocks_per_expert) {
@@ -580,7 +714,7 @@ void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, 
         return;
     }
 
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.q4k_g256_u4) {
         return;  // Skip permutations and already reordered tensors
     }
 
@@ -603,13 +737,75 @@ void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, 
     }
 
     try {
+        if (src0->type == GGML_TYPE_Q4_K && reorder_qw_q4_k_g256_u4(src0, ctx->stream())) {
+            extra->optimized_feature.q4k_g256_u4 = true;
+            return;
+        }
         if (reorder_qw(src0, ctx->stream())) {
             extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
         }
     } catch (...) {
         extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.q4k_g256_u4       = false;
         extra->optimized_feature.reorder_corrupted = true;
         GGML_LOG_ERROR("%s: in-place reorder failed for tensor '%s'; invalidating weights until reloaded\n",
+                       __func__, src0->name);
+        throw;
+    }
+}
+
+void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_PREFILL_REORDER", 1) != 0;
+    if (!enabled || !ctx || ctx->graph_recording || !g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder || !src0) {
+        return;
+    }
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra && extra->optimized_feature.reorder_corrupted) {
+        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+    }
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.q4k_g256_u4) {
+        return;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0)) {
+        return;
+    }
+    // Skip huge vocab/lm_head matrices (>256M elements) to avoid peak reorder scratch on 16 GiB GPUs.
+    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024) {
+        return;
+    }
+    if (src0->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(src0)) {
+        return;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+            break;
+        default:
+            return;
+    }
+    try {
+        if (src0->type == GGML_TYPE_Q4_K && reorder_qw_q4_k_g256_u4(src0, ctx->stream())) {
+            extra->optimized_feature.q4k_g256_u4 = true;
+            return;
+        }
+        if (reorder_qw(src0, ctx->stream())) {
+            extra->optimized_feature.reorder = true;
+        }
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.q4k_g256_u4       = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place prefill reorder failed for tensor '%s'; invalidating weights until reloaded\n",
                        __func__, src0->name);
         throw;
     }

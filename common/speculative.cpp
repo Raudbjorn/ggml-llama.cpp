@@ -215,7 +215,90 @@ struct common_speculative_sequence_state {
     int64_t request_id = -1;
     uint64_t proposal_id = 0;
     std::vector<std::vector<llama_token_data>> dists;
+    uint16_t last_draft_len = 0;
+    common_speculative_cb_state cb;
 };
+
+static bool common_speculative_type_is_neural(common_speculative_type type) {
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool common_speculative_type_is_dflash_family(common_speculative_type type) {
+    switch (type) {
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void common_speculative_cb_state::reset_sequence() {
+    history.clear();
+    head               = 0;
+    sum_drafted        = 0;
+    sum_accepted       = 0;
+    cooldown_remaining = 0;
+}
+
+bool common_speculative_cb_state::should_skip_and_tick(const common_speculative_cb_config & cfg) {
+    if (cfg.window <= 0) {
+        return false;
+    }
+    if (cooldown_remaining > 0) {
+        --cooldown_remaining;
+        ++n_skipped;
+        return true;
+    }
+    return false;
+}
+
+bool common_speculative_cb_state::record_result(const common_speculative_cb_config & cfg, uint16_t n_drafted, uint16_t n_accepted) {
+    if (cfg.window <= 0 || n_drafted == 0) {
+        return false;
+    }
+    const uint16_t acc = std::min(n_accepted, n_drafted);
+    if ((int32_t) history.size() < cfg.window) {
+        history.emplace_back(n_drafted, acc);
+        sum_drafted  += n_drafted;
+        sum_accepted += acc;
+    } else {
+        const auto prev = history[head];
+        sum_drafted  -= prev.first;
+        sum_accepted -= prev.second;
+        history[head] = { n_drafted, acc };
+        sum_drafted  += n_drafted;
+        sum_accepted += acc;
+        head = (head + 1) % (size_t) cfg.window;
+    }
+    if ((int32_t) history.size() == cfg.window && sum_drafted > 0) {
+        const float rate = (float) sum_accepted / (float) sum_drafted;
+        if (rate < cfg.min_acc) {
+            cooldown_remaining = std::max(0, cfg.cooldown);
+            history.clear();
+            head         = 0;
+            sum_drafted  = 0;
+            sum_accepted = 0;
+            ++n_trips;
+            return true;
+        }
+    }
+    return false;
+}
 
 // state of an implementation of speculative decoding
 //
@@ -3836,6 +3919,8 @@ struct common_speculative {
     // which implementaion was used for a given seq_id
     std::vector<common_speculative_impl *> impl_last;
 
+    common_speculative_cb_config cb_config;
+
     std::vector<double> synth_probs;
     std::unique_ptr<common_speculative_cycle_recorder> cycles;
 };
@@ -4554,6 +4639,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .ctx_dft     = */ params.draft.ctx_dft,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .cb_config   = */ common_speculative_cb_config {
+            /* .window   = */ params.draft.cb_window,
+            /* .min_acc  = */ params.draft.cb_min_acc,
+            /* .cooldown = */ params.draft.cb_cooldown,
+        },
         /* .synth_probs = */ {},
         /* .cycles      = */ {},
     });
@@ -4637,6 +4727,11 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         return;
     }
     if (spec->cycles) { spec->cycles->cancel(seq_id); }
+    if (seq_id >= 0 && (size_t) seq_id < spec->sequence_states.size()) {
+        spec->sequence_states[seq_id].last_draft_len = 0;
+        spec->sequence_states[seq_id].cb.reset_sequence();
+        spec->impl_last[seq_id] = nullptr;
+    }
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
@@ -4668,6 +4763,23 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     for (auto & impl : spec->impls) {
+        if (spec->cb_config.window > 0 && common_speculative_type_is_dflash_family(impl->type) && batch.size() > 0) {
+            bool any_seq      = false;
+            bool all_cooldown = true;
+            for (int32_t k = 0; k < batch.size(); ++k) {
+                const llama_seq_id seq_id = batch.tokens[k].seq_id;
+                if (seq_id >= 0 && (size_t) seq_id < spec->sequence_states.size()) {
+                    any_seq = true;
+                    if (spec->sequence_states[seq_id].cb.cooldown_remaining <= 0) {
+                        all_cooldown = false;
+                        break;
+                    }
+                }
+            }
+            if (any_seq && all_cooldown) {
+                continue;
+            }
+        }
         result = result && impl->process(batch);
     }
 
@@ -4692,6 +4804,8 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting) {
                 state.proposal_id = 0;
                 state.dists.clear();
+                state.last_draft_len = 0;
+                spec->impl_last[seq] = nullptr;
                 if (dp.result_q) { dp.result_q->clear(); }
                 n_drafting++;
             }
@@ -4703,6 +4817,28 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
+        std::vector<llama_seq_id> cb_masked;
+        if (spec->cb_config.window > 0 && common_speculative_type_is_neural(impl->type)) {
+            int n_active = 0;
+            for (llama_seq_id seq = 0; seq < (llama_seq_id) dparams.size(); ++seq) {
+                if (!dparams[seq].drafting) {
+                    continue;
+                }
+                if (spec->sequence_states[seq].cb.should_skip_and_tick(spec->cb_config)) {
+                    dparams[seq].drafting = false;
+                    cb_masked.push_back(seq);
+                } else {
+                    n_active++;
+                }
+            }
+            if (n_active == 0) {
+                for (llama_seq_id seq : cb_masked) {
+                    dparams[seq].drafting = true;
+                }
+                continue;
+            }
+        }
+
         std::vector<common_speculative_cycle_participant> participants;
         if (impl->cycles) {
             for (llama_seq_id seq = 0; seq < (llama_seq_id) dparams.size(); ++seq) {
@@ -4762,6 +4898,7 @@ void common_speculative_draft(common_speculative * spec) {
 
                     // remember which implementation was used
                     spec->impl_last[seq_id] = impl.get();
+                    spec->sequence_states[seq_id].last_draft_len = (uint16_t) result.size();
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
@@ -4771,6 +4908,11 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting) {
                 n_drafting++;
             }
+        }
+
+        for (llama_seq_id seq : cb_masked) {
+            dparams[seq].drafting = true;
+            n_drafting++;
         }
 
         for (const auto & participant : participants) {
@@ -4825,6 +4967,16 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
 
         impl->accept(seq_id, n_accepted, false);
         impl->n_call_accept++;
+    }
+
+    if (spec->cb_config.window > 0 && common_speculative_type_is_neural(impl->type)) {
+        auto & state = spec->sequence_states[seq_id];
+        if (state.cb.record_result(spec->cb_config, state.last_draft_len, n_accepted)) {
+            SPC_INF("circuit breaker tripped for %s on seq %d (window=%d, min_acc=%.2f, cooldown=%d)\n",
+                    common_speculative_type_to_str(impl->type).c_str(),
+                    seq_id, spec->cb_config.window, (double) spec->cb_config.min_acc, spec->cb_config.cooldown);
+        }
+        state.last_draft_len = 0;
     }
 
     // accept with the rest of the implementations, using is_other == true
@@ -4903,6 +5055,19 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_stats.c_str(),
                 str_perf.c_str());
+    }
+
+    if (spec->cb_config.window > 0) {
+        size_t total_trips   = 0;
+        size_t total_skipped = 0;
+        for (const auto & state : spec->sequence_states) {
+            total_trips   += state.cb.n_trips;
+            total_skipped += state.cb.n_skipped;
+        }
+        SPC_TRC("statistics %16s: window = %d, min_acc = %.2f, cooldown = %d, #trips = %zu, #skipped = %zu\n",
+                "circuit-breaker",
+                spec->cb_config.window, (double) spec->cb_config.min_acc, spec->cb_config.cooldown,
+                total_trips, total_skipped);
     }
 }
 

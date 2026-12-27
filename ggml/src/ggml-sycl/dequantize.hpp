@@ -1963,33 +1963,34 @@ static void dequantize_block_mxfp4_reorder_wide(const void * __restrict__ vx, ds
 
 
 template <typename dst_t>
-static void dequantize_block_nvfp4(
+static void dequantize_block_nvfp4_wide(
         const void * __restrict__ vx,
         dst_t * __restrict__ yy,
-        const int64_t ne) {
-    auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int64_t i        = item_ct1.get_group(2);
-    const int     tid      = item_ct1.get_local_id(2);
-
-    const int64_t base = i * QK_NVFP4;
-    if (base >= ne) {
+        const int64_t ne,
+        const sycl::id<1> idx) {
+    const int64_t i   = (int64_t) idx[0];
+    const int64_t ib  = i >> 3;           // 8 items per 64-element block
+    const int     sub = (int) ((i >> 1) & 3);
+    const int     iq  = (int) ((i & 1) * 4);
+    const int64_t y0  = ib * QK_NVFP4 + sub * QK_NVFP4_SUB + iq;
+    if (y0 >= ne) {
         return;
     }
 
-    const block_nvfp4 * x = (const block_nvfp4 *) vx;
-    const block_nvfp4 & xb = x[i];
+    const block_nvfp4 & xb = static_cast<const block_nvfp4 *>(vx)[ib];
+    const float         d  = ggml_sycl_ue4m3_to_fp32(xb.d[sub]);
+    const uint8_t *     qs = xb.qs + sub * (QK_NVFP4_SUB / 2) + iq;
 
-    const int sub = tid / (QK_NVFP4_SUB / 2);
-    const int j = tid % (QK_NVFP4_SUB / 2);
+    sycl::vec<dst_t, 4> lo, hi;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t q = qs[j];
+        lo[j] = d * kvalues_mxfp4[q & 0x0F];
+        hi[j] = d * kvalues_mxfp4[q >> 4];
+    }
 
-    const float d = ggml_sycl_ue4m3_to_fp32(xb.d[sub]);
-    const uint8_t q = xb.qs[sub * (QK_NVFP4_SUB / 2) + j];
-
-    const int64_t y0 = base + sub * QK_NVFP4_SUB + j;
-    const int64_t y1 = y0 + QK_NVFP4_SUB / 2;
-
-    yy[y0] = ggml_sycl_cast<dst_t>(d * kvalues_mxfp4[q & 0x0F]);
-    yy[y1] = ggml_sycl_cast<dst_t>(d * kvalues_mxfp4[q >> 4]);
+    *reinterpret_cast<sycl::vec<dst_t, 4> *>(yy + y0)                    = lo;
+    *reinterpret_cast<sycl::vec<dst_t, 4> *>(yy + y0 + QK_NVFP4_SUB / 2) = hi;
 }
 
 

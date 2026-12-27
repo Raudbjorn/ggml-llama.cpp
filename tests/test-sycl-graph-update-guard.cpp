@@ -231,6 +231,8 @@ static bool run_shape_phase(
 
 static bool test_live_sycl_varying_shapes() {
     set_env_var("GGML_SYCL_ENABLE_GRAPH", "1");
+    set_env_var("GGML_SYCL_GRAPH_MIN_NODES", "1");
+    set_env_var("GGML_SYCL_GRAPH_RECORD_THRESHOLD", "2");
     ggml_backend_t backend = ggml_backend_sycl_init(0);
     if (!check(backend != nullptr, "ggml_backend_sycl_init(0)")) {
         return false;
@@ -243,6 +245,12 @@ static bool test_live_sycl_varying_shapes() {
     ok = ok && run_shape_phase(backend, 64,  1, 5, 2.0f);
     ok = ok && run_shape_phase(backend, 64,  8, 4, 0.75f);
     ok = ok && run_shape_phase(backend, 64,  1, 5, 2.0f);
+
+    // Exercise multi-shape LRU graph cache under alternating speculative verify widths (1 <-> 4 rows).
+    for (int round = 0; round < 3 && ok; ++round) {
+        ok = ok && run_shape_phase(backend, 64, 1, 3, 2.0f);
+        ok = ok && run_shape_phase(backend, 64, 4, 3, 2.0f);
+    }
 
     ggml_backend_free(backend);
     return ok;

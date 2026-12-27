@@ -42,6 +42,16 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
                                   dpct::queue_ptr stream);
 
+static constexpr int GGML_SYCL_PLAIN_ESIMD_BN = 16;
+
+template <typename block_q_t, int NW>
+bool ggml_sycl_plain_gemm_esimd_shape_ok(int M, int K, bool reordered);
+
+template <typename block_q_t, typename T, int NW>
+bool ggml_sycl_plain_gemm_esimd(const char * src0_dd, const T * packed, const float * scales, float * dst,
+                                int M, int N, int Npad, int K, bool reordered, ggml_sycl_pool & pool,
+                                dpct::queue_ptr stream);
+
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();
 

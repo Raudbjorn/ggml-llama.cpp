@@ -392,6 +392,10 @@ struct common_params_speculative_draft {
     bool    dflash_defer_injection = true;  // allow bounded replay instead of injecting every prefill chunk
     int32_t n_ctx                 = 0;     // draft context size
 
+    // rolling-acceptance circuit breaker for neural drafters (0 window = disabled)
+    int32_t cb_window             = 0;     // recent draft steps in rolling acceptance window
+    float   cb_min_acc            = 0.55f; // trip circuit breaker when rolling accepted/drafted < cb_min_acc
+    int32_t cb_cooldown           = 32;    // draft steps to skip neural drafter after tripping
 };
 
 struct common_params_speculative_ngram_mod {

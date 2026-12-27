@@ -74,4 +74,13 @@ bool ggml_sycl_dequantize_mul_mat_vec_sibling_reorder_esimd(
     enum ggml_type src0_type, const void * vx_a, float * dst_a, int nrows_a,
     const void * vx_b, float * dst_b, int nrows_b, const float * y, int ncols, dpct::queue_ptr stream);
 
+// ESIMD fused dense GLU and sibling mat-vec for persistent uniform group-256 Q4_K u4 weights.
+bool ggml_sycl_dequantize_mul_mat_vec_glu_q4k_g256_u4_esimd(
+    enum ggml_glu_op glu_op, const void * vx, const void * vgate, const float * y,
+    float * dst, int ncols, int nrows, dpct::queue_ptr stream);
+
+bool ggml_sycl_dequantize_mul_mat_vec_sibling_q4k_g256_u4_esimd(
+    const void * vx_a, float * dst_a, int nrows_a,
+    const void * vx_b, float * dst_b, int nrows_b, const float * y, int ncols, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_DMMV_HPP

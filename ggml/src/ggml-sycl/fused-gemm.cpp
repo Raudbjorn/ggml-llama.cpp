@@ -1126,9 +1126,173 @@ static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * 
     });
 }
 
+static int ggml_sycl_plain_esimd_min_n() {
+    static const int v = ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_MIN_N", 9);
+    return v;
+}
+
+static int ggml_sycl_plain_esimd_max_n() {
+    static const int v = ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_MAX_N", 32);
+    return std::min(v, GGML_SYCL_FG_MAX_N);
+}
+
+static bool ggml_sycl_plain_esimd_include_q4k() {
+    static const bool v = ggml_sycl_get_env("GGML_SYCL_PLAIN_ESIMD_Q4K", 0) != 0;
+    return v;
+}
+
+bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, int32_t src1_prec,
+                                     int64_t M, int64_t N, int64_t K, dpct::queue_ptr stream) {
+    const int min_n = ggml_sycl_plain_esimd_min_n();
+    const int max_n = ggml_sycl_plain_esimd_max_n();
+    if (min_n <= 0 || max_n < min_n || N < min_n || N > max_n) {
+        return false;
+    }
+    if (src0_type == GGML_TYPE_Q4_K && g_ggml_sycl_dnnl_q4k_u4 && !ggml_sycl_plain_esimd_include_q4k()) {
+        return false;
+    }
+    if (!ggml_sycl_grouped_gemm_esimd_enabled() ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, M)) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec),
+                                     src0_type, src0_reordered);
+    if (combo < 0) {
+        return false;
+    }
+    bool ok = false;
+    fg_visit_combo(combo, [&](auto s) {
+        using S = decltype(s);
+        if constexpr (fg_esimd_combo<S>()) {
+            fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+                using block_q_t = typename decltype(tag)::type;
+                if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+                    ok = ggml_sycl_plain_gemm_esimd_shape_ok<block_q_t, S::SG>(
+                        (int) M, (int) K, decltype(tag)::reordered);
+                }
+            });
+        }
+    });
+    return ok;
+}
+
+template <typename S>
+static void plain_esimd_pack_b(const float * y, typename S::tsb * packed, int N, int Npad, int K,
+                               float * scales, dpct::queue_ptr stream) {
+    if constexpr (std::is_same_v<typename S::tsb, fg_half>) {
+        stream->parallel_for(sycl::nd_range<1>((size_t) N * S::WG_SIZE, S::WG_SIZE), [=](sycl::nd_item<1> item) {
+            const size_t  row = item.get_group(0);
+            const float * src = y + row * (size_t) K;
+            float         amax = 0.0f;
+            for (size_t k = item.get_local_id(0); k < (size_t) K; k += S::WG_SIZE) {
+                amax = sycl::fmax(amax, sycl::fabs(src[k]));
+            }
+            amax = sycl::reduce_over_group(item.get_group(), amax, sycl::maximum<float>());
+            if (item.get_local_id(0) == 0) {
+                scales[row] = sycl::fmax(1.0f, amax / 65504.0f);
+            }
+        });
+    }
+    using E         = typename S::EB;
+    constexpr int V = S::VNNI;
+    const int     kqs = K / V;
+    stream->parallel_for(sycl::range<1>((size_t) Npad * (size_t) kqs), [=](sycl::id<1> id) {
+        const size_t    idx = id[0];
+        const int       kq  = (int) (idx / (size_t) Npad);
+        const int       n   = (int) (idx - (size_t) kq * (size_t) Npad);
+        typename S::tsb vals[V] = {};
+        if (n < N) {
+            const float * src   = y + (size_t) n * (size_t) K + (size_t) (V * kq);
+            const float   scale = scales ? scales[n] : 1.0f;
+#pragma unroll
+            for (int v = 0; v < V; ++v) {
+                vals[v] = E::cvt(src[v] / scale);
+            }
+        }
+        typename S::tsb * out = packed + ((size_t) kq * (size_t) Npad + (size_t) n) * V;
+#pragma unroll
+        for (int v = 0; v < V; ++v) {
+            out[v] = vals[v];
+        }
+    });
+}
+
+template <typename S>
+static bool fg_plain_esimd_run(ggml_type src0_type, bool src0_reordered, const void * src0, const float * src1,
+                               float * dst, int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool,
+                               dpct::queue_ptr stream) {
+    if constexpr (!fg_esimd_combo<S>()) {
+        return false;
+    }
+    bool shape_ok = false;
+    fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+            shape_ok = ggml_sycl_plain_gemm_esimd_shape_ok<block_q_t, S::SG>(
+                (int) M, (int) K, decltype(tag)::reordered);
+        }
+    });
+    if (!shape_ok) {
+        return false;
+    }
+    constexpr int PLAIN_BN = GGML_SYCL_PLAIN_ESIMD_BN;
+    const int64_t n_tiles  = (N + PLAIN_BN - 1) / PLAIN_BN;
+    const int     Npad     = (int) (n_tiles * PLAIN_BN);
+
+    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * (size_t) Npad);
+    ggml_sycl_pool_alloc<float>           scales(pool);
+    if (!packed_b.get() || (std::is_same_v<typename S::tsb, fg_half> && !scales.alloc((size_t) N))) {
+        return false;
+    }
+
+    plain_esimd_pack_b<S>(src1, packed_b.get(), (int) N, Npad, (int) K, scales.get(), stream);
+
+    const typename S::tsb * packed   = packed_b.get();
+    const float *           sc_ptr   = scales.get();
+    const char *            src0_dd  = (const char *) src0;
+    bool                    launched = false;
+    fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+            launched = ggml_sycl_plain_gemm_esimd<block_q_t, typename S::tsb, S::SG>(
+                src0_dd, packed, sc_ptr, dst, (int) M, (int) N, Npad, (int) K,
+                decltype(tag)::reordered, pool, stream);
+        }
+    });
+    return launched;
+}
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    // Narrow dense batches (speculative verify): run K-split BN=16 register-direct ESIMD DPAS
+    // directly (zero SLM weight staging, zero FP16 weight dequant).
+    const int  plain_esimd_min_n = ggml_sycl_plain_esimd_min_n();
+    const int  plain_esimd_max_n = ggml_sycl_plain_esimd_max_n();
+    const bool skip_q4k_for_u4   = src0_type == GGML_TYPE_Q4_K && g_ggml_sycl_dnnl_q4k_u4 && !ggml_sycl_plain_esimd_include_q4k();
+    if (plain_esimd_min_n > 0 && plain_esimd_max_n >= plain_esimd_min_n &&
+        N >= plain_esimd_min_n && N <= plain_esimd_max_n && !skip_q4k_for_u4 &&
+        src1_type == GGML_TYPE_F32 && ldd == M &&
+        ggml_sycl_grouped_gemm_esimd_enabled() &&
+        g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0_type) &&
+        ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
+        const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, src1_type, src1_prec),
+                                         src0_type, src0_reordered);
+        if (combo >= 0) {
+            bool launched = false;
+            fg_visit_combo(combo, [&](auto s) {
+                launched = fg_plain_esimd_run<decltype(s)>(src0_type, src0_reordered, src0, (const float *) src1,
+                                                           dst, M, N, K, pool, stream);
+            });
+            if (launched) {
+                return true;
+            }
+        }
+    }
+
     // every BN columns dequantize A again, so wide N is left to the library GEMM.
     // src0_reordered: the persistent weight reorder may have been installed on this
     // tensor by an earlier small-batch mul_mat; the A stage then has to decode the
@@ -1440,6 +1604,10 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
     return launched;
 }
 #else
+
+bool ggml_sycl_plain_esimd_supported(ggml_type, bool, int32_t, int64_t, int64_t, int64_t, dpct::queue_ptr) {
+    return false;
+}
 
 bool ggml_sycl_fused_dequant_gemm(ggml_type, bool, const void *, const void *, ggml_type,
                                   int32_t, float *, int64_t, int64_t, int64_t, int64_t,
