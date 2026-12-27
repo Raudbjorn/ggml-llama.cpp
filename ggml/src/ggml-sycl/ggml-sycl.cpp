@@ -4136,7 +4136,8 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 }
 
-static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static bool can_use_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int device = ctx.device;
     bool src0_reordered   = false;
     bool src0_q4k_g256_u4 = false;
     if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
@@ -4152,7 +4153,8 @@ static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const gg
     // Prefer register-direct ESIMD DPAS over multi-col MMVQ on narrow dense batches (M=2..32).
     if (plain_2d_contig && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
-        ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, src0->ne[1], src1->ne[1], src0->ne[0])) {
+        ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, ggml_sycl_src1_prec(dst),
+                                        src0->ne[1], src1->ne[1], src0->ne[0], ctx.stream())) {
         return false;
     }
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
@@ -4160,14 +4162,18 @@ static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const gg
     if (g_ggml_sycl_dnnl_q4k_u4 && q4k_u4_min_m <= MMVQ_MAX_BATCH_SIZE &&
         plain_2d_contig && src0->type == GGML_TYPE_Q4_K &&
         src1->ne[1] >= q4k_u4_min_m && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
-        (src0->ne[0] % QK_K) == 0 && g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(device)) {
+        (src0->ne[0] % QK_K) == 0 && g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(device) &&
+        g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_src1_f16_ok(dst) && ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
         return false;
     }
 #endif
     // Huge quantized weights (e.g. 202k-vocab lm_head > 512 MiB in FP16) avoid multi-GiB FP16
     // dequant scratch OOMs on speculative verify batches (9..32) by stripping across
     // MMVQ_MAX_BATCH_SIZE columns in-place, while FFN matrices stay on XMX GEMM.
+    // Split tensors are excluded because MMVQ child kernels index dst by dst->ne[0] rather than row_diff.
     const bool large_weight_small_batch =
+        !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
         (size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024 &&
         src1->ne[1] <= 32;
     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
@@ -4230,7 +4236,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         use_dequantize_mul_mat_vec = false;
     }
 
-    bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
+    bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx, src0, src1, dst);
 
     bool use_mul_mat_q = can_use_mul_mat_q(src0, src1, dst);
 
@@ -4523,8 +4529,10 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
         if (const auto * e = static_cast<const ggml_tensor_extra_gpu *>(wg->extra)) {
             wg_reordered = e->optimized_feature.reorder;
         }
-        if (ggml_sycl_plain_esimd_supported(wu->type, wu_reordered, wu->ne[1], act->ne[1], wu->ne[0]) ||
-            ggml_sycl_plain_esimd_supported(wg->type, wg_reordered, wg->ne[1], act->ne[1], wg->ne[0])) {
+        if (ggml_sycl_plain_esimd_supported(wu->type, wu_reordered, ggml_sycl_src1_prec(up),
+                                            wu->ne[1], act->ne[1], wu->ne[0], ctx.stream()) ||
+            ggml_sycl_plain_esimd_supported(wg->type, wg_reordered, ggml_sycl_src1_prec(gate),
+                                            wg->ne[1], act->ne[1], wg->ne[0], ctx.stream())) {
             return false;
         }
     }
@@ -7321,7 +7329,8 @@ static bool ggml_sycl_fwht_supported_shape(const ggml_tensor * src, const ggml_t
 }
 
 // oneMKL and older oneDNN versions chain events from outside the recorded graph.
-static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
+static bool mul_mat_needs_graph_fallback(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const int device = ctx.device;
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
 
@@ -7352,7 +7361,7 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
         return !native_dnnl;
     }
 
-    if (can_use_dequantize_mul_mat_vec(src0, src1, dst) || can_use_mul_mat_vec_q(device, src0, src1, dst) ||
+    if (can_use_dequantize_mul_mat_vec(src0, src1, dst) || can_use_mul_mat_vec_q(ctx, src0, src1, dst) ||
         can_use_mul_mat_q(src0, src1, dst)) {
         return false;
     }
@@ -7368,7 +7377,8 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
         if (!split && !src0_q4k_g256_u4 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
-            ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, src0->ne[1], src1->ne[1], src0->ne[0])) {
+            ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, ggml_sycl_src1_prec(dst),
+                                            src0->ne[1], src1->ne[1], src0->ne[0], ctx.stream())) {
             return false;
         }
     }
@@ -7549,7 +7559,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                         __func__, ggml_op_name(node_op));
                     return false;
                 }
-                uses_library = mul_mat_needs_graph_fallback(ctx->device, node);
+                uses_library = mul_mat_needs_graph_fallback(*ctx, node);
                 break;
         }
 

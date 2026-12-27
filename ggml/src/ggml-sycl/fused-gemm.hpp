@@ -126,7 +126,8 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
 // Returns false when the case is not handled (type, device, precision, or shape).
 // Runtime check for plain (non-MoE) narrow-batch register-direct ESIMD DPAS GEMM.
 // Controlled by GGML_SYCL_PLAIN_ESIMD_MIN_N (default 2) and GGML_SYCL_PLAIN_ESIMD_MAX_N (default 32).
-bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, int64_t M, int64_t N, int64_t K);
+bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, int32_t src1_prec,
+                                     int64_t M, int64_t N, int64_t K, dpct::queue_ptr stream);
 
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,

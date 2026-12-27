@@ -135,8 +135,8 @@ public:
         const auto a_md   = dnnl::memory::desc({ n_cols, k },      dt::f16, { k, 1 });
         const auto bu4_md = dnnl::memory::desc({ k, m_rows },      dt::u4,  { 1, k });
         const auto s_md   = dnnl::memory::desc({ ng_k, m_rows },   dt::f16, { m_rows, 1 });
-        const auto xs_md  = dnnl::memory::desc({ n_cols, ng_k },   dt::f16, { ng_k, 1 });
-        const auto mn_md  = dnnl::memory::desc({ ng_k, m_rows },   dt::f16, { m_rows, 1 });
+        const auto xs_md  = dnnl::memory::desc({ n_cols, ng_k },   dt::f32, { ng_k, 1 });
+        const auto mn_md  = dnnl::memory::desc({ ng_k, m_rows },   dt::f32, { m_rows, 1 });
         const auto c_md   = dnnl::memory::desc({ n_cols, m_rows }, dt::f32, { c_ld, 1 });
 
         dnnl::primitive_attr attr_u4;
@@ -146,7 +146,6 @@ public:
 
         dnnl::primitive_attr attr_corr;
         attr_corr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-        attr_corr.set_fpmath_mode(dnnl::fpmath_mode::f16);
         dnnl::post_ops po;
         po.append_sum(1.0f);
         attr_corr.set_post_ops(po);
@@ -168,15 +167,15 @@ public:
 
         ggml_sycl_pool_alloc<uint8_t>    u4_alloc(ctx.pool(), u4_bytes);
         ggml_sycl_pool_alloc<sycl::half> sc_alloc(ctx.pool(), sc_elems);
-        ggml_sycl_pool_alloc<sycl::half> mn_alloc(ctx.pool(), sc_elems);
-        ggml_sycl_pool_alloc<sycl::half> xs_alloc(ctx.pool(), xs_elems);
+        ggml_sycl_pool_alloc<float>      mn_alloc(ctx.pool(), sc_elems);
+        ggml_sycl_pool_alloc<float>      xs_alloc(ctx.pool(), xs_elems);
         ggml_sycl_pool_alloc<uint8_t>    scr_alloc(ctx.pool());
         void * scr_ptr = scr_bytes > 0 ? scr_alloc.alloc(scr_bytes) : nullptr;
 
         uint8_t *    d_u4   = u4_alloc.get();
         sycl::half * d_sc   = sc_alloc.get();
-        sycl::half * d_mn   = mn_alloc.get();
-        sycl::half * d_xsum = xs_alloc.get();
+        float *      d_mn   = mn_alloc.get();
+        float *      d_xsum = xs_alloc.get();
 
         // Kernel 1: Coalesced 32-bit nibble repack from Q4_K qs into contiguous u4 [m_rows, k/2].
         // 16 work-items per block_q4_K: 4 pairs x 4 lanes, each lane packs 8 low + 8 high nibbles into 2x uint32_t.
@@ -238,7 +237,7 @@ public:
                     q4k_get_scale_min(j, scales_ptr, sc, mn);
                     const size_t dst_idx = (base_g + (size_t) j) * (size_t) m_rows + (size_t) m;
                     d_sc[dst_idx] = sycl::half(dall * (float) sc);
-                    d_mn[dst_idx] = sycl::half(dmin * (float) mn);
+                    d_mn[dst_idx] = dmin * (float) mn;
                 }
             });
 
@@ -260,7 +259,7 @@ public:
                 for (int i = 0; i < 32; ++i) {
                     sum += (float) xp[i];
                 }
-                d_xsum[idx] = sycl::half(-sum);
+                d_xsum[idx] = -sum;
             });
 
         dnnl::memory a_mem(a_md, eng, const_cast<sycl::half *>(src1_f16));

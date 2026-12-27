@@ -19,7 +19,7 @@
    - Single-slice decode (`Q->ne[1] <= 2 && kv_rows->ne[1] == 1`) gathers selected rows into pool scratch without host synchronization (SYCL-Graph safe) and executes on native `fattn-vec` (`q8_0`/`q4_0`/`f16`/Turbo).
    - Multi-query prefill and multi-slice QSA (`Q->ne[1] > 2 || kv_rows->ne[1] > 1`) bypass pool gather and execute directly in `fattn-tile` via `fattn_kv_rows` row indirection, dequantizing `K`/`V` once at their original shape while `flash_attn_mask_to_KV_max` skips trailing `-INFINITY` padding columns.
 2. **Multi-shape SYCL Graph LRU cache (`f6629c73ab`)**:
-   - Keys `sycl_graphs` by `(first_node_ptr, shape_hash)` with LRU eviction bounded by `GGML_SYCL_GRAPH_MAX_CACHED` (default `16`, `1` restores legacy single-entry behavior).
+   - Keys `sycl_graphs` by `(first_node_ptr, shape_hash)` with LRU eviction bounded by `GGML_SYCL_GRAPH_MAX_CACHED` (default `16`, `1` caps the cache to a single entry).
    - Keeps variable-width speculative verification batches (`draft-dflash`, `ngram-mod`) on SYCL Graph replay instead of repeatedly re-recording the same `cgraph` slot.
 3. **Exact `Q4_K` asymmetric `u4` oneDNN GEMM (`518e93bbb6`)**:
    - Implements exact `w = s_g * q - m_g` (`G=32` sub-blocks) for `GGML_TYPE_Q4_K` prefill (`M >= 9`): unpacks nibbles + row-major `f16` scales/mins, computes `-GroupSum_32(X) @ M^T` via `f16` oneDNN GEMM, and accumulates `X @ (S * Q)^T` via oneDNN `dt::u4` matmul with `append_sum(1.0f)`. Controlled by `GGML_SYCL_DNNL_Q4K_U4` (default `1`).

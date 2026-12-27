@@ -81,6 +81,22 @@ launch_server() {
         return 0
     fi
 
-    echo "[launch] bin=${server_bin} model=${model_path} url=http://${host}:${port}" >&2
+    local eff_host="${host}"
+    local eff_port="${port}"
+    local prev=""
+    local arg
+    for arg in "$@"; do
+        case "${prev}" in
+            --host) eff_host="${arg}"; prev=""; continue ;;
+            --port) eff_port="${arg}"; prev=""; continue ;;
+        esac
+        case "${arg}" in
+            --host|--port) prev="${arg}" ;;
+            --host=*) eff_host="${arg#--host=}" ;;
+            --port=*) eff_port="${arg#--port=}" ;;
+        esac
+    done
+
+    echo "[launch] bin=${server_bin} model=${model_path} url=http://${eff_host}:${eff_port}" >&2
     exec "${cmd[@]}"
 }

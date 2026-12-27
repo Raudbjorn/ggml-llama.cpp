@@ -44,6 +44,9 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
 
 static constexpr int GGML_SYCL_PLAIN_ESIMD_BN = 16;
 
+template <typename block_q_t, int NW>
+bool ggml_sycl_plain_gemm_esimd_shape_ok(int M, int K, bool reordered);
+
 template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_plain_gemm_esimd(const char * src0_dd, const T * packed, const float * scales, float * dst,
                                 int M, int N, int Npad, int K, bool reordered, ggml_sycl_pool & pool,

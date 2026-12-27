@@ -1319,7 +1319,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    if (!bias_indexed && mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x && n_kv_eff % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows != nullptr)) {
+    if (!bias_indexed && mask && mask->ne[2] == 1 && (mask->ne[3] == 1 || mask->ne[3] == Q->ne[3]) && mask->ne[1] / ncols1 >= ntiles_x && n_kv_eff % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows != nullptr)) {
         const int s31 = mask->nb[1] / sizeof(sycl::half2);
         const int s33 = mask->ne[3] > 1 ? (mask->nb[3] / sizeof(sycl::half2)) : 0;
 

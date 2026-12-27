@@ -1641,6 +1641,19 @@ static bool plain_gemm_esimd_run(const char * src0_dd, const T * packed, const f
     return true;
 }
 
+template <typename block_q_t, int NW>
+bool ggml_sycl_plain_gemm_esimd_shape_ok(int M, int K, bool reordered) {
+    static_assert(grouped_gemm_esimd_a<block_q_t>::supported == ggml_sycl_grouped_gemm_esimd_has<block_q_t>,
+                  "the header's format list and the formats implemented here must agree");
+    static_assert(NW == 8 || NW == 16, "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
+    using A = grouped_gemm_arch_of<NW>;
+    if constexpr (!grouped_gemm_built<A>()) {
+        return false;
+    }
+    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
+    return grouped_gemm_esimd_shape_ok<block_q_t, A>(M, K, reordered || F::plain);
+}
+
 template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_plain_gemm_esimd(const char * src0_dd, const T * packed, const float * scales, float * dst,
                                 int M, int N, int Npad, int K, bool reordered, ggml_sycl_pool & pool,
@@ -1659,8 +1672,10 @@ bool ggml_sycl_plain_gemm_esimd(const char * src0_dd, const T * packed, const fl
     template bool ggml_sycl_plain_gemm_esimd<block_q_t, T, NW>(                                       \
         const char *, const T *, const float *, float *, int, int, int, int, bool, ggml_sycl_pool &,  \
         dpct::queue_ptr);
-#define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                                  \
-    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, GGML_SYCL_GROUPED_GEMM_ESIMD_NW) \
+#define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                                         \
+    template bool ggml_sycl_plain_gemm_esimd_shape_ok<block_q_t, GGML_SYCL_GROUPED_GEMM_ESIMD_NW>(     \
+        int, int, bool);                                                                               \
+    GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, GGML_SYCL_GROUPED_GEMM_ESIMD_NW)              \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, GGML_SYCL_GROUPED_GEMM_ESIMD_NW)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q8_0)
 GROUPED_GEMM_ESIMD_INSTANCE(block_iq4_nl)

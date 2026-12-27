@@ -1141,7 +1141,8 @@ static bool ggml_sycl_plain_esimd_include_q4k() {
     return v;
 }
 
-bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, int64_t M, int64_t N, int64_t K) {
+bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, int32_t src1_prec,
+                                     int64_t M, int64_t N, int64_t K, dpct::queue_ptr stream) {
     const int min_n = ggml_sycl_plain_esimd_min_n();
     const int max_n = ggml_sycl_plain_esimd_max_n();
     if (min_n <= 0 || max_n < min_n || N < min_n || N > max_n) {
@@ -1153,15 +1154,28 @@ bool ggml_sycl_plain_esimd_supported(ggml_type src0_type, bool src0_reordered, i
     if (!ggml_sycl_grouped_gemm_esimd_enabled() ||
         g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
         !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
-        M % 16 != 0 || K < 128 ||
         !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, M)) {
         return false;
     }
-    bool covered = false;
-    fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
-        covered = ggml_sycl_grouped_gemm_esimd_has<typename decltype(tag)::type>;
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src0_type, GGML_TYPE_F32, src1_prec),
+                                     src0_type, src0_reordered);
+    if (combo < 0) {
+        return false;
+    }
+    bool ok = false;
+    fg_visit_combo(combo, [&](auto s) {
+        using S = decltype(s);
+        if constexpr (fg_esimd_combo<S>()) {
+            fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+                using block_q_t = typename decltype(tag)::type;
+                if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+                    ok = ggml_sycl_plain_gemm_esimd_shape_ok<block_q_t, S::SG>(
+                        (int) M, (int) K, decltype(tag)::reordered);
+                }
+            });
+        }
     });
-    return covered;
+    return ok;
 }
 
 template <typename S>
@@ -1210,6 +1224,17 @@ static bool fg_plain_esimd_run(ggml_type src0_type, bool src0_reordered, const v
                                float * dst, int64_t M, int64_t N, int64_t K, ggml_sycl_pool & pool,
                                dpct::queue_ptr stream) {
     if constexpr (!fg_esimd_combo<S>()) {
+        return false;
+    }
+    bool shape_ok = false;
+    fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+        using block_q_t = typename decltype(tag)::type;
+        if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+            shape_ok = ggml_sycl_plain_gemm_esimd_shape_ok<block_q_t, S::SG>(
+                (int) M, (int) K, decltype(tag)::reordered);
+        }
+    });
+    if (!shape_ok) {
         return false;
     }
     constexpr int PLAIN_BN = GGML_SYCL_PLAIN_ESIMD_BN;
@@ -1580,7 +1605,7 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
 }
 #else
 
-bool ggml_sycl_plain_esimd_supported(ggml_type, bool, int64_t, int64_t, int64_t) {
+bool ggml_sycl_plain_esimd_supported(ggml_type, bool, int32_t, int64_t, int64_t, int64_t, dpct::queue_ptr) {
     return false;
 }
 
