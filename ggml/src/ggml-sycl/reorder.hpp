@@ -72,4 +72,8 @@ void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, 
 // Lazily reorder supported MoE expert weights once their fused path is used.
 void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0);
 
+// Reorder dense 2D quantized weights ahead of M>=9 prefill GEMMs so first-prompt prefill
+// uses the coalesced SoA dequant/u4 kernels without waiting for a prior M<=8 decode step.
+void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor * src0);
+
 #endif  // GGML_SYCL_REORDER_HPP

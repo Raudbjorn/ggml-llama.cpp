@@ -3085,6 +3085,10 @@ inline void ggml_sycl_op_mul_mat_sycl(
     // decodes the weight bytes in place, so an installed persistent reorder must be
     // visible to it: pass the flag through; types without an SoA A-stage decline
     // inside and this falls through to the reorder-aware conversion route below.
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] && src1_ncols >= 9 &&
+        !ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+        opt_for_reorder_prefill(&ctx, src0);
+    }
     bool src0_reordered = false;
     if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
         src0_reordered = src0_extra->optimized_feature.reorder;
@@ -7317,6 +7321,20 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
         return false;
     }
 
+    // Plain K-split ESIMD DPAS (M=9..32) runs pure SYCL/ESIMD kernels with zero library calls.
+    {
+        bool src0_reordered = false;
+        if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
+            src0_reordered = src0_extra->optimized_feature.reorder;
+        }
+        if (!split && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
+            ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, src0->ne[1], src1->ne[1], src0->ne[0])) {
+            return false;
+        }
+    }
+
 #ifdef GGML_SYCL_GRAPH_DNNL_SUPPORTED
     // Match the library selection in ggml_sycl_op_mul_mat_sycl for a single local device.
     if (native_dnnl) {
@@ -7414,6 +7432,9 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
             opt_for_reorder_id(ctx, node->src[0]);
+        } else if (node_op == GGML_OP_MUL_MAT && node->src[0] != nullptr && node->src[1] != nullptr &&
+                   node->src[1]->ne[1] >= 9 && !ggml_backend_buffer_is_sycl_split(node->src[0]->buffer)) {
+            opt_for_reorder_prefill(ctx, node->src[0]);
         }
 
         bool uses_library = false;

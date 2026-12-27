@@ -615,6 +615,58 @@ void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, 
     }
 }
 
+void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_PREFILL_REORDER", 1) != 0;
+    if (!enabled || !ctx || ctx->graph_recording || !g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder || !src0) {
+        return;
+    }
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    if (extra && extra->optimized_feature.reorder_corrupted) {
+        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
+                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
+    }
+    if (!extra || extra->optimized_feature.reorder) {
+        return;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0)) {
+        return;
+    }
+    // Skip huge vocab/lm_head matrices (>256M elements) to avoid peak reorder scratch on 16 GiB GPUs.
+    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024) {
+        return;
+    }
+    if (src0->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(src0)) {
+        return;
+    }
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+            break;
+        default:
+            return;
+    }
+    try {
+        if (reorder_qw(src0, ctx->stream())) {
+            extra->optimized_feature.reorder = true;
+        }
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place prefill reorder failed for tensor '%s'; invalidating weights until reloaded\n",
+                       __func__, src0->name);
+        throw;
+    }
+}
+
 void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
     if (extra && extra->optimized_feature.reorder_corrupted) {
