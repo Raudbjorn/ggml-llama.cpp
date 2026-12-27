@@ -528,6 +528,8 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     // reorder work)
     const bool src0_reordered = dst->src[0]->extra &&
         ((const ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
+    const bool src0_q4k_g256_u4 = dst->src[0]->extra &&
+        ((const ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.q4k_g256_u4;
     /* TODO: Refactor and remove duplicates */
     switch (dst->src[0]->type) {
         case GGML_TYPE_F16:
@@ -666,6 +668,49 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             src1_i32, (float *)dst->data, ctx.stream());
             break;
         case GGML_TYPE_Q4_K:
+            if (src0_q4k_g256_u4) {
+                const ggml_tensor * src0 = dst->src[0];
+                const ggml_tensor * src1 = dst->src[1];
+                const int64_t nc     = src0->ne[0];
+                const int64_t nr     = src1->ne[0];
+                const int64_t nb_row = nc / QK_K;
+                const size_t  total_blks = (size_t) src0->ne[1] * (size_t) nb_row;
+                const uint8_t * d_u4 = static_cast<const uint8_t *>(src0->data);
+                const float *   d_sc = reinterpret_cast<const float *>(d_u4 + total_blks * (QK_K / 2));
+                const float *   d_mn = d_sc + total_blks;
+                float * dst_f = static_cast<float *>(dst->data);
+                const int64_t s1_ne1 = src1->ne[1];
+                const int64_t s1_ne2 = src1->ne[2];
+                const size_t  s1_nb0 = src1->nb[0];
+                const size_t  s1_nb1 = src1->nb[1];
+                const size_t  s1_nb2 = src1->nb[2];
+                const size_t  d_nb1  = dst->nb[1] / sizeof(float);
+                const size_t  d_nb2  = dst->nb[2] / sizeof(float);
+                const size_t  d_nb3  = dst->nb[3] / sizeof(float);
+                const char *  s1_raw = static_cast<const char *>(src1->data);
+                const int64_t total_rows = nr * s1_ne1 * s1_ne2;
+                ctx.stream()->parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>((size_t) total_rows * (size_t) nb_row * 128), sycl::range<1>(128)),
+                    [=](sycl::nd_item<1> it) {
+                        const size_t grp = it.get_group(0);
+                        const size_t b   = it.get_local_id(0);
+                        const int64_t r_idx = (int64_t) (grp / (size_t) nb_row);
+                        const int64_t bk    = (int64_t) (grp % (size_t) nb_row);
+                        const int64_t i0 = r_idx % nr;
+                        const int64_t i1 = (r_idx / nr) % s1_ne1;
+                        const int64_t i2 = r_idx / (nr * s1_ne1);
+                        const int32_t row = *reinterpret_cast<const int32_t *>(s1_raw + i0 * s1_nb0 + i1 * s1_nb1 + i2 * s1_nb2);
+                        const size_t  ib  = (size_t) row * (size_t) nb_row + (size_t) bk;
+                        const float   sc  = d_sc[ib];
+                        const float   mn  = d_mn[ib];
+                        const uint8_t v   = d_u4[ib * (QK_K / 2) + b];
+                        float * out = dst_f + (size_t) i0 * d_nb1 + (size_t) i1 * d_nb2 + (size_t) i2 * d_nb3
+                                      + (size_t) bk * QK_K + b * 2;
+                        out[0] = (float) (v & 0xFu) * sc - mn;
+                        out[1] = (float) (v >> 4)   * sc - mn;
+                    });
+                break;
+            }
             if (src0_reordered) {
                 const void * vx = dst->src[0]->data;
                 get_rows_sycl_reorder_k<1, 32, K_SCALE_SIZE>(dst->src[0], dst->src[1], dst, src1_i32, (float *)dst->data, ctx.stream(),

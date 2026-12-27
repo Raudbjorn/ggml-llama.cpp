@@ -369,6 +369,77 @@ template <> struct esimd_reorder_q_traits<GGML_TYPE_Q4_K> {
 };
 
 // ---------------------------------------------------------------------------
+// Uniform group-256 Q4_K persistent u4 layout (136 B/block <= 144 B):
+//   [u4: nb * 128 B] [sc: nb * 4 B (f32)] [mn: nb * 4 B (f32)]
+// Linear 4-bit nibbles (byte b -> elem 2b low, 2b+1 high) with one exact f32
+// (sc, mn) pair per 256-element super-block (w = q * sc - mn).
+// ---------------------------------------------------------------------------
+struct esimd_q4k_g256_u4_traits {
+    struct ptrs {
+        const uint8_t * u4;
+        const float *   sc;
+        const float *   mn;
+    };
+
+    static ESIMD_INLINE ptrs make_ptrs(const void * vx, size_t nb) {
+        const uint8_t * u4 = (const uint8_t *) vx;
+        const float *   sc = (const float *) (u4 + nb * (QK_K / 2));
+        const float *   mn = sc + nb;
+        return { u4, sc, mn };
+    }
+
+    static ESIMD_INLINE void mac_pair(
+            const ptrs & pa, size_t bia,
+            const ptrs & pb, size_t bib, bool has_b,
+            sycl::ext::intel::esimd::simd<float, 256> & y_vec,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_a,
+            sycl::ext::intel::esimd::simd<float, 32> & acc_b) {
+        using namespace sycl::ext::intel::esimd;
+
+        simd<uint8_t, 128> qa = block_load<uint8_t, 128>(pa.u4 + bia * (QK_K / 2));
+        simd<uint8_t, 128> qb = 0;
+
+        const float sc_a =  pa.sc[bia];
+        const float mn_a = -pa.mn[bia];
+        float sc_b = 0.0f;
+        float mn_b = 0.0f;
+        if (has_b) {
+            qb   = block_load<uint8_t, 128>(pb.u4 + bib * (QK_K / 2));
+            sc_b =  pb.sc[bib];
+            mn_b = -pb.mn[bib];
+        }
+
+        simd<uint8_t, 128> qa_lo = qa & simd<uint8_t, 128>(0x0F);
+        simd<uint8_t, 128> qa_hi = qa >> simd<uint8_t, 128>(4);
+        simd<uint8_t, 128> qb_lo = qb & simd<uint8_t, 128>(0x0F);
+        simd<uint8_t, 128> qb_hi = qb >> simd<uint8_t, 128>(4);
+
+        simd<float, 128> y_even = y_vec.select<128, 2>(0);
+        simd<float, 128> y_odd  = y_vec.select<128, 2>(1);
+
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int off = c * 32;
+            simd<float, 32> ye = y_even.select<32, 1>(off);
+            simd<float, 32> yo = y_odd.select<32, 1>(off);
+
+            simd<uint8_t, 32> qa_e = qa_lo.select<32, 1>(off);
+            simd<uint8_t, 32> qa_o = qa_hi.select<32, 1>(off);
+            simd<uint8_t, 32> qb_e = qb_lo.select<32, 1>(off);
+            simd<uint8_t, 32> qb_o = qb_hi.select<32, 1>(off);
+
+            simd<float, 32> da_e = convert<float>(qa_e) * sc_a + mn_a;
+            simd<float, 32> da_o = convert<float>(qa_o) * sc_a + mn_a;
+            simd<float, 32> db_e = convert<float>(qb_e) * sc_b + mn_b;
+            simd<float, 32> db_o = convert<float>(qb_o) * sc_b + mn_b;
+
+            acc_a += ye * da_e + yo * da_o;
+            acc_b += ye * db_e + yo * db_o;
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Q5_K, SOA reorder layout produced by reorder_qw_q5_k:
 //   [qs: nb*(QK_K/2)] [qh: nb*(QK_K/8)] [scales: nb*K_SCALE_SIZE] [dm: nb*sizeof(half2)]
 // with nb = nrows*num_blocks_per_row.

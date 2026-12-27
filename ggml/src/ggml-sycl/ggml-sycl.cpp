@@ -3085,15 +3085,17 @@ inline void ggml_sycl_op_mul_mat_sycl(
     // decodes the weight bytes in place, so an installed persistent reorder must be
     // visible to it: pass the flag through; types without an SoA A-stage decline
     // inside and this falls through to the reorder-aware conversion route below.
-    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] && src1_ncols >= 9 &&
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] && src1_ncols >= 5 &&
         !ggml_backend_buffer_is_sycl_split(src0->buffer)) {
         opt_for_reorder_prefill(&ctx, src0);
     }
-    bool src0_reordered = false;
+    bool src0_reordered   = false;
+    bool src0_q4k_g256_u4 = false;
     if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
-        src0_reordered = src0_extra->optimized_feature.reorder;
+        src0_reordered   = src0_extra->optimized_feature.reorder;
+        src0_q4k_g256_u4 = src0_extra->optimized_feature.q4k_g256_u4;
     }
-    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
+    if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] && !src0_q4k_g256_u4 &&
         ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type, ggml_sycl_src1_prec(dst), dst_dd_i,
                                      row_diff, src1_ncols, ne10, ldc, ctx.pool(), stream)) {
         return;
@@ -3121,10 +3123,18 @@ inline void ggml_sycl_op_mul_mat_sycl(
         static const int q4k_u4_min_m = std::max(1, ggml_sycl_get_env("GGML_SYCL_DNNL_Q4K_U4_MIN_M", 5));
         if (g_ggml_sycl_dnnl_q4k_u4 && src0->type == GGML_TYPE_Q4_K &&
             g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device()) &&
-            src1_ncols >= q4k_u4_min_m && (ne10 % QK_K) == 0) {
+            (src0_q4k_g256_u4 || src1_ncols >= q4k_u4_min_m) && (ne10 % QK_K) == 0) {
+            if (src0_q4k_g256_u4 &&
+                DnnlGemmWrapper::row_gemm_q4k_u4_g256(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
+                                                      src0_dd_i, src1_ptr, dst_dd_i, stream, (int) ldc)) {
+                GGML_UNUSED(dst);
+                GGML_UNUSED(src1_ddq_i);
+                GGML_UNUSED(src1_padded_row_size);
+                return;
+            }
             // Tile very large non-reordered Q4_K weights (e.g. 202k-vocab lm_head) so u4 scratch stays bounded.
             const size_t max_q4k_elems = (size_t) 128 * 1024 * 1024;
-            if (!src0_reordered && (size_t) row_diff * (size_t) ne00 > max_q4k_elems &&
+            if (!src0_reordered && !src0_q4k_g256_u4 && (size_t) row_diff * (size_t) ne00 > max_q4k_elems &&
                 (size_t) ne00 <= max_q4k_elems) {
                 const int64_t rows_per_tile = std::max<int64_t>(1, (int64_t) (max_q4k_elems / (size_t) ne00));
                 const size_t row_bytes = ggml_row_size(src0->type, ne00);
@@ -3144,7 +3154,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
                     GGML_UNUSED(src1_padded_row_size);
                     return;
                 }
-            } else if (DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
+            } else if (!src0_q4k_g256_u4 &&
+                       DnnlGemmWrapper::row_gemm_q4k_u4(ctx, (int) row_diff, (int) src1_ncols, (int) ne10,
                                                         src0_dd_i, src0_reordered, src1_ptr, dst_dd_i, stream)) {
                 GGML_UNUSED(dst);
                 GGML_UNUSED(src1_ddq_i);
@@ -3157,7 +3168,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
         // Bound temporary FP16 dequant scratch for huge non-reordered weights (e.g. 202k-vocab lm_head
         // during speculative verify where M > 8 would otherwise allocate >2.5 GiB of FP16 scratch).
         const size_t max_src0_f16_elems = (size_t) 64 * 1024 * 1024; // 128 MiB of sycl::half
-        if (src0->type != GGML_TYPE_F16 && !src0_reordered &&
+        if (src0->type != GGML_TYPE_F16 && !src0_reordered && !src0_q4k_g256_u4 &&
             (size_t) row_diff * (size_t) ne00 > max_src0_f16_elems &&
             (size_t) ne00 <= max_src0_f16_elems) {
             const int64_t rows_per_tile = std::max<int64_t>(1, (int64_t) (max_src0_f16_elems / (size_t) ne00));
@@ -4126,9 +4137,14 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
 }
 
 static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    bool src0_reordered = false;
+    bool src0_reordered   = false;
+    bool src0_q4k_g256_u4 = false;
     if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
-        src0_reordered = src0_extra->optimized_feature.reorder;
+        src0_reordered   = src0_extra->optimized_feature.reorder;
+        src0_q4k_g256_u4 = src0_extra->optimized_feature.q4k_g256_u4;
+    }
+    if (src0_q4k_g256_u4) {
+        return false;
     }
     const bool plain_2d_contig =
         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -4265,6 +4281,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (use_mul_mat_vec_q) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
         ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+        if (extra && extra->optimized_feature.q4k_g256_u4) {
+            ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
+            return;
+        }
         if (extra && extra->optimized_feature.reorder) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
             // IQ3_S has no plain DMMV kernel. Reuse MMVQ's successful reorder and precision checks.
@@ -4385,6 +4405,12 @@ static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, gg
 
     const auto * extra_u = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
     const auto * extra_g = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
+    if (extra_u && extra_g && extra_u->optimized_feature.q4k_g256_u4 && extra_g->optimized_feature.q4k_g256_u4) {
+        scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/2, " : fused with gate + GLU (ESIMD g256_u4)");
+        return ggml_sycl_dequantize_mul_mat_vec_glu_q4k_g256_u4_esimd(
+            ggml_get_glu_op(glu), wu->data, wg->data, (const float *) act->data, (float *) glu->data,
+            (int) wu->ne[0], (int) wu->ne[1], ctx.stream());
+    }
     if (!extra_u || !extra_g || !extra_u->optimized_feature.reorder || !extra_g->optimized_feature.reorder) {
         return false;
     }
@@ -4865,6 +4891,16 @@ static int ggml_sycl_mul_mat_sibling_fused(ggml_backend_sycl_context & ctx, ggml
     opt_for_reorder(&ctx, wb, act, mb, mul_mat_algo::DMMV);
     const auto * extra_a = static_cast<const ggml_tensor_extra_gpu *>(wa->extra);
     const auto * extra_b = static_cast<const ggml_tensor_extra_gpu *>(wb->extra);
+    if (extra_a && extra_b && extra_a->optimized_feature.q4k_g256_u4 && extra_b->optimized_feature.q4k_g256_u4) {
+        scope_op_debug_print scope_dbg_print(__func__, ma, /*num_src=*/2, " : fused sibling mat-vec (ESIMD g256_u4)");
+        if (ggml_sycl_dequantize_mul_mat_vec_sibling_q4k_g256_u4_esimd(
+                wa->data, (float *) ma->data, (int) wa->ne[1],
+                wb->data, (float *) mb->data, (int) wb->ne[1],
+                (const float *) act->data, (int) wa->ne[0], ctx.stream())) {
+            return j - node_idx;
+        }
+        return 0;
+    }
     if (!extra_a || !extra_b || !extra_a->optimized_feature.reorder || !extra_b->optimized_feature.reorder) {
         return 0;
     }
@@ -7323,11 +7359,13 @@ static bool mul_mat_needs_graph_fallback(int device, ggml_tensor * dst) {
 
     // Plain K-split ESIMD DPAS (M=9..32) runs pure SYCL/ESIMD kernels with zero library calls.
     {
-        bool src0_reordered = false;
+        bool src0_reordered   = false;
+        bool src0_q4k_g256_u4 = false;
         if (const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra)) {
-            src0_reordered = src0_extra->optimized_feature.reorder;
+            src0_reordered   = src0_extra->optimized_feature.reorder;
+            src0_q4k_g256_u4 = src0_extra->optimized_feature.q4k_g256_u4;
         }
-        if (!split && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        if (!split && !src0_q4k_g256_u4 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
             ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED &&
             ggml_sycl_plain_esimd_supported(src0->type, src0_reordered, src0->ne[1], src1->ne[1], src0->ne[0])) {

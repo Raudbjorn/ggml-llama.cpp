@@ -292,6 +292,138 @@ public:
 
         return true;
     }
+
+    // Zero-unpack persistent uniform group-256 Q4_K asymmetric INT4 oneDNN GEMM:
+    // Weight buffer layout (in-place 136 B/block <= 144 B):
+    //   [u4: total_blks * 128 B] [sc: total_blks * 4 B (f32)] [mn: total_blks * 4 B (f32)]
+    // Eliminates Kernel 1 nibble repack, Kernel 2 scale unpacking, f16 scale truncation, and
+    // u4/mn pool allocations, and shrinks GroupSum + correction GEMM by 8x (G=256 vs G=32).
+    static bool row_gemm_q4k_u4_g256(ggml_backend_sycl_context & ctx,
+                                     int m_rows, int n_cols, int k,
+                                     const void * src0_q4k_g256,
+                                     const sycl::half * src1_f16,
+                                     float * dst_f32,
+                                     const queue_ptr & q,
+                                     int ldc = 0) {
+        if (m_rows <= 0 || n_cols <= 0 || k <= 0 || (k % QK_K) != 0) {
+            return false;
+        }
+
+        const int nb_k = k / QK_K;
+        const size_t total_blks = (size_t) m_rows * (size_t) nb_k;
+        const dnnl_dim_t c_ld = ldc > 0 ? ldc : m_rows;
+
+        auto stream = ctx.stream_dnnl(q);
+        auto eng    = ctx.engine_dnnl(q);
+
+        const auto a_md   = dnnl::memory::desc({ n_cols, k },      dt::f16, { k, 1 });
+        const auto bu4_md = dnnl::memory::desc({ k, m_rows },      dt::u4,  { 1, k });
+        const auto s_md   = dnnl::memory::desc({ nb_k, m_rows },   dt::f32, { m_rows, 1 });
+        const auto xs_md  = dnnl::memory::desc({ n_cols, nb_k },   dt::f32, { nb_k, 1 });
+        const auto mn_md  = dnnl::memory::desc({ nb_k, m_rows },   dt::f32, { 1, nb_k });
+        const auto c_md   = dnnl::memory::desc({ n_cols, m_rows }, dt::f32, { c_ld, 1 });
+
+        dnnl::primitive_attr attr_u4;
+        attr_u4.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        attr_u4.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1), { QK_K, 1 }, dt::f32);
+        attr_u4.set_fpmath_mode(dnnl::fpmath_mode::f16, true);
+
+        dnnl::primitive_attr attr_corr;
+        attr_corr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        dnnl::post_ops po;
+        po.append_sum(1.0f);
+        attr_corr.set_post_ops(po);
+
+        dnnl::matmul::primitive_desc pd_u4;
+        dnnl::matmul::primitive_desc pd_corr;
+        try {
+            pd_u4   = dnnl::matmul::primitive_desc(eng, a_md, bu4_md, c_md, attr_u4);
+            pd_corr = dnnl::matmul::primitive_desc(eng, xs_md, mn_md, c_md, attr_corr);
+        } catch (const dnnl::error &) {
+            return false;
+        }
+
+        const uint8_t * d_u4 = static_cast<const uint8_t *>(src0_q4k_g256);
+        const float *   d_sc = reinterpret_cast<const float *>(d_u4 + total_blks * (QK_K / 2));
+        const float *   d_mn = d_sc + total_blks;
+
+        const size_t xs_elems  = (size_t) n_cols * (size_t) nb_k;
+        const size_t scr_bytes = std::max(pd_u4.scratchpad_desc().get_size(),
+                                          pd_corr.scratchpad_desc().get_size());
+
+        ggml_sycl_pool_alloc<float>   sc_t_alloc(ctx.pool(), total_blks);
+        ggml_sycl_pool_alloc<float>   xs_alloc(ctx.pool(), xs_elems);
+        ggml_sycl_pool_alloc<uint8_t> scr_alloc(ctx.pool());
+        void * scr_ptr = scr_bytes > 0 ? scr_alloc.alloc(scr_bytes) : nullptr;
+
+        float * d_sc_t = sc_t_alloc.get();
+        float * d_xsum = xs_alloc.get();
+
+        // Compact [m_rows, nb_k] -> [nb_k, m_rows] exact f32 scale transpose (8x smaller than G=32).
+        const size_t wg_m = 64;
+        const size_t global_m = (size_t) GGML_PAD(m_rows, (int) wg_m);
+        q->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) nb_k, global_m), sycl::range<2>(1, wg_m)),
+            [=](sycl::nd_item<2> it) {
+                const int bk = (int) it.get_global_id(0);
+                const int m  = (int) it.get_global_id(1);
+                if (m >= m_rows) {
+                    return;
+                }
+                d_sc_t[(size_t) bk * (size_t) m_rows + (size_t) m] =
+                    d_sc[(size_t) m * (size_t) nb_k + (size_t) bk];
+            });
+
+        // Compute exact f32 -GroupSum_256(X) into [n_cols, nb_k] (8x fewer groups than G=32).
+        const size_t wg_x = 64;
+        const size_t global_x = (size_t) GGML_PAD((int64_t) xs_elems, (int64_t) wg_x);
+        q->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(global_x), sycl::range<1>(wg_x)),
+            [=](sycl::nd_item<1> it) {
+                const size_t idx = it.get_global_id(0);
+                if (idx >= xs_elems) {
+                    return;
+                }
+                const size_t n  = idx / (size_t) nb_k;
+                const size_t bk = idx % (size_t) nb_k;
+                const sycl::half * xp = src1_f16 + n * (size_t) k + bk * QK_K;
+                float sum = 0.0f;
+                #pragma unroll 8
+                for (int i = 0; i < QK_K; ++i) {
+                    sum += (float) xp[i];
+                }
+                d_xsum[idx] = -sum;
+            });
+
+        dnnl::memory a_mem(a_md, eng, const_cast<sycl::half *>(src1_f16));
+        dnnl::memory bu4_mem(bu4_md, eng, const_cast<uint8_t *>(d_u4));
+        dnnl::memory s_mem(s_md, eng, d_sc_t);
+        dnnl::memory c_mem(c_md, eng, dst_f32);
+        dnnl::memory scr_u4_mem(pd_u4.scratchpad_desc(), eng, scr_ptr);
+
+        dnnl::matmul prim_u4(pd_u4);
+        prim_u4.execute(stream, {
+            { DNNL_ARG_SRC, a_mem },
+            { DNNL_ARG_WEIGHTS, bu4_mem },
+            { DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, s_mem },
+            { DNNL_ARG_DST, c_mem },
+            { DNNL_ARG_SCRATCHPAD, scr_u4_mem },
+        });
+
+        dnnl::memory xs_mem(xs_md, eng, d_xsum);
+        dnnl::memory mn_mem(mn_md, eng, const_cast<float *>(d_mn));
+        dnnl::memory scr_corr_mem(pd_corr.scratchpad_desc(), eng, scr_ptr);
+
+        dnnl::matmul prim_corr(pd_corr);
+        prim_corr.execute(stream, {
+            { DNNL_ARG_SRC, xs_mem },
+            { DNNL_ARG_WEIGHTS, mn_mem },
+            { DNNL_ARG_DST, c_mem },
+            { DNNL_ARG_SCRATCHPAD, scr_corr_mem },
+        });
+
+        return true;
+    }
 #endif
 };
 

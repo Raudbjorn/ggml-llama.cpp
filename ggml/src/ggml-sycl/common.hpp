@@ -354,6 +354,7 @@ inline dpct::err0 ggml_sycl_set_device(const int device) {
 struct optimize_feature {
     bool reorder=false;
     bool reorder_corrupted=false;
+    bool q4k_g256_u4=false;
     bool onednn_optimized_gemm=false;
 };
 

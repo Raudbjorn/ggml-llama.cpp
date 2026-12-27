@@ -255,6 +255,27 @@ static void dequantize_row_q4_K_sycl(const void *vx, dst_t *y, const int64_t k,
 }
 
 template <typename dst_t>
+static void dequantize_row_q4_K_sycl_g256_u4(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    const int64_t   nb   = k / QK_K;
+    const uint8_t * d_u4 = static_cast<const uint8_t *>(vx);
+    const float *   d_sc = reinterpret_cast<const float *>(d_u4 + (size_t) nb * (QK_K / 2));
+    const float *   d_mn = d_sc + nb;
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) nb * 128), sycl::range<1>(128)),
+        [=](sycl::nd_item<1> it) {
+            const size_t  ib = it.get_group(0);
+            const size_t  b  = it.get_local_id(0);
+            const float   sc = d_sc[ib];
+            const float   mn = d_mn[ib];
+            const uint8_t v  = d_u4[ib * (QK_K / 2) + b];
+            dst_t *       out = y + ib * QK_K + b * 2;
+            out[0] = (dst_t) ((float) (v & 0xFu) * sc - mn);
+            out[1] = (dst_t) ((float) (v >> 4)   * sc - mn);
+        });
+}
+
+template <typename dst_t>
 static void dequantize_row_q4_K_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
     const size_t  local_size  = 32;
@@ -739,6 +760,10 @@ static bool is_reordered(const ggml_tensor * src) {
     return src->extra && static_cast<const ggml_tensor_extra_gpu *>(src->extra)->optimized_feature.reorder;
 }
 
+static bool is_q4k_g256_u4(const ggml_tensor * src) {
+    return src->extra && static_cast<const ggml_tensor_extra_gpu *>(src->extra)->optimized_feature.q4k_g256_u4;
+}
+
 template <typename dst_t>
 static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, const ggml_tensor * src) {
     switch (type) {
@@ -785,7 +810,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, const ggml_tenso
                 return dequantize_row_q3_K_sycl;
             }
         case GGML_TYPE_Q4_K:
-            if (is_reordered(src)) {
+            if (is_q4k_g256_u4(src)) {
+                return dequantize_row_q4_K_sycl_g256_u4;
+            } else if (is_reordered(src)) {
                 return dequantize_row_q4_K_sycl_reorder;
             } else {
                 return dequantize_row_q4_K_sycl;
