@@ -12,6 +12,7 @@
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/divide.hpp>
 #include <openvino/op/gather.hpp>
 #include <openvino/op/gather_elements.hpp>
 #include <openvino/op/greater.hpp>
@@ -140,22 +141,14 @@ OutputVector translate_top_k_mask(const NodeContext & context) {
     const auto out_dims_012 = get_dimensions(top_k.get_node_shared_ptr(), {0, 1, 2}); // [3] i64
     const auto out_shape = std::make_shared<ov::op::v0::Concat>(OutputVector{out_dims_012, n_kv_dim}, 0);
 
-    // Tile mask along dims 0, 1, 2 to match top_k when mask is broadcast/repeated.
+    // Tile mask cyclically along dims 0, 1, 2 to match top_k (works for both static and dynamic dims).
     ov::Output<ov::Node> mask_bcast = mask;
     if (mask_shape[0] != topk_shape[0] || mask_shape[1] != topk_shape[1] || mask_shape[2] != topk_shape[2]) {
-        const auto m0 = mask_shape[0].is_static() ? mask_shape[0].get_length() : -1;
-        const auto m1 = mask_shape[1].is_static() ? mask_shape[1].get_length() : -1;
-        const auto m2 = mask_shape[2].is_static() ? mask_shape[2].get_length() : -1;
-        const auto t0 = topk_shape[0].is_static() ? topk_shape[0].get_length() : -1;
-        const auto t1 = topk_shape[1].is_static() ? topk_shape[1].get_length() : -1;
-        const auto t2 = topk_shape[2].is_static() ? topk_shape[2].get_length() : -1;
-        if (m0 > 0 && m1 > 0 && m2 > 0 && t0 > 0 && t1 > 0 && t2 > 0) {
-            auto repeats = ov::op::v0::Constant::create(ov::element::i64, {4},
-                                                        std::vector<int64_t>{t0 / m0, t1 / m1, t2 / m2, 1});
-            mask_bcast = std::make_shared<ov::op::v0::Tile>(mask, repeats);
-        } else {
-            mask_bcast = std::make_shared<ov::op::v3::Broadcast>(mask, out_shape);
-        }
+        auto mask_dims_012 = get_dimensions(mask.get_node_shared_ptr(), {0, 1, 2});
+        auto rep_012 = std::make_shared<ov::op::v1::Divide>(out_dims_012, mask_dims_012);
+        auto repeats = std::make_shared<ov::op::v0::Concat>(
+            OutputVector{rep_012, ov::op::v0::Constant::create(ov::element::i64, {1}, {1})}, 0);
+        mask_bcast = std::make_shared<ov::op::v0::Tile>(mask, repeats);
     }
 
     auto zero_i32 = ov::op::v0::Constant::create(ov::element::i32, {}, {int32_t(0)});
@@ -184,21 +177,32 @@ OutputVector translate_top_k_mask(const NodeContext & context) {
         std::make_shared<ov::op::v1::Maximum>(top_k, zero_i32), n_pick_max);
 
     if (has_score) {
-        auto gathered_score = std::make_shared<ov::op::v6::GatherElements>(score, p_safe, 3);
+        // Pad score with 1 sentinel -inf column on axis 3 so GatherElements stays in-bounds even when n_pick == 0.
         auto ninf_f32 = ov::op::v0::Constant::create(ov::element::f32, {}, {-std::numeric_limits<float>::infinity()});
+        auto score_pad_shape = std::make_shared<ov::op::v0::Concat>(OutputVector{
+            get_dimensions(score.get_node_shared_ptr(), {0, 1, 2}),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {1})}, 0);
+        auto score_pad = std::make_shared<ov::op::v3::Broadcast>(ninf_f32, score_pad_shape);
+        auto score_padded = std::make_shared<ov::op::v0::Concat>(OutputVector{score, score_pad}, 3);
+        auto gathered_score = std::make_shared<ov::op::v6::GatherElements>(score_padded, p_safe, 3);
         auto score_ok = std::make_shared<ov::op::v1::Greater>(gathered_score, ninf_f32);
         p_valid = std::make_shared<ov::op::v1::LogicalAnd>(p_valid, score_ok);
     }
 
     ov::Output<ov::Node> cols;
     if (has_blocks) {
-        // blocks has OV shape [1, 1, n_pick, n_blk] -> reshape to [n_pick, n_blk]
+        // blocks has OV shape [1, 1, n_pick, n_blk] -> reshape dynamically to [n_pick, n_blk]
+        // and append 1 sentinel row (-1) so Gather stays in-bounds even when n_pick == 0.
         auto blocks_2d = std::make_shared<ov::op::v1::Reshape>(
-            blocks, ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{-1, blocks.get_partial_shape()[3].get_length()}),
-            false);
-        // Gather(blocks_2d, p_safe, axis=0) -> [ne3, ne2, ne1, n_top, n_blk]
+            blocks, get_dimensions(blocks.get_node_shared_ptr(), {2, 3}), false);
+        auto blk_pad_shape = std::make_shared<ov::op::v0::Concat>(OutputVector{
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+            get_dimensions(blocks.get_node_shared_ptr(), {3})}, 0);
+        auto blk_pad = std::make_shared<ov::op::v3::Broadcast>(neg1_i32, blk_pad_shape);
+        auto blocks_padded = std::make_shared<ov::op::v0::Concat>(OutputVector{blocks_2d, blk_pad}, 0);
+        // Gather(blocks_padded, p_safe, axis=0) -> [ne3, ne2, ne1, n_top, n_blk]
         auto gathered_blks = std::make_shared<ov::op::v8::Gather>(
-            blocks_2d, p_safe, ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+            blocks_padded, p_safe, ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
         // Mask out blocks whose pick p was invalid by mapping them to -1.
         auto p_valid_5d = std::make_shared<ov::op::v1::Reshape>(
             p_valid,

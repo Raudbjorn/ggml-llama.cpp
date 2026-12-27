@@ -2690,6 +2690,10 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
     case GGML_OP_ADD:
     case GGML_OP_MUL:
     case GGML_OP_SUB: {
+        // The result is copied back densely, so an in-place op on a strided view would corrupt storage.
+        if (op->view_src != nullptr && !ggml_is_contiguous(op)) {
+            return {false, "ADD/MUL/SUB in place on a non-contiguous view is not supported"};
+        }
         if (op->src[1]->op == GGML_OP_PERMUTE) {
             return {false, "ADD/MUL/SUB with PERMUTE src1 is not supported"};
         }
@@ -2810,9 +2814,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
 
         // K/V row lists (ggml_flash_attn_ext_rows): supported on CPU and GPU via Gather before SDPA/MatMul
         if (op->src[5] != nullptr) {
-            if (ggml_openvino_is_npu() || op->src[3] == nullptr ||
+            if (ggml_openvino_is_npu() || op->src[3] == nullptr || op->src[3]->ne[2] != 1 ||
                 op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5])) {
-                return {false, "FLASH_ATTN_EXT with K/V row lists requires I32 contiguous kv_rows and mask on CPU or GPU"};
+                return {false, "FLASH_ATTN_EXT with K/V row lists requires single-head mask and I32 contiguous kv_rows on CPU or GPU"};
             }
         }
 

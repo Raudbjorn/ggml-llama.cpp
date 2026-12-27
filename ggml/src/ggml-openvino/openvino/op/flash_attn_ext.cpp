@@ -18,7 +18,7 @@
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/maximum.hpp>
 #include <openvino/op/multiply.hpp>
-#include <openvino/op/reduce_max.hpp>
+#include <openvino/op/reduce_logical_or.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/scaled_dot_product_attention.hpp>
 #include <openvino/op/scatter_update.hpp>
@@ -201,11 +201,15 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         auto ninf_f16 = ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-std::numeric_limits<float>::infinity())});
         mask = std::make_shared<ov::op::v1::Select>(kv_valid_4d, mask, ninf_f16);
 
-        auto row_max = std::make_shared<ov::op::v1::ReduceMax>(
-            mask, ov::op::v0::Constant::create(ov::element::i64, {1}, {3}), true);
-        auto row_has_valid = std::make_shared<ov::op::v1::Greater>(
-            row_max, ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-65000.0f)}));
+        auto elem_valid = std::make_shared<ov::op::v1::Greater>(mask, ninf_f16);
+        auto row_has_valid = std::make_shared<ov::op::v1::ReduceLogicalOr>(
+            elem_valid, ov::op::v0::Constant::create(ov::element::i64, {1}, {3}), true);
         row_valid_scale = std::make_shared<ov::op::v0::Convert>(row_has_valid, ov::element::f16);
+        if (!ggml_openvino_is_gpu()) {
+            // Preserve all finite mask biases and -inf on valid rows; only replace fully-masked rows so Softmax avoids NaN.
+            auto zero_f16 = ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(0.0f)});
+            mask = std::make_shared<ov::op::v1::Select>(row_has_valid, mask, zero_f16);
+        }
     }
 
     ov::Output<ov::Node> sink;
@@ -287,8 +291,16 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
             // layer, which is large in prefill. The tiled mask is the same in every layer.
             // The GPU plugin fuses this attention into its SDPA kernel, which works on blocks of keys: a block
             // fully masked with -inf for a row gives NaN (see the SDPA path below), so use a large finite value.
-            auto mask_finite = std::make_shared<ov::op::v1::Maximum>(
-                mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+            ov::Output<ov::Node> mask_finite;
+            if (has_kv_rows) {
+                auto ninf_f16 = ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-std::numeric_limits<float>::infinity())});
+                mask_finite = std::make_shared<ov::op::v1::Select>(
+                    std::make_shared<ov::op::v1::Greater>(mask, ninf_f16), mask,
+                    ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+            } else {
+                mask_finite = std::make_shared<ov::op::v1::Maximum>(
+                    mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+            }
             auto mask_tiled = std::make_shared<ov::op::v0::Tile>(
                 mask_finite,
                 ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 1, factor, 1}));
@@ -430,10 +442,18 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
 
     // With n_seq_active read from the mask shape, the GPU plugin knows Q's head size and uses its fused SDPA kernel.
     // That kernel works on blocks of keys: a block fully masked with -inf for a row gives exp(-inf - -inf) = NaN,
-    // which spreads to the row's result, so mask with a large finite value instead
-    if (has_mask && (has_kv_rows || (ggml_openvino_is_gpu() && !context.is_stateful() && ggml_openvino_shape_from_mask_enabled()))) {
-        mask = std::make_shared<ov::op::v1::Maximum>(
-            mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+    // which spreads to the row's result, so mask with a large finite value instead. For kv_rows, only replace -inf
+    // entries on GPU so finite mask biases below -30000 are preserved (CPU already handles -inf via row_has_valid).
+    if (has_mask && ggml_openvino_is_gpu()) {
+        if (has_kv_rows) {
+            auto ninf_f16 = ov::op::v0::Constant::create(ov::element::f16, {}, {ov::float16(-std::numeric_limits<float>::infinity())});
+            mask = std::make_shared<ov::op::v1::Select>(
+                std::make_shared<ov::op::v1::Greater>(mask, ninf_f16), mask,
+                ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+        } else if (!context.is_stateful() && ggml_openvino_shape_from_mask_enabled()) {
+            mask = std::make_shared<ov::op::v1::Maximum>(
+                mask, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{-30000.0f}));
+        }
     }
 
     constexpr auto causal = false;
