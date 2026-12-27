@@ -41,6 +41,27 @@ common_params common_base_params_to_speculative(const common_params & params);
 // True when chained MTP drafting is requested and compatible with the sampling mode.
 bool common_speculative_mtp_chain_enabled(const common_params_speculative_draft & params);
 
+// Rolling-acceptance circuit breaker for neural drafters (DFlash, MTP, EAGLE3, etc.).
+struct common_speculative_cb_config {
+    int32_t window   = 0;     // 0 = disabled
+    float   min_acc  = 0.55f; // trip when sum_accepted / sum_drafted < min_acc
+    int32_t cooldown = 32;    // draft opportunities skipped after tripping
+};
+
+struct common_speculative_cb_state {
+    std::vector<std::pair<uint16_t, uint16_t>> history;
+    size_t   head               = 0;
+    uint64_t sum_drafted        = 0;
+    uint64_t sum_accepted       = 0;
+    int32_t  cooldown_remaining = 0;
+    size_t   n_trips            = 0;
+    size_t   n_skipped          = 0;
+
+    void reset_sequence();
+    bool should_skip_and_tick(const common_speculative_cb_config & cfg);
+    bool record_result(const common_speculative_cb_config & cfg, uint16_t n_drafted, uint16_t n_accepted);
+};
+
 // Where the speculative checkpoints of one sequence of a context are kept.
 struct common_speculative_checkpoint_place {
     llama_state_seq_flags flags     = 0; // state flags of the latest checkpoint, 0 before the first one

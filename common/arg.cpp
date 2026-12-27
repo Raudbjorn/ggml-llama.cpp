@@ -5084,6 +5084,37 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.ngram_mod.n_dead_off = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_NGRAM_MOD_DEAD_OFF"));
+    add_opt(common_arg(
+        {"--spec-cb-window"}, "N",
+        string_format("rolling window of recent neural draft steps for acceptance circuit breaker, 0 = disabled (default: %d)", params.speculative.draft.cb_window),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 256) {
+                throw std::invalid_argument("spec circuit-breaker window must be between 0 and 256 inclusive");
+            }
+            params.speculative.draft.cb_window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CB_WINDOW"));
+    add_opt(common_arg(
+        {"--spec-cb-min-acc"}, "P",
+        string_format("minimum rolling acceptance ratio [0..1] before suspending neural drafter (default: %.2f)", (double) params.speculative.draft.cb_min_acc),
+        [](common_params & params, const std::string & value) {
+            const float f = std::stof(value);
+            if (!(f >= 0.0f && f <= 1.0f)) {
+                throw std::invalid_argument("spec circuit-breaker min-acc must be between 0.0 and 1.0 inclusive");
+            }
+            params.speculative.draft.cb_min_acc = f;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CB_MIN_ACC"));
+    add_opt(common_arg(
+        {"--spec-cb-cooldown"}, "N",
+        string_format("number of draft steps to skip neural drafter after circuit breaker trips (default: %d)", params.speculative.draft.cb_cooldown),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4096) {
+                throw std::invalid_argument("spec circuit-breaker cooldown must be between 0 and 4096 inclusive");
+            }
+            params.speculative.draft.cb_cooldown = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_CB_COOLDOWN"));
 
     add_opt(common_arg(
         {"--spec-ngram-simple-size-n"}, "N",
