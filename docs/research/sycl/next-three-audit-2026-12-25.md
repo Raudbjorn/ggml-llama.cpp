@@ -71,7 +71,7 @@ All `v2` runs used `-ncmoe 0 -b 1 -ub 1`, `GGML_SYCL_DNNL_DETERMINISTIC=1`. `OFF
 
 `scripts/fission_bench_tasks.py` (`split_visible_hidden_harness`) splits every task's `test_harness` into a 1-2 assertion visible smoke harness (`162` asserts total) and a held-out hidden harness (`434+` asserts total). `scripts/bench-fission-objective2.py` defaults to `--split-mode hidden`: `llama-fission` only ever sees visible smoke output, while final grading scores independently on both visible and hidden harnesses inside `bwrap`.
 
-- Validation (`validate-tasks`): **100/100** reference solutions pass `full`, `visible`, and `hidden` harnesses with `-Wall -Werror` inside `bwrap`.
+- Validation (`validate-tasks`): **100/100** reference solutions pass `full`, `visible`, and `hidden` harnesses with `-Wall -Wextra` inside `bwrap` (`scripts/fission-verify.sh`).
 - Same-session server (`v2`, `-ncmoe 0 -fa on -ctk q8_0 -ctv q8_0 -c 8192 -b 512 -ub 256 -np 1 --jinja`, `GGML_SYCL_DNNL_DETERMINISTIC=1`, `--max-tokens 2048` on both arms):
 
 | Arm (`N=100`, `--max-tokens 2048`, `--split-mode hidden`) | Visible Pass | **Held-Out Hidden Pass** | 95% Wilson CI | Mean Wall (s) | p95 Wall (s) | Gen t/s | Pred Tok / Solved | Total Tok / Solved |

@@ -7429,13 +7429,26 @@ int main() {
     return 0;
 }
 """,
+    "C048": r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+int main() {
+    OpenHashMap m;
+    m.put(1, 10);
+    m.put(2, 20);
+    assert(m.size() == 2 && m.get(1) == 10 && m.get(2) == 20);
+    assert(m.erase(1) && !m.get(1).has_value() && m.size() == 1);
+    return 0;
+}
+""",
 }
 
 
 def _parse_main_statements(harness: str) -> tuple[str, list[str], str]:
     import re
 
-    m = re.search(r"(int\s+main\s*\(\s*\)\s*\{)", harness)
+    m = re.search(r"(int\s+main\s*\([^)]*\)\s*\{)", harness)
     if not m:
         raise ValueError("test_harness missing int main()")
     prefix = harness[: m.end()]

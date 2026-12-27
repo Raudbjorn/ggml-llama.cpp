@@ -188,9 +188,9 @@ def validate_tasks(verify_script: Path, workers: int) -> int:
 
     def _one(task: dict[str, str]) -> tuple[str, bool, int, str]:
         vis_h, hid_h = split_visible_hidden_harness(task)
-        if "assert(" not in vis_h and "verify_" not in vis_h:
+        if not re.search(r"\bassert\s*\(", vis_h) and "verify_" not in vis_h:
             return task["id"], False, 2, "visible_test_harness has no checks"
-        if "assert(" not in hid_h and "verify_" not in hid_h:
+        if not re.search(r"\bassert\s*\(", hid_h) and "verify_" not in hid_h:
             return task["id"], False, 2, "hidden_test_harness has no checks"
         for label, h in (("full", task["test_harness"]), ("visible", vis_h), ("hidden", hid_h)):
             ok, rc, out = run_bwrap_verify(task["reference_solution"], h, verify_script)
@@ -209,17 +209,24 @@ def validate_tasks(verify_script: Path, workers: int) -> int:
     return 0 if not failed else 1
 
 
-def load_done_ids(path: Path) -> set[str]:
+def load_done_ids(path: Path, expected_split_mode: str | None = None) -> set[str]:
     done: set[str] = set()
     if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
             try:
-                done.add(json.loads(line)["id"])
+                rec = json.loads(line)
             except Exception:
-                pass
+                continue
+            rec_mode = rec.get("split_mode", "legacy")
+            if expected_split_mode is not None and rec_mode != expected_split_mode:
+                raise ValueError(
+                    f"Cannot --resume {path}: line {lineno} ({rec.get('id', '?')}) has split_mode={rec_mode!r}, "
+                    f"which does not match requested --split-mode {expected_split_mode!r}"
+                )
+            done.add(rec["id"])
     return done
 
 
@@ -229,7 +236,7 @@ def run_coding_arm(args: argparse.Namespace) -> int:
     verify_script = Path(args.verify_script).resolve()
     fission_bin = Path(args.fission_bin).resolve() if args.fission_bin else None
 
-    done_ids = load_done_ids(out_path) if args.resume else set()
+    done_ids = load_done_ids(out_path, args.split_mode) if args.resume else set()
     if not args.resume and out_path.exists():
         out_path.unlink()
 
@@ -359,7 +366,6 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 if args.repair_reasoning_budget >= -1:
                     cmd.extend(["--repair-reasoning-budget", str(args.repair_reasoning_budget)])
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-                wall_ms = (time.monotonic() - t0) * 1000.0
                 rep = {}
                 try:
                     rep = json.loads(proc.stdout)
@@ -380,6 +386,7 @@ def run_coding_arm(args: argparse.Namespace) -> int:
                 else:
                     hid_ok = vis_ok
                     ok = vis_ok
+                wall_ms = (time.monotonic() - t0) * 1000.0
                 r1_pass = int(rep.get("round_1_passed", 0))
                 escalated = bool(rep.get("escalated", False))
                 repaired = ok and any(
@@ -651,14 +658,18 @@ def summarize_dir(summary_dir: Path) -> int:
         "arm5_fission_adaptive",
         "arm6_v2_think_single",
     ]
-    print("| Arm | Solved (Hidden) | Visible Pass | Pass Rate | 95% Wilson CI | Mean Wall (s) | p95 Wall (s) | Eff. Delivered t/s | Gen t/s (all pred) | Pred Tok / Solved | Total Tok / Solved |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    print("| Arm | Mode | Solved | Visible Pass | Pass Rate | 95% Wilson CI | Mean Wall (s) | p95 Wall (s) | Eff. Delivered t/s | Gen t/s (all pred) | Pred Tok / Solved | Total Tok / Solved |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     summary = {"coding": {}, "tools": {}}
     for arm in arm_order:
         p = summary_dir / f"{arm}.jsonl"
         if not p.exists():
             continue
         rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        modes = sorted({r.get("split_mode", "legacy") for r in rows})
+        if len(modes) > 1:
+            raise ValueError(f"{p} mixes incompatible grading modes: {modes}")
+        mode_label = modes[0] if modes else "empty"
         n = len(rows)
         k = sum(1 for r in rows if r["solved"])
         kv = sum(1 for r in rows if r.get("visible_solved", r["solved"]))
@@ -676,6 +687,7 @@ def summarize_dir(summary_dir: Path) -> int:
         tot_per_solved = (tot_all / k) if k > 0 else float("inf")
         repaired_n = sum(1 for r in rows if r.get("repaired"))
         summary["coding"][arm] = {
+            "mode": mode_label,
             "n": n, "solved": k, "visible_solved": kv, "repaired": repaired_n,
             "pass_rate": k / n if n else 0.0, "ci_lo": lo, "ci_hi": hi,
             "mean_wall_s": mean_w, "p95_wall_s": p95_w,
@@ -684,7 +696,7 @@ def summarize_dir(summary_dir: Path) -> int:
             "pred_tokens_per_solved": pred_per_solved, "total_tokens_per_solved": tot_per_solved,
         }
         print(
-            f"| `{arm}` | {k}/{n} | {kv}/{n} | {100*k/n:.1f}% | [{100*lo:.1f}%, {100*hi:.1f}%] | "
+            f"| `{arm}` | `{mode_label}` | {k}/{n} | {kv}/{n} | {100*k/n:.1f}% | [{100*lo:.1f}%, {100*hi:.1f}%] | "
             f"{mean_w:.2f} | {p95_w:.2f} | {eff_tps:.2f} | {gen_tps:.2f} | "
             f"{pred_per_solved:.0f} | {tot_per_solved:.0f} |"
         )
