@@ -4953,6 +4953,8 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         return;
     }
 
+    GGML_ASSERT(n_accepted_draft <= n_accepted);
+
     {
         common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
 

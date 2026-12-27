@@ -5920,7 +5920,7 @@ private:
                 }
 
                 n_accepted = verified_drafts;
-                if (slot.spec_is_replay && n_accepted >= n_draft) {
+                if (slot.spec_is_replay && n_accepted > 0 && n_accepted >= n_draft) {
                     n_accepted--;
                 }
 
