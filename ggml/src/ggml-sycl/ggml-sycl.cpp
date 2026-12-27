@@ -7602,7 +7602,7 @@ static bool graph_needs_reorder(ggml_backend_sycl_context * ctx, const ggml_cgra
         }
 
         const ggml_tensor_extra_gpu * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-        if (extra != nullptr && !extra->optimized_feature.reorder) {
+        if (extra != nullptr && !extra->optimized_feature.reorder && !extra->optimized_feature.q4k_g256_u4) {
             GGML_LOG_DEBUG("%s: disabling SYCL graphs due to needing reorder\n", __func__);
             return true;
         }
