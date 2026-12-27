@@ -6073,6 +6073,10 @@ bool llama_model_has_mtp(const llama_model * model) {
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_DOTS3NOTE:
+        case LLM_ARCH_GLM4:
+        case LLM_ARCH_EXAONE4:
+        case LLM_ARCH_EXAONE_MOE:
+        case LLM_ARCH_BAILINGMOE2:
             return false;
         default:
             return true;
