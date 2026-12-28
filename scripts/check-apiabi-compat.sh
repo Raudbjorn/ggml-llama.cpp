@@ -80,7 +80,7 @@ STRICT=0
 CXX=0
 TYPE_MANIFEST=
 HEADERS_DIR=include
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 BUILD_DIR=
 BUILD_DIR_NEW=
 INCLUDE_PATHS=

@@ -7370,7 +7370,6 @@ def validate_json_schema(val: object, schema: dict, path: str = "$") -> list[str
     return errs
 
 
-
 # Minimal smoke-only visible harnesses for tasks whose original main() starts
 # with a multi-edge-case vector loop, keeping all edge cases strictly hidden.
 _VISIBLE_HARNESS_OVERRIDES: dict[str, str] = {

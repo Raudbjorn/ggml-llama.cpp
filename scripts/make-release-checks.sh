@@ -67,7 +67,8 @@ else
 fi
 
 echo "Checking that tag ${VERSION} does not already exist..."
-if git ls-remote --tags origin "${VERSION}" | grep -q "${VERSION}"; then
+REMOTE_TAGS=$(git ls-remote --tags origin "${VERSION}")
+if grep -q "${VERSION}" <<< "${REMOTE_TAGS}"; then
     echo "Error: tag ${VERSION} already exists on remote"
     exit 1
 fi
