@@ -53,11 +53,11 @@ with the VM's scratch page the blitter parses zeros up to the next mapped alloca
 stops on an invalid instruction (every coredump: `ESR=1`, `ACTHD` at that allocation).
 Not the UR event chain, not the kernel; the compute queue is on direct submission and never
 sees per-flush residency. Full write-up, runs X1/X4/X5 and the numbers:
-`/mnt/mrgr/ggml-llama.cpp/docs/research/xe-kmd-bcs-copy-engine-2026-09-30.md`, raw dirs
+`/mnt/mrgr/ggml-llama.cpp/docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md`, raw dirs
 `/mnt/nvme1/oneapi-ab/N-xe-x*`. The cause ranking in section 4 below is superseded. NEO master `8ae033266e` still fails
 (X7A); the fork carries an NEO patch that retries the userptr bind read-only on `EPERM`,
 which ran clean with the blitter on (X7B):
-`/mnt/mrgr/ggml-llama.cpp/docs/research/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch`.
+`/mnt/mrgr/ggml-llama.cpp/docs/research/software-stack/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch`.
 
 ## Driver configuration under test
 

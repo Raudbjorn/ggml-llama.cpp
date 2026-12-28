@@ -1142,7 +1142,7 @@ passed, but real-model greedy output was not repeatable even in the forced-sync
 baseline. Output equivalence remains unproven; five timing pairs showed no
 throughput improvement. The optimization therefore remains opt-in. The measured
 revision enabled it when unset; use explicit `0` to reproduce that arm with
-current code. See the [campaign report](../research/sched-stream-ordered-copies-2026-09-28.md)
+current code. See the [campaign report](../research/sycl/sched-stream-ordered-copies-2026-09-28.md)
 for commands, counters, failed comparisons, and untested configurations.
 
 ### Intel Arc (A770 / DG2) flash-attention KV cache

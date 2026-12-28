@@ -170,7 +170,7 @@ turbo2 is slightly slower due to more dequant work per token).
 - CPU-FA re-run logs (canonical):
   `/tmp/ralph-ppl-mistral7b-cpufa-full/{f16,q4_0,turbo2,turbo3,turbo4}_cpufa_full.log`.
 - Addendum + P0.2 close-out + CPU-FA framing entries in
-  `RALPH_PROGRESS.md` 2026-07-07 entries.
+  [RALPH_PROGRESS.md](../../../research/sycl/RALPH_PROGRESS.md) 2026-07-07 entries.
 - Verbatim source citations for the FA-only rule:
   `docs/research/Intel-Arc-A770-llama-cpp-turboquant-SYCL-Turbo-FA-Port-KQ-Dot-Fix-SET_ROWS-Bug-Plus-Non-FA-V-Transpose-Architectural-Limitation-20260702.md`.
 
