@@ -2732,8 +2732,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // The ESIMD Q8_0 kernel reads F32 activations.
     const bool q8_0_esimd = src0->type == GGML_TYPE_Q8_0 && g_ggml_sycl_enable_esimd &&
-                            ((ggml_tensor_extra_gpu *) src0->extra) &&
-                            ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+                            ggml_sycl_tensor_is_reordered(src0);
 #else
     const bool q8_0_esimd = false;
 #endif
@@ -2758,14 +2757,14 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
-            if (src0->extra && ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
                 launch_dequantize_mul_mat_vec_reorder<QK1_0, QR1_0, QK1_0/8, dequantize_q1_0_reorder>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             } else {
                 launch_dequantize_mul_mat_vec<QK1_0, QR1_0, dequantize_q1_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             }
             break;
         case GGML_TYPE_Q4_0:
-            if (src0->extra && ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
                 launch_dequantize_mul_mat_vec_reorder<QK4_0, QR4_0, QK4_0/2, dequantize_q4_0_reorder>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             } else {
                 launch_dequantize_mul_mat_vec<QK4_0, QR4_0, dequantize_q4_0>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
@@ -2781,8 +2780,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             launch_dequantize_mul_mat_vec<QK5_1, QR5_1, dequantize_q5_1>(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
         case GGML_TYPE_Q8_0:
-            if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q8_0_sycl_reorder_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2796,8 +2794,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q2_K:
-            if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_reorder_esimd_sycl<GGML_TYPE_Q2_K>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2812,8 +2809,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q3_K:
-            if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_reorder_esimd_sycl<GGML_TYPE_Q3_K>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2828,8 +2824,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q4_K:
-            if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.q4k_g256_u4) {
+            if (ggml_sycl_tensor_is_q4k_g256_u4(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_q4k_g256_u4_esimd_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2838,8 +2833,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
                 {
                     dequantize_mul_mat_vec_q4k_g256_u4_simt_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
                 }
-            } else if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            } else if (ggml_sycl_tensor_is_reordered(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_reorder_esimd_sycl<GGML_TYPE_Q4_K>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2854,8 +2848,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q5_K:
-            if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_reorder_esimd_sycl<GGML_TYPE_Q5_K>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2870,8 +2863,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             }
             break;
         case GGML_TYPE_Q6_K:
-            if ((ggml_tensor_extra_gpu *) src0->extra &&
-                ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+            if (ggml_sycl_tensor_is_reordered(src0)) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
                 if (g_ggml_sycl_enable_esimd) {
                     dequantize_mul_mat_vec_reorder_esimd_sycl<GGML_TYPE_Q6_K>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
@@ -2888,7 +2880,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
         case GGML_TYPE_IQ3_S:
             {
-                GGML_ASSERT(src0->extra && ((ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder);
+                GGML_ASSERT(ggml_sycl_tensor_is_reordered(src0));
                 // one wave of work-groups (8 threads per EU), so the grid is staged once per group
                 const int wave = ggml_sycl_info().devices[ctx.device].nsm * 16 * 8 / GGML_SYCL_DMMV_ESIMD_WG_SIZE;
                 dequantize_mul_mat_vec_reorder_esimd_sycl<GGML_TYPE_IQ3_S>(src0_dd_i, src1_ddf_i, dst_dd_i, ne00,
@@ -2927,8 +2919,8 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             break;
 #endif
         default:
-            printf("ggml_sycl_op_dequantize_mul_mat_vec unsupported GGML_TYPE %d\n", src0->type);
-            GGML_ABORT("fatal error");
+            GGML_ABORT("ggml_sycl_op_dequantize_mul_mat_vec: unsupported GGML_TYPE %d (%s)",
+                       src0->type, ggml_type_name(src0->type));
     }
 
     GGML_UNUSED(src1);

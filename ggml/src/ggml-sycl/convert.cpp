@@ -756,14 +756,6 @@ static void convert_unary_sycl(const void * vx, dst_t * y, const int64_t k, dpct
 }
 
 
-static bool is_reordered(const ggml_tensor * src) {
-    return src->extra && static_cast<const ggml_tensor_extra_gpu *>(src->extra)->optimized_feature.reorder;
-}
-
-static bool is_q4k_g256_u4(const ggml_tensor * src) {
-    return src->extra && static_cast<const ggml_tensor_extra_gpu *>(src->extra)->optimized_feature.q4k_g256_u4;
-}
-
 template <typename dst_t>
 static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, const ggml_tensor * src) {
     switch (type) {
@@ -772,7 +764,7 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, const ggml_tenso
         case GGML_TYPE_Q2_0:
             return dequantize_block_sycl<QK2_0, QR2_0, dequantize_q2_0, dst_t>;
         case GGML_TYPE_Q4_0:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q4_0_sycl_reorder;
             } else if constexpr (std::is_same_v<dst_t, float>) {
                 return dequantize_row_q4_0_sycl;
@@ -792,39 +784,39 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, const ggml_tenso
         case GGML_TYPE_Q8_0:
             if (ggml_sycl_tensor_is_kv_q8_quants_first(src)) {
                 return dequantize_row_q8_0_quants_first_sycl<dst_t>;
-            } else if (is_reordered(src)) {
+            } else if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q8_0_sycl_reorder;
             } else {
                 return dequantize_block_sycl<QK8_0, QR8_0, dequantize_q8_0, dst_t>;
             }
         case GGML_TYPE_Q2_K:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q2_K_sycl_reorder;
             } else {
                 return dequantize_row_q2_K_sycl;
             }
         case GGML_TYPE_Q3_K:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q3_K_sycl_reorder;
             } else {
                 return dequantize_row_q3_K_sycl;
             }
         case GGML_TYPE_Q4_K:
-            if (is_q4k_g256_u4(src)) {
+            if (ggml_sycl_tensor_is_q4k_g256_u4(src)) {
                 return dequantize_row_q4_K_sycl_g256_u4;
-            } else if (is_reordered(src)) {
+            } else if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q4_K_sycl_reorder;
             } else {
                 return dequantize_row_q4_K_sycl;
             }
         case GGML_TYPE_Q5_K:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q5_K_sycl_reorder;
             } else {
                 return dequantize_row_q5_K_sycl;
             }
         case GGML_TYPE_Q6_K:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_q6_K_sycl_reorder;
             } else {
                 return dequantize_row_q6_K_sycl;
@@ -834,46 +826,46 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, const ggml_tenso
         case GGML_TYPE_IQ1_M:
             return dequantize_row_iq1_m_sycl;
         case GGML_TYPE_IQ2_XXS:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq2_xxs_sycl_reorder;
             }
             return dequantize_row_iq2_xxs_sycl;
         case GGML_TYPE_IQ2_XS:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq2_xs_sycl_reorder;
             }
             return dequantize_row_iq2_xs_sycl;
         case GGML_TYPE_IQ2_S:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq2_s_sycl_reorder;
             }
             return dequantize_row_iq2_s_sycl;
         case GGML_TYPE_IQ3_XXS:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq3_xxs_sycl_reorder;
             } else {
                 return dequantize_row_iq3_xxs_sycl;
             }
         case GGML_TYPE_IQ3_S:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq3_s_sycl_reorder;
             } else {
                 return dequantize_row_iq3_s_sycl;
             }
         case GGML_TYPE_IQ4_XS:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq4_sycl_reorder<GGML_TYPE_IQ4_XS>;
             } else {
                 return dequantize_row_iq4_xs_sycl;
             }
         case GGML_TYPE_IQ4_NL:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_iq4_sycl_reorder<GGML_TYPE_IQ4_NL>;
             } else {
                 return dequantize_row_iq4_nl_sycl;
             }
         case GGML_TYPE_MXFP4:
-            if (is_reordered(src)) {
+            if (ggml_sycl_tensor_is_reordered(src)) {
                 return dequantize_row_mxfp4_sycl_reorder;
             }
             return dequantize_row_mxfp4_sycl;

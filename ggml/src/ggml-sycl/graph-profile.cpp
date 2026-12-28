@@ -6,8 +6,11 @@
 #include <cstring>
 
 static bool ggml_sycl_rope_fusion_profile_enabled() {
-    const char * value = getenv("GGML_SYCL_ROPE_FUSION_PROFILE");
-    return value != nullptr && strcmp(value, "1") == 0;
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_SYCL_ROPE_FUSION_PROFILE");
+        return value != nullptr && strcmp(value, "1") == 0;
+    }();
+    return enabled;
 }
 
 struct ggml_sycl_rope_fusion_profile {
@@ -90,7 +93,7 @@ static bool ggml_sycl_rope_view_set_rows_eligible(
 // is written. The ROPE fusion effort proved the value of measuring first: it was
 // structurally matched but 0% production-eligible because SET_ROWS destinations
 // were q8_0.
-static bool ggml_sycl_ffn_fusion_profile_enabled() {
+bool ggml_sycl_ffn_fusion_profile_enabled() {
     static const bool enabled = ggml_sycl_get_env("GGML_SYCL_FFN_FUSION_PROFILE", 0) != 0;
     return enabled;
 }
@@ -245,8 +248,11 @@ void ggml_sycl_profile_rope_fusion(const ggml_cgraph * cgraph) {
 }
 
 bool ggml_sycl_graph_profile_enabled() {
-    const char * value = getenv("GGML_SYCL_GRAPH_PROFILE");
-    return value != nullptr && strcmp(value, "1") == 0;
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_SYCL_GRAPH_PROFILE");
+        return value != nullptr && strcmp(value, "1") == 0;
+    }();
+    return enabled;
 }
 
 ggml_sycl_graph_profile::~ggml_sycl_graph_profile() {
