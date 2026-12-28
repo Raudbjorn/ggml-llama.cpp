@@ -993,6 +993,26 @@ static int sycl_moe_plan(void * opaque, const int32_t * ids, int n_ids,
 // nonzero src1_row_stride), unlike the shared-activation MoE-routing case.
 // ---------------------------------------------------------------------------
 
+static void sycl_moe_record_dispatch_failure(moe_cache_session * session,
+                                             moe_cache_sycl_device & dev) {
+    std::lock_guard<std::mutex> lock(session->mu);
+    dev.dispatch_failures++;
+}
+
+static void sycl_moe_ensure_device_buf(void *& ptr, size_t & cap,
+                                       size_t bytes, sycl::queue & q) {
+    if (bytes <= cap) {
+        return;
+    }
+    if (ptr) {
+        sycl::free(ptr, q);
+        ptr = nullptr;
+        cap = 0;
+    }
+    ptr = sycl::malloc_device(bytes, q);
+    cap = ptr ? bytes : 0;
+}
+
 static int sycl_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_out,
                              int n_hits, const int32_t * slot_indices,
                              const float * const * act_rows) {
@@ -1007,8 +1027,7 @@ static int sycl_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_o
     moe_cache_sycl_device & dev =
         static_cast<moe_cache_sycl_device &>(*node->device);
     if (dev.dead.load() || moe_cache_fail(*node->session, "dispatch")) {
-        std::lock_guard<std::mutex> lock(node->session->mu);
-        dev.dispatch_failures++;
+        sycl_moe_record_dispatch_failure(node->session, dev);
         return 0;
     }
     if (node->pool_index < 0) {
@@ -1031,46 +1050,22 @@ static int sycl_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_o
         if (act_bytes > dev.h_act.size()) {
             dev.h_act.resize(act_bytes);
         }
-        if (ids_bytes > dev.d_ids_cap) {
-            if (dev.d_ids) {
-                sycl::free(dev.d_ids, *dev.stream);
-                dev.d_ids = nullptr;
-                dev.d_ids_cap = 0;
-            }
-            dev.d_ids = sycl::malloc_device(ids_bytes, *dev.stream);
-            dev.d_ids_cap = dev.d_ids ? ids_bytes : 0;
-        }
-        if (act_bytes > dev.d_act_cap) {
-            if (dev.d_act) {
-                sycl::free(dev.d_act, *dev.stream);
-                dev.d_act = nullptr;
-                dev.d_act_cap = 0;
-            }
-            dev.d_act = sycl::malloc_device(act_bytes, *dev.stream);
-            dev.d_act_cap = dev.d_act ? act_bytes : 0;
-        }
-        if (out_bytes > dev.d_out_cap) {
-            if (dev.d_out) {
-                sycl::free(dev.d_out, *dev.stream);
-                dev.d_out = nullptr;
-                dev.d_out_cap = 0;
-            }
-            dev.d_out = sycl::malloc_device(out_bytes, *dev.stream);
-            dev.d_out_cap = dev.d_out ? out_bytes : 0;
-        }
+        sycl_moe_ensure_device_buf(dev.d_ids, dev.d_ids_cap, ids_bytes, *dev.stream);
+        sycl_moe_ensure_device_buf(dev.d_act, dev.d_act_cap, act_bytes, *dev.stream);
+        sycl_moe_ensure_device_buf(dev.d_out, dev.d_out_cap, out_bytes, *dev.stream);
     } catch (...) {
-        dev.dispatch_failures++;
+        sycl_moe_record_dispatch_failure(node->session, dev);
         return 0;
     }
     if (!dev.d_ids || !dev.d_act || !dev.d_out) {
-        dev.dispatch_failures++;
+        sycl_moe_record_dispatch_failure(node->session, dev);
         return 0;
     }
 
     block_q8_1 * act_q8 = (block_q8_1 *)dev.h_act.data();
     for (int i = 0; i < n_hits; i++) {
         if (!act_rows[i]) {
-            dev.dispatch_failures++;
+            sycl_moe_record_dispatch_failure(node->session, dev);
             return 0;
         }
         sycl_moe_quantize_act_q8_1(act_rows[i], act_q8 + (size_t)i * n_blocks,
@@ -1082,7 +1077,7 @@ static int sycl_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_o
         dev.stream->memcpy(dev.d_act, act_q8, act_bytes);
         dev.stream->wait_and_throw();
     } catch (...) {
-        dev.dispatch_failures++;
+        sycl_moe_record_dispatch_failure(node->session, dev);
         return 0;
     }
 
@@ -1103,7 +1098,7 @@ static int sycl_moe_dispatch(void * opaque, int wtype, int64_t n_in, int64_t n_o
         ok = false;
     }
     if (!ok) {
-        dev.dispatch_failures++;
+        sycl_moe_record_dispatch_failure(node->session, dev);
         return 0;
     }
 

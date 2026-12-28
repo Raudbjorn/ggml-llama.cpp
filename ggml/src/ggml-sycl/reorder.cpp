@@ -231,9 +231,10 @@ static bool reorder_qw_moe_chunked(const char * name, uint8_t * data_device, siz
     return true;
 }
 
-static bool reorder_qw_q4_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size, size_t offset,
+static constexpr size_t SYCL_REORDER_MAX_ELEMENTS = 256ull * 1024 * 1024;
+
+static bool reorder_qw_q4_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size,
                             dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
     GGML_ASSERT(ncols * nrows / 2 == size / sizeof(block_q4_0) * (QK4_0 / 2));
     return reorder_qw_planar<block_q4_0>(__func__, data_device, size, offsetof(block_q4_0, qs), QK4_0 / 2,
         [](const block_q4_0 & x, int64_t ib, uint8_t * tail, int64_t) {
@@ -241,9 +242,8 @@ static bool reorder_qw_q4_0(uint8_t * data_device, const size_t ncols, const siz
         }, stream);
 }
 
-static bool reorder_qw_q8_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size, size_t offset,
+static bool reorder_qw_q8_0(uint8_t * data_device, const size_t ncols, const size_t nrows, size_t size,
                             dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
     GGML_ASSERT(ncols * nrows == size / sizeof(block_q8_0) * QK8_0);
     return reorder_qw_planar<block_q8_0>(__func__, data_device, size, offsetof(block_q8_0, qs), QK8_0,
         [](const block_q8_0 & x, int64_t ib, uint8_t * tail, int64_t) {
@@ -251,8 +251,7 @@ static bool reorder_qw_q8_0(uint8_t * data_device, const size_t ncols, const siz
         }, stream);
 }
 
-static bool reorder_qw_q4_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
+static bool reorder_qw_q4_k(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
     return reorder_qw_planar<block_q4_K>(__func__, data_device, size, offsetof(block_q4_K, qs), QK_K / 2,
         [](const block_q4_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
             uint8_t * scales = tail;
@@ -274,8 +273,8 @@ static inline void q4k_unpack_scale_min_reorder(int j, const uint8_t * scales, u
 }
 
 // Detect whether every block_q4_K in a 2D tensor has uniform scale and min across all 8 sub-blocks
-// (group-256 Q4_K). If so, repack in place into [u4: nblocks*128][sc_f16: nblocks*2][mn_f16: nblocks*2]
-// (132 B/block <= 144 B/block, zero extra VRAM) for zero-unpack oneDNN u4 GEMM and compact ESIMD decode.
+// (group-256 Q4_K). If so, repack in place into [u4: nblocks*128][sc_f32: nblocks*4][mn_f32: nblocks*4]
+// (136 B/block <= 144 B/block, zero extra VRAM) for zero-unpack oneDNN u4 GEMM and compact ESIMD decode.
 static bool reorder_qw_q4_k_g256_u4(const ggml_tensor * src0, dpct::queue_ptr stream) {
     static const bool enabled = ggml_sycl_get_env("GGML_SYCL_Q4K_G256_U4", 1) != 0;
     if (!enabled || !src0 || src0->type != GGML_TYPE_Q4_K ||
@@ -283,7 +282,7 @@ static bool reorder_qw_q4_k_g256_u4(const ggml_tensor * src0, dpct::queue_ptr st
         (src0->ne[0] % QK_K) != 0 || ((uintptr_t) src0->data % 16) != 0) {
         return false;
     }
-    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024) {
+    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > SYCL_REORDER_MAX_ELEMENTS) {
         return false;
     }
 
@@ -477,8 +476,7 @@ static bool reorder_qw_mxfp4_moe(uint8_t * data_device, size_t expert_bytes, int
         }, stream);
 }
 
-static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
+static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
     return reorder_qw_planar<block_q2_K>(__func__, data_device, size, offsetof(block_q2_K, qs), QK_K / 4,
         [](const block_q2_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
             uint8_t * scales = tail;
@@ -489,8 +487,7 @@ static bool reorder_qw_q2_k(uint8_t * data_device, size_t size, size_t offset, d
         }, stream);
 }
 
-static bool reorder_qw_q3_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
+static bool reorder_qw_q3_k(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
     return reorder_qw_planar<block_q3_K>(__func__, data_device, size, offsetof(block_q3_K, qs), QK_K / 4,
         [](const block_q3_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
             uint8_t * hmask  = tail;
@@ -505,8 +502,7 @@ static bool reorder_qw_q3_k(uint8_t * data_device, size_t size, size_t offset, d
         }, stream);
 }
 
-static bool reorder_qw_q5_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
+static bool reorder_qw_q5_k(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
     return reorder_qw_planar<block_q5_K>(__func__, data_device, size, offsetof(block_q5_K, qs), QK_K / 2,
         [](const block_q5_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
             uint8_t * qh     = tail;
@@ -521,8 +517,7 @@ static bool reorder_qw_q5_k(uint8_t * data_device, size_t size, size_t offset, d
         }, stream);
 }
 
-static bool reorder_qw_q6_k(uint8_t * data_device, size_t size, size_t offset, dpct::queue_ptr stream) {
-    GGML_ASSERT(offset == 0);
+static bool reorder_qw_q6_k(uint8_t * data_device, size_t size, dpct::queue_ptr stream) {
     return reorder_qw_planar<block_q6_K>(__func__, data_device, size, offsetof(block_q6_K, ql), QK_K / 2,
         [](const block_q6_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
             uint8_t * qh     = tail;
@@ -627,10 +622,10 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_q8_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q2_K:
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2],
-                                              [&](uint8_t * x, size_t n) { return reorder_qw_q2_k(x, n, 0, stream); });
+                                              [&](uint8_t * x, size_t n) { return reorder_qw_q2_k(x, n, stream); });
             case GGML_TYPE_Q3_K:
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2],
-                                              [&](uint8_t * x, size_t n) { return reorder_qw_q3_k(x, n, 0, stream); });
+                                              [&](uint8_t * x, size_t n) { return reorder_qw_q3_k(x, n, stream); });
             case GGML_TYPE_IQ3_XXS:
                 return reorder_qw_each_expert(data_device, src0->nb[2], src0->ne[2],
                                               [&](uint8_t * x, size_t n) { return reorder_qw_iq3_xxs(x, n, stream); });
@@ -668,19 +663,19 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
 
     switch (src0->type) {
         case GGML_TYPE_Q4_0:
-            return reorder_qw_q4_0(data_device, ncols, nrows, size, 0, stream);
+            return reorder_qw_q4_0(data_device, ncols, nrows, size, stream);
         case GGML_TYPE_Q8_0:
-            return reorder_qw_q8_0(data_device, ncols, nrows, size, 0, stream);
+            return reorder_qw_q8_0(data_device, ncols, nrows, size, stream);
         case GGML_TYPE_Q2_K:
-            return reorder_qw_q2_k(data_device, size, 0, stream);
+            return reorder_qw_q2_k(data_device, size, stream);
         case GGML_TYPE_Q3_K:
-            return reorder_qw_q3_k(data_device, size, 0, stream);
+            return reorder_qw_q3_k(data_device, size, stream);
         case GGML_TYPE_Q4_K:
-            return reorder_qw_q4_k(data_device, size, 0, stream);
+            return reorder_qw_q4_k(data_device, size, stream);
         case GGML_TYPE_Q5_K:
-            return reorder_qw_q5_k(data_device, size, 0, stream);
+            return reorder_qw_q5_k(data_device, size, stream);
         case GGML_TYPE_Q6_K:
-            return reorder_qw_q6_k(data_device, size, 0, stream);
+            return reorder_qw_q6_k(data_device, size, stream);
         case GGML_TYPE_IQ3_XXS:
             return reorder_qw_iq3_xxs(data_device, size, stream);
         case GGML_TYPE_IQ3_S:
@@ -703,13 +698,32 @@ bool should_reorder_tensor(ggml_backend_sycl_context & ctx, const ggml_tensor * 
            dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2] == 1 && dst->src[1]->ne[3] == 1;
 }
 
-void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
-                     ggml_tensor * dst, mul_mat_algo mm_algorithm) {
-    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+static void check_not_reorder_corrupted(const ggml_tensor_extra_gpu * extra) {
     if (extra && extra->optimized_feature.reorder_corrupted) {
         throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
                               "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
     }
+}
+
+template <typename Fn>
+static void run_inplace_reorder_guarded(ggml_tensor_extra_gpu * extra, const ggml_tensor * src0,
+                                        const char * fn_name, const char * context, Fn && reorder_fn) {
+    try {
+        reorder_fn();
+    } catch (...) {
+        extra->optimized_feature.reorder           = false;
+        extra->optimized_feature.q4k_g256_u4       = false;
+        extra->optimized_feature.reorder_corrupted = true;
+        GGML_LOG_ERROR("%s: in-place %s failed for tensor '%s'; invalidating weights until reloaded\n",
+                       fn_name, context, src0->name);
+        throw;
+    }
+}
+
+void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
+                     ggml_tensor * dst, mul_mat_algo mm_algorithm) {
+    ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+    check_not_reorder_corrupted(extra);
     if (!should_reorder_tensor(*ctx, dst)) {
         return;
     }
@@ -736,7 +750,7 @@ void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, 
             break;
     }
 
-    try {
+    run_inplace_reorder_guarded(extra, src0, __func__, "reorder", [&]() {
         if (src0->type == GGML_TYPE_Q4_K && reorder_qw_q4_k_g256_u4(src0, ctx->stream())) {
             extra->optimized_feature.q4k_g256_u4 = true;
             return;
@@ -744,14 +758,7 @@ void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, 
         if (reorder_qw(src0, ctx->stream())) {
             extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
         }
-    } catch (...) {
-        extra->optimized_feature.reorder           = false;
-        extra->optimized_feature.q4k_g256_u4       = false;
-        extra->optimized_feature.reorder_corrupted = true;
-        GGML_LOG_ERROR("%s: in-place reorder failed for tensor '%s'; invalidating weights until reloaded\n",
-                       __func__, src0->name);
-        throw;
-    }
+    });
 }
 
 void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
@@ -760,10 +767,7 @@ void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor 
         return;
     }
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (extra && extra->optimized_feature.reorder_corrupted) {
-        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
-                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
-    }
+    check_not_reorder_corrupted(extra);
     if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.q4k_g256_u4) {
         return;
     }
@@ -771,7 +775,7 @@ void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor 
         return;
     }
     // Skip huge vocab/lm_head matrices (>256M elements) to avoid peak reorder scratch on 16 GiB GPUs.
-    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > (size_t) 256 * 1024 * 1024) {
+    if ((size_t) src0->ne[0] * (size_t) src0->ne[1] > SYCL_REORDER_MAX_ELEMENTS) {
         return;
     }
     if (src0->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(src0)) {
@@ -793,7 +797,7 @@ void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor 
         default:
             return;
     }
-    try {
+    run_inplace_reorder_guarded(extra, src0, __func__, "prefill reorder", [&]() {
         if (src0->type == GGML_TYPE_Q4_K && reorder_qw_q4_k_g256_u4(src0, ctx->stream())) {
             extra->optimized_feature.q4k_g256_u4 = true;
             return;
@@ -801,22 +805,12 @@ void opt_for_reorder_prefill(ggml_backend_sycl_context * ctx, const ggml_tensor 
         if (reorder_qw(src0, ctx->stream())) {
             extra->optimized_feature.reorder = true;
         }
-    } catch (...) {
-        extra->optimized_feature.reorder           = false;
-        extra->optimized_feature.q4k_g256_u4       = false;
-        extra->optimized_feature.reorder_corrupted = true;
-        GGML_LOG_ERROR("%s: in-place prefill reorder failed for tensor '%s'; invalidating weights until reloaded\n",
-                       __func__, src0->name);
-        throw;
-    }
+    });
 }
 
 void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (extra && extra->optimized_feature.reorder_corrupted) {
-        throw sycl::exception(sycl::make_error_code(sycl::errc::runtime),
-                              "SYCL weight tensor corrupted by interrupted in-place reorder; model reload required");
-    }
+    check_not_reorder_corrupted(extra);
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
         return;
     }
@@ -861,15 +855,9 @@ void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src
     if (!extra || extra->optimized_feature.reorder) {
         return;
     }
-    try {
+    run_inplace_reorder_guarded(extra, src0, __func__, "MoE reorder", [&]() {
         if (reorder_qw(src0, ctx->stream())) {
             extra->optimized_feature.reorder = true;
         }
-    } catch (...) {
-        extra->optimized_feature.reorder           = false;
-        extra->optimized_feature.reorder_corrupted = true;
-        GGML_LOG_ERROR("%s: in-place reorder failed for MoE tensor '%s'; invalidating weights until reloaded\n",
-                       __func__, src0->name);
-        throw;
-    }
+    });
 }

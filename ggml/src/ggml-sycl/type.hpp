@@ -24,7 +24,7 @@ inline uint8_t float_to_e4m3(float f)
     int e = static_cast<int>(exp) - 127;           // true exponent (IEEE bias 127)
     uint32_t m = mant;
 
-    // Handle very large values → NaN (NVIDIA behavior for E4M3)
+    // Handle very large values -> NaN (NVIDIA behavior for E4M3)
     if (e > 7) {                                   // max exponent for E4M3 is 7 (biased 14)
         return static_cast<uint8_t>((sign << 7) | 0x7F);
     }
@@ -50,7 +50,7 @@ inline uint8_t float_to_e4m3(float f)
         // Carry into exponent if mantissa overflows
         if ((m & 0x8u) != 0) {
             m = (m & 0x7u) | ((m & 0x38u) << 1);   // simple carry handling
-            // If exponent overflows after carry → NaN
+            // If exponent overflows after carry -> NaN
             if ((m >> 3) > 14) {
                 return static_cast<uint8_t>((sign << 7) | 0x7F);
             }
