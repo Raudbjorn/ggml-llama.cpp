@@ -585,9 +585,9 @@ class MeasurePreflightTests(FakeSysfsCase):
                 return_value={"node": "/dev/dri/renderD128", "pdev": PDEV, "driver": "xe", "ccs_mode": 1, "num_cslices": 4},
             ), mock.patch.object(CCS, "require_sole_tenancy"), \
                mock.patch.object(CCS, "require_port_available"), \
-               mock.patch.object(CCS.bench_spec.gf, "snapshot_kernel_log",
-                                 return_value=CCS.bench_spec.gf.LogSnapshot("dmesg", ("boot",))), \
-               mock.patch.object(CCS.bench_spec.gf, "probe_devcoredump", return_value=False) as dump, \
+               mock.patch.object(CCS.gf, "snapshot_kernel_log",
+                                 return_value=CCS.gf.LogSnapshot("dmesg", ("boot",))), \
+               mock.patch.object(CCS.gf, "probe_devcoredump", return_value=False) as dump, \
                mock.patch.object(CCS, "read_boot_id", return_value="boot-1"), \
                mock.patch.object(CCS.subprocess, "Popen", side_effect=fake_popen), \
                mock.patch.object(CCS, "wait_health", side_effect=fake_wait_health), \
@@ -636,7 +636,7 @@ class MeasurePreflightTests(FakeSysfsCase):
                 "with mock.patch.object(CCS, 'read_xe_ccs_state', return_value={'node': '/dev/dri/renderD128', 'pdev': '0000:03:00.0', 'driver': 'xe', 'ccs_mode': 1, 'num_cslices': 4}), \\\n"
                 "     mock.patch.object(CCS, 'require_sole_tenancy'), \\\n"
                 "     mock.patch.object(CCS, 'require_port_available'), \\\n"
-                "     mock.patch.object(CCS.bench_spec.gf, 'snapshot_kernel_log', return_value=CCS.bench_spec.gf.LogSnapshot('dmesg', ('boot',))), \\\n"
+                "     mock.patch.object(CCS.gf, 'snapshot_kernel_log', return_value=CCS.gf.LogSnapshot('dmesg', ('boot',))), \\\n"
                 "     mock.patch.object(CCS, 'read_boot_id', return_value='boot-1'):\n"
                 f"    sys.exit(CCS.main(['measure', '--scenario', 'single', '--out-dir', {str(root / 'out')!r}, '--server-bin-a', {str(fake_bin)!r}, '--model-a', {str(fake_model)!r}, '--prompts', {str(pfile)!r}, '--setvars', '', '--health-timeout', '30']))\n",
                 encoding="utf-8",

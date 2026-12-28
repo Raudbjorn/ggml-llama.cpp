@@ -21,8 +21,11 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import gpu_tenancy
+try:
+    import gpu_tenancy
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import gpu_tenancy
 
 
 def load_helper(name: str, filename: str):
@@ -128,10 +131,12 @@ def validate_distribution(rows: list[dict], enabled: bool, temperature: float, t
                 attempt = row["attempts"][index]
                 require(abs(masses[token] - attempt["sampled_probability"]) <= TOLERANCE,
                         "sampled diagnostic differs from q")
-                require(attempt["top1_token"] in masses and
-                        abs(masses[attempt["top1_token"]] - attempt["top1_probability"]) <= TOLERANCE and
-                        abs(max(masses.values()) - attempt["top1_probability"]) <= TOLERANCE,
-                        "top1 diagnostic differs from q")
+                require(
+                    attempt["top1_token"] in masses
+                    and abs(masses[attempt["top1_token"]] - attempt["top1_probability"]) <= TOLERANCE
+                    and abs(max(masses.values()) - attempt["top1_probability"]) <= TOLERANCE,
+                    "top1 diagnostic differs from q",
+                )
         if row["selected"]:
             require(row["outcome"] == "completed" and bool(row["verify_phases"]), "selected cycle did not complete")
             require(nd + ne >= 1, "selected cycle has no actual acceptance")
@@ -229,8 +234,12 @@ def preflight(bench, observations: list[dict] | None = None, cancelled=lambda: F
                 require(remaining > 0, "host quiet-settle deadline expired")
                 result = subprocess.run(["pgrep", "-a", pattern], capture_output=True, text=True,
                                         timeout=min(10, remaining))
-                observation["process_checks"].append({"pattern": pattern, "returncode": result.returncode,
-                                                       "stdout": result.stdout, "stderr": result.stderr})
+                observation["process_checks"].append({
+                    "pattern": pattern,
+                    "returncode": result.returncode,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                })
                 require(result.returncode == 1 and not result.stdout and not result.stderr,
                         f"foreign process or unavailable process gate: {result.stdout} {result.stderr}")
             remaining = deadline - time.monotonic()
@@ -303,8 +312,11 @@ def stop_server(bench, proc, status: dict) -> None:
             if proc.poll() is not None and not children:
                 status["returncode"] = proc.wait()
                 bench._owned_servers.pop(proc.pid, None)
-                status["clean"] = (status["returncode_before"] is None and
-                                   status["signals"] == ["SIGINT"] and status["returncode"] == 0)
+                status["clean"] = (
+                    status["returncode_before"] is None
+                    and status["signals"] == ["SIGINT"]
+                    and status["returncode"] == 0
+                )
                 return
             if time.monotonic() >= deadline:
                 break
@@ -476,15 +488,28 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     outputs = [args.report, args.q_artifact]
     for log in (args.baseline_log, args.enabled_log):
-        outputs += [log, *(log.with_suffix(suffix) for suffix in
-                          (".server.log", ".responses.json", ".dmesg-before.txt", ".dmesg-after.txt", ".arm.json"))]
+        outputs += [
+            log,
+            *(
+                log.with_suffix(suffix)
+                for suffix in (".server.log", ".responses.json", ".dmesg-before.txt", ".dmesg-after.txt", ".arm.json")
+            ),
+        ]
     require(len({p.resolve() for p in outputs}) == len(outputs), "artifact paths collide")
     require(all(not p.exists() and not p.is_symlink() and p.parent.is_dir() for p in outputs),
             "use fresh artifact paths in existing directories")
     prompts = cycle.read_rows(args.prompts)
-    require(len(prompts) == 3 and all(isinstance(p["messages"], list) and p["messages"] and
-            type(p.get("n_predict", 256)) is int and 0 < p.get("n_predict", 256) <= 4096 for p in prompts),
-            "three bounded prompts required")
+    require(
+        len(prompts) == 3
+        and all(
+            isinstance(p["messages"], list)
+            and p["messages"]
+            and type(p.get("n_predict", 256)) is int
+            and 0 < p.get("n_predict", 256) <= 4096
+            for p in prompts
+        ),
+        "three bounded prompts required",
+    )
     bench = load_helper("p06_bench", "bench_spec.py")
     bench.BASE = f"http://127.0.0.1:{args.port}"
     bench.RENDER_NODE = "/dev/dri/renderD128"
@@ -512,9 +537,13 @@ def main(argv=None) -> int:
         for name, path in (("target", args.model), ("draft", args.draft_model)):
             stat = path.stat()
             require(path.is_file() and stat.st_size > 0, "missing local model")
-            report["models"][name] = {"path": str(path.resolve()), "size": stat.st_size,
-                                       "mtime_ns": stat.st_mtime_ns, "inode": stat.st_ino,
-                                       "identity_limit": "metadata only; coordinator supplies accepted model identity"}
+            report["models"][name] = {
+                "path": str(path.resolve()),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+                "inode": stat.st_ino,
+                "identity_limit": "metadata only; coordinator supplies accepted model identity",
+            }
         libraries = bench.resolved_libraries(args.server, bench.arm_library_path(args.server))
         require(libraries is not None, "library provenance unavailable")
         report["libraries"] = libraries
@@ -531,13 +560,27 @@ def main(argv=None) -> int:
         require(bench.build_hashes(args.server, libraries) == report["build_hashes"], "build changed during campaign")
         for identity in report["models"].values():
             stat = Path(identity["path"]).stat()
-            require((stat.st_size, stat.st_mtime_ns, stat.st_ino) ==
-                    (identity["size"], identity["mtime_ns"], identity["inode"]), "model metadata changed during campaign")
+            require(
+                (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+                == (identity["size"], identity["mtime_ns"], identity["inode"]),
+                "model metadata changed during campaign",
+            )
         with args.q_artifact.open("x") as output:
             for row in cycle.read_rows(args.enabled_log):
-                output.write(json.dumps({k: row[k] for k in (*IDENTITY, "schema_version", "q_records", "attempts",
-                                         "draft_sampling", "sampling_mode", "sampling_reason", "distribution_attempts",
-                                         "exact_match_attempts", "drafted_count", "accepted_count")}) + "\n")
+                keys = (
+                    *IDENTITY,
+                    "schema_version",
+                    "q_records",
+                    "attempts",
+                    "draft_sampling",
+                    "sampling_mode",
+                    "sampling_reason",
+                    "distribution_attempts",
+                    "exact_match_attempts",
+                    "drafted_count",
+                    "accepted_count",
+                )
+                output.write(json.dumps({k: row[k] for k in keys}) + "\n")
         report["ok"] = True
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         report["error"] = str(error)

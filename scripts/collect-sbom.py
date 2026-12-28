@@ -57,8 +57,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-import gpu_faults as gf
+try:
+    import gpu_faults as gf
+    from harness_common import sha256_file_optional as _sha256_file
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+    import gpu_faults as gf
+    from harness_common import sha256_file_optional as _sha256_file
 
 SCHEMA_VERSION = 1
 
@@ -145,19 +150,9 @@ PACKAGE_RELEVANT_PATTERNS = (
     re.compile(r"^(cmake|ninja|ccache)$"),
 )
 
+
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _sha256_file(path: Path) -> str | None:
-    try:
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
-    except OSError:
-        return None
 
 
 def _run_cmd(

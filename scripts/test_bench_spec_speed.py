@@ -43,15 +43,25 @@ def qualified_manifest(store):
     """A complete frozen manifest whose qualification covers every model; returns (manifest, prereg sha)."""
     artifact = store("artifact", "fixture bytes")
     prompt = store("prompts.json", [])
-    prereg = store("protocol.json", {"analysis_seed": SPEED.ANALYSIS_SEED, "bootstrap_draws": SPEED.DRAWS,
-                    "round_family_alpha": SPEED.ROUND_ALPHA, "context": 8192, "threads": 12,
-                    "prompts": {"initial-prompts.json": prompt}})
+    prereg = store("protocol.json", {
+        "analysis_seed": SPEED.ANALYSIS_SEED,
+        "bootstrap_draws": SPEED.DRAWS,
+        "round_family_alpha": SPEED.ROUND_ALPHA,
+        "context": 8192,
+        "threads": 12,
+        "prompts": {"initial-prompts.json": prompt},
+    })
     configs = {}
     for model in SPEED.MODELS:
-        fixtures = store(model + ".json", {"schema_version": 1, "model": model, "round": "initial",
-                         "prompt_source": prompt, "tokenizer_parity": True,
-                         "tokenizer_flags": {"add_special": False, "parse_special": True},
-                         "cells": [{"id": c, "tokens": [1] * int(c.rsplit("-", 1)[1])} for c in SPEED.CELLS]})
+        fixtures = store(model + ".json", {
+            "schema_version": 1,
+            "model": model,
+            "round": "initial",
+            "prompt_source": prompt,
+            "tokenizer_parity": True,
+            "tokenizer_flags": {"add_special": False, "parse_special": True},
+            "cells": [{"id": c, "tokens": [1] * int(c.rsplit("-", 1)[1])} for c in SPEED.CELLS],
+        })
         build = {"server": artifact, "artifacts": [artifact], "source_commit": "candidate", "placement_args": []}
         configs[model] = {"context": 8192, "threads": 12, "model_files": [artifact], "fixtures": fixtures,
                           "sampling_qualification": {**SAMPLING_QUALIFICATION, "report": artifact},
@@ -59,9 +69,23 @@ def qualified_manifest(store):
                           "arms": {"A": {**build, "source_commit": "2f623c6607c078d1069dac23e9d8af9cb146e771"},
                                    "B": build, "C": build}}
     platform = {"kernel": SPEED.os.uname().release, "driver": "xe", "runtime_files": [artifact]}
-    qualification = {"status": "qualified", "distribution_qualification": "established", "scope": "fixture",
-                     "platform": platform, "models": configs, **{field: artifact for field in
-                     ("abi_report", "correctness_report", "distribution_report", "batch_sequential_report", "route_report")}}
+    qualification = {
+        "status": "qualified",
+        "distribution_qualification": "established",
+        "scope": "fixture",
+        "platform": platform,
+        "models": configs,
+        **{
+            field: artifact
+            for field in (
+                "abi_report",
+                "correctness_report",
+                "distribution_report",
+                "batch_sequential_report",
+                "route_report",
+            )
+        },
+    }
     manifest = {"schema_version": 1, "round": "initial", "preregistration": prereg,
                 "qualification": store("qualification.json", qualification), "qualification_scope": "fixture",
                 "platform": platform, "models": configs}
@@ -192,9 +216,17 @@ class StochasticTests(unittest.TestCase):
         self.assertFalse(result["claims"]["enabled"]["passed"])
 
     def test_logging_environment_is_removed(self):
-        with mock.patch.dict(SPEED.os.environ, {"LLAMA_SPEC_LOG": "/bad", "LLAMA_TRACE": "1",
-                                              "LLAMA_SPEC_SAMPLE_TEMP": "9", "GGML_SYCL_FA_XMX": "1",
-                                              "LD_PRELOAD": "/bad.so", "LD_AUDIT": "/audit.so"}):
+        with mock.patch.dict(
+            SPEED.os.environ,
+            {
+                "LLAMA_SPEC_LOG": "/bad",
+                "LLAMA_TRACE": "1",
+                "LLAMA_SPEC_SAMPLE_TEMP": "9",
+                "GGML_SYCL_FA_XMX": "1",
+                "LD_PRELOAD": "/bad.so",
+                "LD_AUDIT": "/audit.so",
+            },
+        ):
             env = SPEED.child_environment(Path("/tmp/build/bin/llama-server"), False)
         self.assertNotIn("LLAMA_SPEC_LOG", env)
         self.assertNotIn("LLAMA_TRACE", env)
@@ -228,6 +260,7 @@ class StochasticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             summaries = []
+
             def store(name, value):
                 path = root / name
                 path.write_text(json.dumps(value))
@@ -242,8 +275,10 @@ class StochasticTests(unittest.TestCase):
                         rows = []
                         for ci, cell in enumerate(SPEED.CELLS):
                             for warmup in (True, False):
-                                payload = BENCH.stochastic_payload([1] * int(cell.rsplit("-", 1)[1]),
-                                    SPEED.request_seed("initial", block, ci, warmup))
+                                payload = BENCH.stochastic_payload(
+                                    [1] * int(cell.rsplit("-", 1)[1]),
+                                    SPEED.request_seed("initial", block, ci, warmup),
+                                )
                                 resp = response(payload, model == "qwen4exp")
                                 del resp["generation_settings"]["prompt"]
                                 rows.append({"model": model, "block": block, "arm": arm, "cell": cell,
@@ -332,6 +367,7 @@ class StochasticTests(unittest.TestCase):
     def test_manifest_requires_matching_qualification_and_complete_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+
             def store(name, value):
                 path = root / name
                 path.write_text(json.dumps(value))
@@ -381,7 +417,6 @@ class StochasticTests(unittest.TestCase):
                 SPEED.validate_manifest(manifest, "llama31")
 
     def test_failure_retains_evidence_and_stops_owned_server(self):
-        payload = BENCH.stochastic_payload([1] * 512, 1)
         prompts = [{"id": cell, "tokens": [1] * int(cell.rsplit("-", 1)[1])} for cell in SPEED.CELLS]
         server = Path("/tmp/build/bin/llama-server")
         env = SPEED.child_environment(server, False)
@@ -391,9 +426,11 @@ class StochasticTests(unittest.TestCase):
                   "effective_environment": {"A": relevant}}
         proc = mock.Mock()
         proc.poll.return_value = None
+
         def start(*_):
             BENCH._owned_servers[123] = proc
             return proc
+
         def stop(_bench, _proc, status):
             status["clean"] = True
             BENCH._owned_servers.clear()

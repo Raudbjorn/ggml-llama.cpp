@@ -55,10 +55,23 @@ import time
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-import gpu_faults as gf
-from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
-from gpu_tenancy import DEFAULT_NODE, TenancyProbeError, describe_holders, probe_holders
+try:
+    import gpu_faults as gf
+    from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
+    from gpu_tenancy import DEFAULT_NODE, probe_holders
+    from harness_common import (
+        require_sole_tenancy as _require_sole_tenancy,
+        sha256_file as _sha256_file,
+    )
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+    import gpu_faults as gf
+    from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
+    from gpu_tenancy import DEFAULT_NODE, probe_holders
+    from harness_common import (
+        require_sole_tenancy as _require_sole_tenancy,
+        sha256_file as _sha256_file,
+    )
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
 
@@ -148,14 +161,6 @@ def _provenance_env(env: dict[str, str], env_extra: dict[str, str]) -> dict[str,
     allowed_keys = {key for key in env if key.startswith(relevant_prefixes)}
     allowed_keys.update(env_extra)
     return {key: env[key] for key in sorted(allowed_keys) if key in env}
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _capture_command(argv: list[str], env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -446,12 +451,13 @@ class SoleTenancyViolation(Exception):
 
 def check_sole_tenancy(node: str = DEFAULT_NODE, **probe_options: Any) -> None:
     """Non-mutating probe: raise SoleTenancyViolation if any DRM client holds the device."""
-    try:
-        holders = probe_holders(node, **probe_options)
-    except TenancyProbeError as exc:
-        raise SoleTenancyViolation([], probe_error=str(exc)) from exc
-    if holders:
-        raise SoleTenancyViolation(describe_holders(holders))
+    _require_sole_tenancy(
+        node,
+        on_probe_error=lambda exc: SoleTenancyViolation([], probe_error=str(exc)),
+        on_held=lambda holders: SoleTenancyViolation(holders),
+        probe=probe_holders,
+        **probe_options,
+    )
 
 
 def _write_fault_snapshot(path: Path, snapshot: gf.LogSnapshot, pci_bdf: str | None) -> int | None:
@@ -962,6 +968,7 @@ def run_product_cell(
     cell_samples: dict[str, list[dict[str, Any]]] = {
         name: [] for name, _, _ in arms
     }
+
     def run_rep(rep: int) -> None:
         order = list(arms) if rep % 2 == 0 else list(reversed(arms))
         for arm_name, arm_env, arm_bin_dir in order:
@@ -1411,7 +1418,6 @@ def run_product_campaign_main(ns: argparse.Namespace) -> int:
             flush=True,
         )
         return 2
-
 
     if getattr(ns, "campaign", None) == "compare":
         try:

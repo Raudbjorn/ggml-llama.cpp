@@ -109,8 +109,12 @@ def analyze(records: list[dict], draws: int = DRAWS) -> dict:
             for _name, reference, candidate in CONTRASTS:
                 for cell in CELLS:
                     actual = "B" if model != "qwen4exp" and candidate == "C" else candidate
-                    vector.append(math.log(values[model, block, reference, cell] /
-                                           values[model, block, actual, cell]))
+                    vector.append(
+                        math.log(
+                            values[model, block, reference, cell]
+                            / values[model, block, actual, cell]
+                        )
+                    )
             vectors[model].append(vector)
     structural = {(model, index) for model in MODELS if model != "qwen4exp" for index in range(12, 18)}
 
@@ -198,13 +202,20 @@ def qualify_manifest(manifest: dict, model: str) -> tuple[dict, list[dict]]:
     if model == "qwen4exp":
         require(config["arms"]["B"] == config["arms"]["C"], "B and C must use identical build and placement")
     fixtures = json.loads(file_identity(config["fixtures"]).read_text())
-    require(fixtures["schema_version"] == 1 and fixtures["model"] == model and
-            fixtures["round"] == manifest["round"], "fixture model/round mismatch")
+    require(
+        fixtures["schema_version"] == 1
+        and fixtures["model"] == model
+        and fixtures["round"] == manifest["round"],
+        "fixture model/round mismatch",
+    )
     require(fixtures["prompt_source"] == protocol["prompts"][manifest["round"] + "-prompts.json"],
             "fixture prompt source differs from preregistration")
     file_identity(fixtures["prompt_source"])
-    require(fixtures["tokenizer_parity"] is True and fixtures["tokenizer_flags"] ==
-            {"add_special": False, "parse_special": True}, "tokenizer parity/flags unqualified")
+    require(
+        fixtures["tokenizer_parity"] is True
+        and fixtures["tokenizer_flags"] == {"add_special": False, "parse_special": True},
+        "tokenizer parity/flags unqualified",
+    )
     prompts = fixtures["cells"]
     require([p["id"] for p in prompts] == list(CELLS), "fixture cells differ from frozen suite")
     for prompt in prompts:
@@ -428,23 +439,38 @@ def main() -> int:
             tokens_by_cell = {p["id"]: p["tokens"] for p in fixture["cells"]}
             require(len(summary["launches"]) == sum(map(len, schedule(summary["model"]))), "incomplete launch schedule")
             expected_launches = [(block, arm) for block, order in enumerate(schedule(summary["model"])) for arm in order]
-            require([(l["block"], l["arm"]) for l in summary["launches"]] == expected_launches, "launch order mismatch")
+            require([(launch["block"], launch["arm"]) for launch in summary["launches"]] == expected_launches, "launch order mismatch")
             models.add(summary["model"])
             manifests.add(summary["manifest_sha256"])
             for launch in summary["launches"]:
-                require(launch["ok"] is True and launch["faults"] == [] and
-                        launch.get("kernel_gpu_fault_status", "clean") == "clean", "invalid launch")
+                require(
+                    launch["ok"] is True
+                    and launch["faults"] == []
+                    and launch.get("kernel_gpu_fault_status", "clean") == "clean",
+                    "invalid launch",
+                )
                 require_launch_evidence(launch, config)
                 require(launch["model"] == summary["model"] and len(launch["responses"]) == 12, "request matrix mismatch")
-                require([(r["cell"], r["warmup"]) for r in launch["responses"]] ==
-                        [(cell, warmup) for cell in CELLS for warmup in (True, False)], "warmup/request order mismatch")
+                require(
+                    [(r["cell"], r["warmup"]) for r in launch["responses"]]
+                    == [(cell, warmup) for cell in CELLS for warmup in (True, False)],
+                    "warmup/request order mismatch",
+                )
                 for row in launch["responses"]:
-                    require(row["model"] == launch["model"] and row["block"] == launch["block"] and
-                            row["arm"] == launch["arm"], "response identity mismatch")
+                    require(
+                        row["model"] == launch["model"]
+                        and row["block"] == launch["block"]
+                        and row["arm"] == launch["arm"],
+                        "response identity mismatch",
+                    )
                     require(row["payload"]["seed"] == request_seed(summary["round"], row["block"], CELLS.index(row["cell"]), row["warmup"]), "request seed mismatch")
                     require(row["payload"]["prompt"] == tokens_by_cell[row["cell"]], "request prompt differs from frozen fixture")
-                    bench.analyze_stochastic_response(row["response"], row["payload"], row["model"] == "qwen4exp",
-                                                     sampling_qualification)
+                    bench.analyze_stochastic_response(
+                        row["response"],
+                        row["payload"],
+                        row["model"] == "qwen4exp",
+                        sampling_qualification,
+                    )
                     if not row["warmup"]:
                         records.append(row)
         require(len(manifests) == 1 and models == set(MODELS), "mixed manifests/incomplete suite")

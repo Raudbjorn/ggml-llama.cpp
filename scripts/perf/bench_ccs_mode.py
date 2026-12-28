@@ -19,7 +19,7 @@ Why this harness exists:
              fault gates, distinct ccs_mode values) and emit a Markdown + JSON
              comparison for #92's kill criterion.
 
-stdlib only. Reuses scripts/perf/gpu_tenancy.py and scripts/perf/bench_spec.py.
+stdlib only. Reuses scripts/perf/gpu_tenancy.py and scripts/perf/harness_common.py.
 """
 
 from __future__ import annotations
@@ -44,19 +44,41 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+try:
+    import gpu_faults as gf
+    from gpu_tenancy import (
+        DEFAULT_NODE,
+        EXIT_GPU_BUSY,
+        TenancyProbeError,
+        device_of,
+        probe_holders,
+    )
+    from harness_common import (
+        finish_fault_window,
+        library_path,
+        require_sole_tenancy as _require_sole_tenancy,
+        sha256_file_optional as file_sha256,
+        start_fault_window,
+    )
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import gpu_faults as gf
+    from gpu_tenancy import (
+        DEFAULT_NODE,
+        EXIT_GPU_BUSY,
+        TenancyProbeError,
+        device_of,
+        probe_holders,
+    )
+    from harness_common import (
+        finish_fault_window,
+        library_path,
+        require_sole_tenancy as _require_sole_tenancy,
+        sha256_file_optional as file_sha256,
+        start_fault_window,
+    )
 
-import bench_spec
-from gpu_tenancy import (
-    DEFAULT_NODE,
-    EXIT_GPU_BUSY,
-    TenancyProbeError,
-    describe_holders,
-    device_of,
-    probe_holders,
-)
+HERE = Path(__file__).resolve().parent
 
 EXIT_USAGE = 2
 DEFAULT_PROMPTS = HERE / "prompts.jsonl"
@@ -130,13 +152,15 @@ def require_sole_tenancy(
     probe: Callable[..., list[Any]] = probe_holders,
     sample_activity: bool = True,
 ) -> None:
-    try:
-        holders = probe(node, sample_activity=sample_activity)
-    except TenancyProbeError as exc:
-        raise HarnessError(f"Sole tenancy unproven: {exc}", EXIT_GPU_BUSY) from exc
-    if holders:
-        detail = "; ".join(describe_holders(holders))
-        raise HarnessError(f"Sole tenancy violated: {detail}", EXIT_GPU_BUSY)
+    _require_sole_tenancy(
+        node,
+        on_probe_error=lambda exc: HarnessError(f"Sole tenancy unproven: {exc}", EXIT_GPU_BUSY),
+        on_held=lambda holders: HarnessError(
+            f"Sole tenancy violated: {'; '.join(holders)}", EXIT_GPU_BUSY
+        ),
+        probe=probe,
+        sample_activity=sample_activity,
+    )
 
 
 def load_prompts(path: Path) -> list[dict[str, Any]]:
@@ -643,7 +667,7 @@ def execute_rounds(
                     timeout_s=timeout_s,
                     ignore_eos=ignore_eos,
                 )
-            except BaseException as exc:  # noqa: BLE001
+            except BaseException as exc:
                 errors[srv["name"]] = exc
 
         threads = [threading.Thread(target=worker, args=(srv,), daemon=True) for srv in servers]
@@ -1010,7 +1034,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
 
     prompts_path = Path(args.prompts).resolve()
     prompts = load_prompts(prompts_path)
-    prompts_sha256 = bench_spec.file_sha256(prompts_path)
+    prompts_sha256 = file_sha256(prompts_path)
     xe_state = read_xe_ccs_state(args.node)
     if args.expect_ccs_mode is not None and xe_state["ccs_mode"] != args.expect_ccs_mode:
         raise HarnessError(
@@ -1020,7 +1044,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
         )
 
     require_sole_tenancy(args.node)
-    before = bench_spec.start_fault_window()
+    before = start_fault_window(fault_mod=gf)
     if before.error:
         raise HarnessError(f"kernel log unreadable before launch: {before.error}")
     boot_id = read_boot_id()
@@ -1035,7 +1059,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
         {
             "name": args.name_a,
             "server_bin": str(server_bin_a),
-            "server_sha256": bench_spec.file_sha256(server_bin_a),
+            "server_sha256": file_sha256(server_bin_a),
             "model": str(model_a),
             "port": args.port_a,
             "base_url": f"http://127.0.0.1:{args.port_a}",
@@ -1057,7 +1081,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
         server_specs.append({
             "name": args.name_b,
             "server_bin": str(server_bin_b),
-            "server_sha256": bench_spec.file_sha256(server_bin_b),
+            "server_sha256": file_sha256(server_bin_b),
             "model": str(model_b),
             "port": args.port_b,
             "base_url": f"http://127.0.0.1:{args.port_b}",
@@ -1101,7 +1125,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
             proc_env = base_env.copy()
             exe_dir = Path(spec["server_bin"]).resolve().parent
             if exe_dir != Path("/usr/bin"):
-                proc_env["LD_LIBRARY_PATH"] = bench_spec.library_path(
+                proc_env["LD_LIBRARY_PATH"] = library_path(
                     str(exe_dir), proc_env.get("LD_LIBRARY_PATH", "")
                 )
             shell_cmd = build_server_shell_command(spec["args"], args.setvars)
@@ -1149,7 +1173,7 @@ def cmd_measure(args: argparse.Namespace) -> int:
     except HarnessError as exc:
         post_teardown_error = str(exc)
 
-    report = bench_spec.finish_fault_window(before, pci_bdf=xe_state["pdev"])
+    report = finish_fault_window(before, pci_bdf=xe_state["pdev"], fault_mod=gf)
 
     payload = {
         "schema": "a770-xe-ccs-mode-v1",
