@@ -110,20 +110,13 @@ void ggml_innerq_compute_k_squared_profile(
     if (probe == NULL || n_probe < 1) {
         return;
     }
-    // Pass 1: per-position sum of squares.
-    // Reuses the output array as a scratch buffer for the sum;
-    // we'll overwrite with the final 1/sqrt(1+mean) in pass 2.
     for (int d = 0; d < head_dim; ++d) {
         double sumsq = 0.0;
         for (int i = 0; i < n_probe; ++i) {
             const double v = (double) probe[i * head_dim + d];
             sumsq += v * v;
         }
-        out_scales[d] = (float)(sumsq / (double) n_probe);  // mean square
-    }
-    // Pass 2: convert mean-square to 1/sqrt(1+mean-square).
-    for (int d = 0; d < head_dim; ++d) {
-        const double ms = (double) out_scales[d];
+        const double ms = sumsq / (double) n_probe;
         out_scales[d] = (float)(1.0 / sqrt(1.0 + ms));
     }
 }
