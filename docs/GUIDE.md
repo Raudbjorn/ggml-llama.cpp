@@ -194,37 +194,14 @@ unverified model-generated reference in the research index.
 
 ## Keeping this map useful
 
-### Existing Claude/Repomix reference skills
+### Benchmark archive reference skill
 
-The local [llamacpp-a770 skill](../.claude/skills/llama.cpp-a770/SKILL.md)
-already provides a packed repository reference. Its
-[summary](../.claude/skills/llama.cpp-a770/references/summary.md) explains
-coverage and exclusions; its
-[directory index](../.claude/skills/llama.cpp-a770/references/project-structure.md)
-locates files, and its
-[tech-stack index](../.claude/skills/llama.cpp-a770/references/tech-stacks.md)
-lists detected packages. The separate
-[benchmark skill](benchmarks/.claude/skills/llama.cpp-a770-benchmarks/SKILL.md)
-provides the same search workflow for the archive.
-
-Use these existing indexes for discovery, then verify the original file.
-Their `references/files.md` packs are compressed snapshots of about 463 MB
-and 392 MB respectively. Search a specific `## File:` header instead of
-loading either pack in full:
-
-```bash
-rg -n '^## File: ggml/src/ggml-sycl/fattn.cpp$' \
-  .claude/skills/llama.cpp-a770/references/files.md
-```
-
-The root pack advertises 11,940 files and includes local benchmark material;
-that is a different scope from the 3,636 tracked-path census above. Both
-pack summaries explicitly exclude benchmark `product.json` files. Read
-those original JSON files to inspect provenance and validity diagnostics.
-The packs and their skills were inspected, not regenerated or edited during
-this curation; they were local untracked references then and are tracked
-as of PR #103. The field guides add
-task routes, synthesis and evidence caveats around these existing indexes.
+The separate [benchmark skill](benchmarks/.claude/skills/llama.cpp-a770-benchmarks/SKILL.md)
+provides a search workflow for the local benchmark archive (the older root-level
+Repomix skill pack was pruned in favor of querying the live checkout with
+`git grep` / `rg`). Search a specific `## File:` header instead of loading its
+compressed pack in full, and read original `product.json` files directly to
+inspect provenance and validity diagnostics.
 
 ### Refresh procedure
 
