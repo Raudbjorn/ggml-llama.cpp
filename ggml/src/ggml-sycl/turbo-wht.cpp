@@ -8,6 +8,23 @@
 #include "turbo-quants.hpp"
 #include "common.hpp"
 
+template <int group_size, int stage>
+static __dpct_inline__ float turbo_wht_sign(int t) {
+    if constexpr (group_size == 64) {
+        if constexpr (stage == 0) {
+            return TURBO_WHT_SIGNS1_64[t];
+        } else {
+            return TURBO_WHT_SIGNS2_64[t];
+        }
+    } else {
+        if constexpr (stage == 0) {
+            return TURBO_WHT_SIGNS1[t];
+        } else {
+            return TURBO_WHT_SIGNS2[t];
+        }
+    }
+}
+
 template <int direction, int group_size>
 static void k_turbo_wht_f32_sycl(
         const float * __restrict__ src,
@@ -33,17 +50,13 @@ static void k_turbo_wht_f32_sycl(
 
     float val = src[base + t];
 
-    if (direction == 0 && scale_inv != nullptr) {
-        val *= scale_inv[t % group_size];
+    if constexpr (direction == 0) {
+        if (scale_inv != nullptr) {
+            val *= scale_inv[t % group_size];
+        }
     }
 
-    if (group_size == 128) {
-        val *= (direction == 0) ? TURBO_WHT_SIGNS1[t] : TURBO_WHT_SIGNS2[t];
-    } else if (group_size == 64) {
-        val *= (direction == 0) ? TURBO_WHT_SIGNS1_64[t] : TURBO_WHT_SIGNS2_64[t];
-    } else {
-        val *= (direction == 0) ? TURBO_WHT_SIGNS1[t] : TURBO_WHT_SIGNS2[t];
-    }
+    val *= turbo_wht_sign<group_size, direction>(t);
 
     turbo_wht<group_size>(val, item_ct1, shared_mem);
 
@@ -51,20 +64,12 @@ static void k_turbo_wht_f32_sycl(
                                (group_size == 64)  ? 0.125f :
                                                      0.17677669529663688f;
 
-    float result;
-    if (group_size == 128) {
-        result = val * inv_sqrt *
-            ((direction == 0) ? TURBO_WHT_SIGNS2[t] : TURBO_WHT_SIGNS1[t]);
-    } else if (group_size == 64) {
-        result = val * inv_sqrt *
-            ((direction == 0) ? TURBO_WHT_SIGNS2_64[t] : TURBO_WHT_SIGNS1_64[t]);
-    } else {
-        result = val * inv_sqrt *
-            ((direction == 0) ? TURBO_WHT_SIGNS2[t] : TURBO_WHT_SIGNS1[t]);
-    }
+    float result = val * inv_sqrt * turbo_wht_sign<group_size, 1 - direction>(t);
 
-    if (direction == 1 && scale_inv != nullptr) {
-        result *= scale_inv[t % group_size];
+    if constexpr (direction == 1) {
+        if (scale_inv != nullptr) {
+            result *= scale_inv[t % group_size];
+        }
     }
 
     dst[base + t] = result;
@@ -100,6 +105,23 @@ static void submit_turbo_wht_f32_sycl(
     });
 }
 
+
+template <int group_size>
+static void dispatch_turbo_wht_dir(
+        int            direction,
+        queue_ptr      stream,
+        const float  * src_ptr,
+        float        * dst_ptr,
+        const float  * scale_inv_ptr,
+        const int64_t  n_groups,
+        const int64_t  head_dim,
+        const int64_t  groups_per_head) {
+    if (direction == 0) {
+        submit_turbo_wht_f32_sycl<0, group_size>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
+    } else {
+        submit_turbo_wht_f32_sycl<1, group_size>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
+    }
+}
 
 void ggml_sycl_op_turbo_wht(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src = dst->src[0];
@@ -138,24 +160,11 @@ void ggml_sycl_op_turbo_wht(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     const float * scale_inv_ptr  = scale_tensor ? (const float *) scale_tensor->data : nullptr;
 
     if (n_groups > 0) {
-        if (group_size == 128) {
-            if (direction == 0) {
-                submit_turbo_wht_f32_sycl<0, 128>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
-            } else {
-                submit_turbo_wht_f32_sycl<1, 128>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
-            }
-        } else if (group_size == 64) {
-            if (direction == 0) {
-                submit_turbo_wht_f32_sycl<0, 64>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
-            } else {
-                submit_turbo_wht_f32_sycl<1, 64>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
-            }
-        } else {
-            if (direction == 0) {
-                submit_turbo_wht_f32_sycl<0, 32>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
-            } else {
-                submit_turbo_wht_f32_sycl<1, 32>(stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head);
-            }
+        switch (group_size) {
+            case 128: dispatch_turbo_wht_dir<128>(direction, stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head); break;
+            case  64: dispatch_turbo_wht_dir< 64>(direction, stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head); break;
+            case  32: dispatch_turbo_wht_dir< 32>(direction, stream, src_ptr, dst_ptr, scale_inv_ptr, n_groups, head_dim, groups_per_head); break;
+            default:  GGML_ABORT("unsupported turbo_wht group_size=%d", group_size);
         }
     }
 }

@@ -4278,16 +4278,15 @@ enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct g
 // TurboQuant row dequant for the CPU backend. The ggml-base to_float is scalar (one table load and
 // multiply per value). Here the block norm is folded into the centroid table once per block and 16
 // codes at a time are looked up with an in-register permute. Each output is the same c[idx] * norm
-// product as the scalar path, so results are bit-identical. Tables mirror ggml-turbo-quant.c.
+// product as the scalar path, so results are bit-identical. Tables come from ggml-turbo-centroids.h
+// (turbo_cpu_c3 is zero-padded to 16 floats for a 512-bit vector load).
 #if defined(__AVX512F__)
-static const float turbo_cpu_c3[16] = {
-    -0.190207f, -0.118786f, -0.066822f, -0.021663f, 0.021663f, 0.066822f, 0.118786f, 0.190207f,
-};
+#define GGML_TURBO_CENTROIDS_MACROS_ONLY
+#include "../ggml-turbo-centroids.h"
+#undef GGML_TURBO_CENTROIDS_MACROS_ONLY
+static const float turbo_cpu_c3[16] = { GGML_TURBO_CENTROIDS_3BIT_INIT };
 #if TURBO4_USE_4BIT
-static const float turbo_cpu_c4[16] = {
-    -0.241529f, -0.182877f, -0.143016f, -0.111036f, -0.083292f, -0.058050f, -0.034299f, -0.011349f,
-     0.011349f,  0.034299f,  0.058050f,  0.083292f,  0.111036f,  0.143016f,  0.182877f,  0.241529f,
-};
+static const float turbo_cpu_c4[16] = { GGML_TURBO_CENTROIDS_4BIT_INIT };
 // 16 nibbles (8 bytes, element 2i in the low nibble of byte i) -> 16 int32 lanes
 static inline __m512i turbo_cpu_nib16(const uint8_t * p) {
     const __m128i b = _mm_loadl_epi64((const __m128i *) p);
