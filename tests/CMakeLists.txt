@@ -432,11 +432,37 @@ llama_build_and_test(test-speculative-logits.cpp ARGS --self-test)
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if (Python3_Interpreter_FOUND)
-    llama_test_cmd(${Python3_EXECUTABLE} NAME test-spec-distribution-oracle LABEL python
-        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} ARGS -m unittest scripts.test_spec_distribution_oracle)
-    if (EXISTS "${PROJECT_SOURCE_DIR}/scripts/test_collect_sbom.py")
-        llama_test_cmd(${Python3_EXECUTABLE} NAME test-collect-sbom LABEL python
-            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} ARGS -m unittest scripts.test_collect_sbom)
+    # Offline unit suites (<5s each; no GPU or network). Slower suites
+    # (test_bench_spec, test_bench_spec_speed, test_check_apiabi) remain
+    # runnable via `python3 -m unittest` directly.
+    set(LLAMA_PYTHON_SCRIPT_TESTS
+        "test-spec-distribution-oracle:test_spec_distribution_oracle"
+        "test-collect-sbom:test_collect_sbom"
+        "test-bench-a770-fork-unique:test_bench_a770_fork_unique"
+        "test-bench-ccs-mode:test_bench_ccs_mode"
+        "test-bench-submission:test_bench_submission"
+        "test-bench-sycl-cold-jit:test_bench_sycl_cold_jit"
+        "test-gpu-faults:test_gpu_faults"
+        "test-gpu-tenancy:test_gpu_tenancy"
+        "test-server-state-roundtrip:test_server_state_roundtrip"
+        "test-spec-cycle-log:test_spec_cycle_log"
+        "test-spec-distribution:test_spec_distribution"
+        "test-sweep-a770-mmvq-geometry:test_sweep_a770_mmvq_geometry"
+    )
+    foreach(PY_TEST_SPEC ${LLAMA_PYTHON_SCRIPT_TESTS})
+        string(REPLACE ":" ";" PY_TEST_PARTS "${PY_TEST_SPEC}")
+        list(GET PY_TEST_PARTS 0 PY_TEST_NAME)
+        list(GET PY_TEST_PARTS 1 PY_TEST_MOD)
+        if (EXISTS "${PROJECT_SOURCE_DIR}/scripts/${PY_TEST_MOD}.py")
+            llama_test_cmd(${Python3_EXECUTABLE} NAME ${PY_TEST_NAME} LABEL python
+                WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} ARGS -m unittest scripts.${PY_TEST_MOD})
+            set_tests_properties(${PY_TEST_NAME} PROPERTIES TIMEOUT 60)
+        endif()
+    endforeach()
+    if (EXISTS "${PROJECT_SOURCE_DIR}/scripts/test_index_benchmarks.py")
+        llama_test_cmd(${Python3_EXECUTABLE} NAME test-index-benchmarks LABEL python
+            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/scripts ARGS -m unittest test_index_benchmarks)
+        set_tests_properties(test-index-benchmarks PROPERTIES TIMEOUT 60)
     endif()
 endif()
 
@@ -620,7 +646,7 @@ endif()
 
 # Fork-specific TurboQuant and SYCL tests.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(P45A_DEPS bash jq timeout sha256sum ldd fuser git realpath stat grep hostname
+    set(P45A_DEPS bash jq timeout sha256sum ldd git realpath stat grep hostname
         find cut sed sort tail env dirname mktemp rm mkdir ln cat chmod mv cp)
     foreach (P45A_DEP ${P45A_DEPS})
         find_program(P45A_TEST_${P45A_DEP} NAMES ${P45A_DEP})
@@ -675,51 +701,85 @@ if (GGML_OPENVINO AND GGML_CPU AND NOT GGML_BACKEND_DL AND (NOT WIN32 OR NOT BUI
 endif()
 
 if (GGML_SYCL AND NOT GGML_SYCL_SEPARATE_BUILD)
-    add_executable(test-sycl-turbo test-sycl-turbo.cpp)
-    target_link_libraries(test-sycl-turbo PRIVATE llama-common ggml-sycl)
-    add_test(NAME test-sycl-turbo COMMAND test-sycl-turbo)
+    # NOTE: linking only ggml-sycl does NOT bring in ggml/include (that dir is exported PUBLIC
+    # by the `ggml`/`ggml-base` targets only, see ggml/src/CMakeLists.txt); a test that links
+    # ggml-sycl alone gets zero -I flags and silently falls through to the C compiler's system
+    # include path. On this machine that resolves to an unrelated system-installed
+    # llama.cpp-openvino package's stale /usr/include/ggml*.h instead of this tree's headers -
+    # a silent ABI/declaration mismatch, not a build error, so every SYCL test target links
+    # `ggml` explicitly here.
+    #
+    # GPU tests pass GPU so ctest serializes device access via RESOURCE_LOCK sycl0 and bounds
+    # silent xe LR-queue stalls with an explicit TIMEOUT. Host-only tests omit GPU so they can
+    # run in parallel without locking the device.
+    function(llama_add_sycl_test name source)
+        set(options GPU FSYCL)
+        set(oneValueArgs TIMEOUT SKIP_RETURN_CODE)
+        set(multiValueArgs LINK INCLUDE_DIRS ARGS)
+        cmake_parse_arguments(SYCL_TEST "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
-    add_executable(test-stress-context test-stress-context.cpp)
-    target_link_libraries(test-stress-context PRIVATE llama-common ggml-sycl)
-    add_test(NAME test-stress-context COMMAND test-stress-context)
+        add_executable(${name} ${source})
+        target_link_libraries(${name} PRIVATE ggml ggml-sycl ${SYCL_TEST_LINK})
+        if (SYCL_TEST_INCLUDE_DIRS)
+            target_include_directories(${name} PRIVATE ${SYCL_TEST_INCLUDE_DIRS})
+        endif()
+        if (SYCL_TEST_FSYCL)
+            # Headers pulling in <sycl/sycl.hpp> / <oneapi/mkl.hpp> need -fsycl, MKL SYCL,
+            # and the directory-scoped ggml-sycl compile definitions that are not propagated
+            # transitively to consumers in tests/.
+            target_compile_options(${name} PRIVATE -fsycl)
+            target_link_options(${name} PRIVATE -fsycl)
+            if (GGML_SYCL_TARGET STREQUAL "INTEL")
+                target_compile_definitions(${name} PRIVATE GGML_SYCL_WARP_SIZE=16)
+            endif()
+            if (GGML_SYCL_F16)
+                target_compile_definitions(${name} PRIVATE GGML_SYCL_F16)
+            endif()
+            target_link_libraries(${name} PRIVATE MKL::MKL_SYCL::BLAS)
+        endif()
 
-    add_executable(test-sycl-fuzz test-sycl-fuzz.cpp)
-    target_link_libraries(test-sycl-fuzz PRIVATE llama-common ggml-sycl)
-    add_test(NAME test-sycl-fuzz COMMAND test-sycl-fuzz)
+        add_test(NAME ${name} COMMAND ${name} ${SYCL_TEST_ARGS})
+        if (NOT DEFINED SYCL_TEST_TIMEOUT)
+            if (SYCL_TEST_GPU)
+                set(SYCL_TEST_TIMEOUT 120)
+            else()
+                set(SYCL_TEST_TIMEOUT 60)
+            endif()
+        endif()
+        set_tests_properties(${name} PROPERTIES LABELS sycl TIMEOUT ${SYCL_TEST_TIMEOUT})
+        if (SYCL_TEST_GPU)
+            set_tests_properties(${name} PROPERTIES RESOURCE_LOCK sycl0)
+        endif()
+        if (DEFINED SYCL_TEST_SKIP_RETURN_CODE)
+            set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE ${SYCL_TEST_SKIP_RETURN_CODE})
+        endif()
+    endfunction()
 
-    add_executable(test-sycl-stress-deep test-sycl-stress-deep.cpp)
-    target_link_libraries(test-sycl-stress-deep PRIVATE llama-common ggml-sycl)
-    add_test(NAME test-sycl-stress-deep COMMAND test-sycl-stress-deep)
+    llama_add_sycl_test(test-sycl-turbo test-sycl-turbo.cpp GPU TIMEOUT 180 LINK llama-common)
+    llama_add_sycl_test(test-stress-context test-stress-context.cpp GPU TIMEOUT 180 LINK llama-common)
+    llama_add_sycl_test(test-sycl-fuzz test-sycl-fuzz.cpp GPU TIMEOUT 300 LINK llama-common)
+    llama_add_sycl_test(test-sycl-stress-deep test-sycl-stress-deep.cpp GPU TIMEOUT 600 LINK llama-common)
 
-    # xe KMD runtime defaults: pure sysfs/env logic, no GPU needed (see the note below
-    # about linking `ggml` explicitly for the include path). Linux only: the probe is a
-    # stub elsewhere and the test builds a fake sysfs tree with symlinks.
+    # xe KMD runtime defaults: pure sysfs/env logic, no GPU needed.
+    # Linux only: the probe is a stub elsewhere and the test builds a fake sysfs tree with symlinks.
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        add_executable(test-sycl-xe-defaults test-sycl-xe-defaults.cpp)
-        target_link_libraries(test-sycl-xe-defaults PRIVATE ggml ggml-sycl)
-        target_include_directories(test-sycl-xe-defaults PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
-        add_test(NAME test-sycl-xe-defaults COMMAND test-sycl-xe-defaults)
-        set_property(TEST test-sycl-xe-defaults PROPERTY LABELS sycl)
+        llama_add_sycl_test(test-sycl-xe-defaults test-sycl-xe-defaults.cpp TIMEOUT 60
+            INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
     endif()
 
-    add_executable(test-sycl-turbo-correctness test-sycl-turbo-correctness.cpp)
-    target_link_libraries(test-sycl-turbo-correctness PRIVATE llama llama-common ggml-cpu ggml-sycl)
-    add_test(NAME test-sycl-turbo-correctness COMMAND test-sycl-turbo-correctness)
-    set_property(TEST test-sycl-turbo-correctness PROPERTY LABELS sycl)
-    set_property(TEST test-sycl-turbo-correctness PROPERTY TIMEOUT 180)
+    llama_add_sycl_test(test-sycl-turbo-correctness test-sycl-turbo-correctness.cpp
+        GPU TIMEOUT 180 LINK llama llama-common ggml-cpu)
     # Distinct multipliers catch both K/V tag mistakes and selection of the wrong V setting.
     set_property(TEST test-sycl-turbo-correctness PROPERTY ENVIRONMENT
                  "GGML_SYCL_TURBO_NORM_ALPHA_V=0.5;GGML_SYCL_TURBO4_NORM_ALPHA_V=2")
+
     # GGML_SYCL_FA_LARGE_GRF: the pure parse and launch decision, no GPU needed.
-    add_executable(test-sycl-fa-large-grf test-sycl-fa-large-grf.cpp)
-    target_link_libraries(test-sycl-fa-large-grf PRIVATE ggml ggml-sycl)
-    target_include_directories(test-sycl-fa-large-grf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
-    add_test(NAME test-sycl-fa-large-grf COMMAND test-sycl-fa-large-grf)
-    set_property(TEST test-sycl-fa-large-grf PROPERTY LABELS sycl)
-    add_executable(test-sycl-decode-fusions test-sycl-decode-fusions.cpp)
-    target_link_libraries(test-sycl-decode-fusions PRIVATE ggml ggml-cpu ggml-sycl)
-    add_test(NAME test-sycl-decode-fusions COMMAND test-sycl-decode-fusions)
-    set_tests_properties(test-sycl-decode-fusions PROPERTIES LABELS sycl TIMEOUT 120 RESOURCE_LOCK sycl0)
+    llama_add_sycl_test(test-sycl-fa-large-grf test-sycl-fa-large-grf.cpp TIMEOUT 60
+        INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
+
+    llama_add_sycl_test(test-sycl-decode-fusions test-sycl-decode-fusions.cpp
+        GPU TIMEOUT 120 LINK ggml-cpu)
+
     if (GGML_SYCL_FA_LARGE_GRF)
         # The oracle with the 256-GRF tile variants selected and the FA geometry profile on;
         # the wrapper requires the selection signal (a TILE prefill launch at grf=256, or the
@@ -727,90 +787,46 @@ if (GGML_SYCL AND NOT GGML_SYCL_SEPARATE_BUILD)
         add_test(NAME test-sycl-turbo-correctness-large-grf
                  COMMAND ${CMAKE_COMMAND} -DORACLE=$<TARGET_FILE:test-sycl-turbo-correctness>
                          -P ${CMAKE_CURRENT_SOURCE_DIR}/check-sycl-fa-large-grf.cmake)
-        set_property(TEST test-sycl-turbo-correctness-large-grf PROPERTY LABELS sycl)
-        set_property(TEST test-sycl-turbo-correctness-large-grf PROPERTY TIMEOUT 660)
+        set_tests_properties(test-sycl-turbo-correctness-large-grf PROPERTIES
+            LABELS sycl TIMEOUT 660 RESOURCE_LOCK sycl0)
     endif()
 
-    # NOTE: linking only ggml-sycl does NOT bring in ggml/include (that dir is exported PUBLIC
-    # by the `ggml`/`ggml-base` targets only, see ggml/src/CMakeLists.txt); a test that links
-    # ggml-sycl alone gets zero -I flags and silently falls through to the C compiler's system
-    # include path. On this machine that resolves to an unrelated system-installed
-    # llama.cpp-openvino package's stale /usr/include/ggml*.h instead of this tree's headers -
-    # a silent ABI/declaration mismatch, not a build error, so every one of these targets must
-    # also link `ggml` explicitly.
-    add_executable(test-sycl-fusion-eligibility test-sycl-fusion-eligibility.cpp)
-    # fusion.hpp pulls in <sycl/sycl.hpp> and <oneapi/mkl.hpp> via common.hpp/dpct/helper.hpp,
-    # so this translation unit needs -fsycl and the MKL SYCL headers itself; linking against
-    # ggml-sycl does not propagate its PRIVATE compile options/includes to consumers.
-    target_compile_options(test-sycl-fusion-eligibility PRIVATE "-fsycl")
-    target_link_options(test-sycl-fusion-eligibility PRIVATE "-fsycl")
-    # common.hpp also reaches for the private ggml-impl.h (ggml/src, not the public ggml/include).
-    target_include_directories(test-sycl-fusion-eligibility PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
-    # common.hpp needs the same directory-scoped defines ggml/src/ggml-sycl/CMakeLists.txt sets
-    # via add_compile_definitions() for its own translation units, which (being directory-scoped,
-    # not target-scoped) do not reach this file's separate directory/target at all.
-    if (GGML_SYCL_TARGET STREQUAL "INTEL")
-        target_compile_definitions(test-sycl-fusion-eligibility PRIVATE GGML_SYCL_WARP_SIZE=16)
-    endif()
-    if (GGML_SYCL_F16)
-        target_compile_definitions(test-sycl-fusion-eligibility PRIVATE GGML_SYCL_F16)
-    endif()
-    target_link_libraries(test-sycl-fusion-eligibility PRIVATE ggml ggml-sycl MKL::MKL_SYCL::BLAS)
-    add_test(NAME test-sycl-fusion-eligibility COMMAND test-sycl-fusion-eligibility)
-    set_property(TEST test-sycl-fusion-eligibility PROPERTY LABELS sycl)
+    # Pure host fusion eligibility check (no GPU needed).
+    llama_add_sycl_test(test-sycl-fusion-eligibility test-sycl-fusion-eligibility.cpp
+        FSYCL TIMEOUT 60 INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
 
     if (NOT GGML_SYCL_XMX_GATHER_EFFECTIVE STREQUAL "OFF")
-        add_executable(test-sycl-grouped-gemm test-sycl-grouped-gemm.cpp)
-        target_compile_options(test-sycl-grouped-gemm PRIVATE -fsycl)
-        target_link_options(test-sycl-grouped-gemm PRIVATE -fsycl)
-        target_compile_definitions(test-sycl-grouped-gemm PRIVATE GGML_SYCL_WARP_SIZE=16)
-        if (GGML_SYCL_F16)
-            target_compile_definitions(test-sycl-grouped-gemm PRIVATE GGML_SYCL_F16)
-        endif()
-        target_include_directories(test-sycl-grouped-gemm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
-        target_link_libraries(test-sycl-grouped-gemm PRIVATE ggml ggml-sycl MKL::MKL_SYCL::BLAS)
-        add_test(NAME test-sycl-grouped-gemm COMMAND test-sycl-grouped-gemm)
-        set_tests_properties(test-sycl-grouped-gemm PROPERTIES LABELS sycl SKIP_RETURN_CODE 77 TIMEOUT 180 RESOURCE_LOCK sycl0)
+        llama_add_sycl_test(test-sycl-grouped-gemm test-sycl-grouped-gemm.cpp
+            GPU FSYCL TIMEOUT 180 SKIP_RETURN_CODE 77
+            INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
     endif()
 
-    add_executable(test-sycl-fattn-mkl-policy test-sycl-fattn-mkl-policy.cpp)
-    target_include_directories(test-sycl-fattn-mkl-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-sycl)
-    target_link_libraries(test-sycl-fattn-mkl-policy PRIVATE ggml ggml-sycl)
-    add_test(NAME test-sycl-fattn-mkl-policy COMMAND test-sycl-fattn-mkl-policy)
-    set_property(TEST test-sycl-fattn-mkl-policy PROPERTY LABELS sycl)
+    # Pure host MKL flash-attention routing policy check (no GPU needed).
+    llama_add_sycl_test(test-sycl-fattn-mkl-policy test-sycl-fattn-mkl-policy.cpp TIMEOUT 60
+        INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-sycl)
 
-    add_executable(test-sycl-status-propagation test-sycl-status-propagation.cpp)
-    target_link_libraries(test-sycl-status-propagation PRIVATE ggml ggml-sycl)
-    add_test(NAME test-sycl-status-propagation COMMAND test-sycl-status-propagation)
-    set_property(TEST test-sycl-status-propagation PROPERTY LABELS sycl)
+    llama_add_sycl_test(test-sycl-status-propagation test-sycl-status-propagation.cpp
+        GPU TIMEOUT 120)
 
-    add_executable(test-sycl-graph-update-guard test-sycl-graph-update-guard.cpp)
-    target_include_directories(test-sycl-graph-update-guard PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src
-        ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-sycl)
-    target_link_libraries(test-sycl-graph-update-guard PRIVATE ggml ggml-sycl)
-    add_test(NAME test-sycl-graph-update-guard COMMAND test-sycl-graph-update-guard)
-    set_property(TEST test-sycl-graph-update-guard PROPERTY LABELS sycl)
+    # Exercises both host topology gate and live SYCL multi-shape replay on SYCL0.
+    llama_add_sycl_test(test-sycl-graph-update-guard test-sycl-graph-update-guard.cpp
+        GPU TIMEOUT 120
+        INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src/ggml-sycl)
 
-    add_executable(test-sycl-persistent-cache-guard test-sycl-persistent-cache-guard.cpp)
-    target_include_directories(test-sycl-persistent-cache-guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
-    target_link_libraries(test-sycl-persistent-cache-guard PRIVATE ggml ggml-sycl)
-    add_test(NAME test-sycl-persistent-cache-guard COMMAND test-sycl-persistent-cache-guard)
-    set_property(TEST test-sycl-persistent-cache-guard PROPERTY LABELS sycl)
+    # Exercises both host cache decision matrix and live SYCL BF16 kernel on SYCL0.
+    llama_add_sycl_test(test-sycl-persistent-cache-guard test-sycl-persistent-cache-guard.cpp
+        GPU TIMEOUT 120 INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
 
-    # scheduler refuses an in-place op assigned to a backend that cannot reach its destination
-    add_executable(test-sycl-sched-inplace-guard test-sycl-sched-inplace-guard.cpp)
-    target_link_libraries(test-sycl-sched-inplace-guard PRIVATE ggml ggml-sycl)
-    add_test(NAME test-sycl-sched-inplace-guard COMMAND test-sycl-sched-inplace-guard)
-    set_property(TEST test-sycl-sched-inplace-guard PROPERTY LABELS sycl)
+    # Scheduler refuses an in-place op assigned to a backend that cannot reach its destination.
+    llama_add_sycl_test(test-sycl-sched-inplace-guard test-sycl-sched-inplace-guard.cpp
+        GPU TIMEOUT 120)
 
     # DSV4 rollback bookkeeping under a graph failure reported asynchronously:
     # needs a SYCL device for the injection and the generated DSV4 test model.
     if (DEFINED MODEL_DIR)
-        add_executable(test-dsv4-async-failure test-dsv4-async-failure.cpp)
-        target_link_libraries(test-dsv4-async-failure PRIVATE llama ggml ggml-sycl)
-        add_test(NAME test-dsv4-async-failure COMMAND test-dsv4-async-failure -m "${MODEL_DIR}/deepseek4-moe.gguf")
-        set_tests_properties(test-dsv4-async-failure PROPERTIES LABELS sycl FIXTURES_REQUIRED generate-models)
+        llama_add_sycl_test(test-dsv4-async-failure test-dsv4-async-failure.cpp
+            GPU TIMEOUT 180 LINK llama ARGS -m "${MODEL_DIR}/deepseek4-moe.gguf")
+        set_tests_properties(test-dsv4-async-failure PROPERTIES FIXTURES_REQUIRED generate-models)
     endif()
 endif()
 
