@@ -40,6 +40,32 @@ static void test_turbo_type_predicate() {
     check(ggml_type_is_turbo(GGML_TYPE_Q8_0),     0, "q8_0 is not a turbo KV type");
     check(ggml_type_is_turbo(GGML_TYPE_TQ3_1S),   0, "turbo weight types are not turbo KV types");
     check(ggml_type_is_turbo(GGML_TYPE_TQ3_4S),   0, "TQ3_4S is a weight type, not a KV type");
+
+    check(llama_kv_cache_is_cpu_only_turbo(GGML_TYPE_TURBO5_0), 1, "turbo5 is CPU-only turbo");
+    check(llama_kv_cache_is_cpu_only_turbo(GGML_TYPE_TURBO6_0), 1, "turbo6 is CPU-only turbo");
+    check(llama_kv_cache_is_cpu_only_turbo(GGML_TYPE_TURBO2_0), 0, "turbo2 is not CPU-only turbo");
+    check(llama_kv_cache_is_cpu_only_turbo(GGML_TYPE_TURBO3_0), 0, "turbo3 is not CPU-only turbo");
+    check(llama_kv_cache_is_cpu_only_turbo(GGML_TYPE_TURBO4_0), 0, "turbo4 is not CPU-only turbo");
+    check(llama_kv_cache_is_cpu_only_turbo(GGML_TYPE_Q8_0),     0, "q8_0 is not CPU-only turbo");
+
+    check((int) llama_kv_cache_turbo_pad_head_dim(0),     0, "pad head_dim 0 -> 0");
+    check((int) llama_kv_cache_turbo_pad_head_dim(48),  128, "pad head_dim 48 -> 128");
+    check((int) llama_kv_cache_turbo_pad_head_dim(64),  128, "pad head_dim 64 -> 128");
+    check((int) llama_kv_cache_turbo_pad_head_dim(128), 128, "pad head_dim 128 -> 128");
+    check((int) llama_kv_cache_turbo_pad_head_dim(129), 256, "pad head_dim 129 -> 256");
+    check((int) llama_kv_cache_turbo_pad_head_dim(192), 256, "pad head_dim 192 -> 256");
+    check((int) llama_kv_cache_turbo_pad_head_dim(576), 640, "pad head_dim 576 -> 640");
+}
+
+static void test_innerq_env_enabled() {
+    const auto saved = common_get_env("LLAMA_ENABLE_INNERQ");
+    common_set_env("LLAMA_ENABLE_INNERQ", "");
+    check(llama_turbo_innerq_env_enabled() ? 1 : 0, 0, "unset LLAMA_ENABLE_INNERQ is disabled");
+    common_set_env("LLAMA_ENABLE_INNERQ", "0");
+    check(llama_turbo_innerq_env_enabled() ? 1 : 0, 0, "LLAMA_ENABLE_INNERQ=0 is disabled");
+    common_set_env("LLAMA_ENABLE_INNERQ", "1");
+    check(llama_turbo_innerq_env_enabled() ? 1 : 0, 1, "LLAMA_ENABLE_INNERQ=1 is enabled");
+    common_set_env("LLAMA_ENABLE_INNERQ", saved);
 }
 
 static void test_adaptive_mode_matrix() {
@@ -483,6 +509,7 @@ static void test_extreme_gqa_warning() {
 
 int main() {
     test_turbo_type_predicate();
+    test_innerq_env_enabled();
     test_adaptive_mode_matrix();
     // auto-enable path (env unset)
     check(llama_kv_cache_adaptive_mode(nullptr, GGML_TYPE_TURBO2_0, 32), 7, "turbo2 V, 32 layers auto-enables Boundary V");

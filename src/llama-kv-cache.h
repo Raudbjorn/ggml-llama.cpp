@@ -113,6 +113,16 @@ bool llama_kv_cache_adaptive_mode_changes_v(int mode);
 bool llama_kv_cache_auto_asymmetric_turbo_k(
     bool disabled, uint32_t gqa_ratio, bool is_qwen_family, ggml_type type_k, ggml_type type_v);
 
+// TurboQuant groups are 128-element WHT blocks; round a head dimension up to the next multiple of 128.
+inline uint32_t llama_kv_cache_turbo_pad_head_dim(uint32_t head_dim) {
+    return ((head_dim + 127u) / 128u) * 128u;
+}
+
+// True for TurboQuant KV types implemented on CPU only (cannot be written via GPU SET_ROWS).
+inline bool llama_kv_cache_is_cpu_only_turbo(ggml_type type) {
+    return type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0;
+}
+
 // Per-head K/V widths a cache layer stores. A turbo side pads to the next multiple of 128
 // (full WHT groups). On a GPU device a non-MLA layer with equal head dims and a GPU-supported
 // turbo side pads both sides, so flash attention sees matching 128-aligned dims; on the CPU
@@ -535,8 +545,8 @@ private:
     llama_turbo_innerq_runtime_state turbo_innerq_runtime;
 
     // Per-context InnerQ opt-in flag. Set once at construction from the
-    // canonical LLAMA_ENABLE_INNERQ env gate (mirrors llama-context.cpp
-    // innerq_env_enabled and ggml_innerq_state_decide's env-var half).
+    // canonical LLAMA_ENABLE_INNERQ env gate (llama_turbo_innerq_env_enabled,
+    // matching ggml_innerq_state_decide's env-var half).
     // When false, get_turbo_innerq_scale_inv() returns nullptr so the
     // graph-build src[1] matches the off-by-default pre-P3.2.4a baseline.
     bool innerq_active = false;

@@ -15,6 +15,9 @@ struct llama_turbo_innerq_runtime_snapshot {
     bool   freeze_last_good = false;
 };
 
+// Canonical LLAMA_ENABLE_INNERQ opt-in gate: enabled iff set, non-empty, and not starting with '0'.
+bool llama_turbo_innerq_env_enabled();
+
 class llama_turbo_innerq_runtime_state {
 public:
     llama_turbo_innerq_runtime_state();

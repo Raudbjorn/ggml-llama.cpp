@@ -1,6 +1,12 @@
 #include "llama-turbo-innerq-runtime.h"
 
 #include <algorithm>
+#include <cstdlib>
+
+bool llama_turbo_innerq_env_enabled() {
+    const char * env = std::getenv("LLAMA_ENABLE_INNERQ");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+}
 
 llama_turbo_innerq_runtime_state::llama_turbo_innerq_runtime_state() {
     state.scale_inv.fill(1.0f);
