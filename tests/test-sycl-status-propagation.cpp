@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-sycl.h"
 #include "ggml.h"
+#include "sycl-test-helpers.h"
 
 #include "../ggml/src/ggml-sycl/ggml-sycl-test.h"
 
@@ -46,18 +47,6 @@ static bool expect_cause(const char * step, ggml_backend_sycl_failure_cause actu
     std::fprintf(stderr, "%s: expected cause %d, got %d\n",
                  step, (int) expected, (int) actual);
     return false;
-}
-
-static void set_env_var(const char * name, const char * value) {
-#ifdef _WIN32
-    _putenv_s(name, value ? value : "");
-#else
-    if (value == nullptr) {
-        unsetenv(name);
-    } else {
-        setenv(name, value, 1);
-    }
-#endif
 }
 
 } // namespace
@@ -155,15 +144,15 @@ int main() {
 
     // Synthetic runtime fault via GGML_SYCL_FAULT_INJECT=1: must return FAILED
     // with cause OTHER without aborting, then recover cleanly once cleared.
-    set_env_var("GGML_SYCL_FAULT_INJECT", "1");
-    set_env_var("GGML_SYCL_FAULT_INJECT_CAUSE", nullptr);
+    sycl_test::set_env_var("GGML_SYCL_FAULT_INJECT", "1");
+    sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT_CAUSE");
     if (!expect_status("synthetic runtime fault async submit",
                        ggml_backend_graph_compute_async(resources.backend, graph),
                        GGML_STATUS_FAILED)) {
-        set_env_var("GGML_SYCL_FAULT_INJECT", nullptr);
+        sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT");
         return 1;
     }
-    set_env_var("GGML_SYCL_FAULT_INJECT", nullptr);
+    sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT");
     {
         const ggml_backend_sycl_failure f = ggml_backend_sycl_consume_last_failure(resources.backend);
         if (!expect_status("synthetic runtime fault status", f.status, GGML_STATUS_FAILED) ||
@@ -180,17 +169,17 @@ int main() {
     // Synthetic device_lost fault (Guardrail A): sets per-device lost latch so
     // subsequent ops/sync/teardown short-circuit without hanging, and fresh
     // ggml_backend_sycl_init(0) resets the latch for recovery.
-    set_env_var("GGML_SYCL_FAULT_INJECT", "1");
-    set_env_var("GGML_SYCL_FAULT_INJECT_CAUSE", "device_lost");
+    sycl_test::set_env_var("GGML_SYCL_FAULT_INJECT", "1");
+    sycl_test::set_env_var("GGML_SYCL_FAULT_INJECT_CAUSE", "device_lost");
     if (!expect_status("synthetic device_lost fault async submit",
                        ggml_backend_graph_compute_async(resources.backend, graph),
                        GGML_STATUS_FAILED)) {
-        set_env_var("GGML_SYCL_FAULT_INJECT", nullptr);
-        set_env_var("GGML_SYCL_FAULT_INJECT_CAUSE", nullptr);
+        sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT");
+        sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT_CAUSE");
         return 1;
     }
-    set_env_var("GGML_SYCL_FAULT_INJECT", nullptr);
-    set_env_var("GGML_SYCL_FAULT_INJECT_CAUSE", nullptr);
+    sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT");
+    sycl_test::unset_env_var("GGML_SYCL_FAULT_INJECT_CAUSE");
     {
         const ggml_backend_sycl_failure f = ggml_backend_sycl_consume_last_failure(resources.backend);
         if (!expect_status("synthetic device_lost status", f.status, GGML_STATUS_FAILED) ||

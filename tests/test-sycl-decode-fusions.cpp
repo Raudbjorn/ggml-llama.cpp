@@ -2,6 +2,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
+#include "sycl-test-helpers.h"
 
 #include "../ggml/src/ggml-backend-impl.h"
 
@@ -18,33 +19,12 @@ namespace {
 
 int g_failures = 0;
 
-struct metrics {
-    float max_abs = 0.0f;
-    float nmse    = 0.0f;
-    float cosine  = 1.0f;
-};
+using metrics = sycl_test::compare_metrics;
 
-metrics compare_f32(const std::vector<float> & a, const std::vector<float> & b) {
-    metrics m;
-    double err2 = 0.0;
-    double dot  = 0.0;
-    double na   = 0.0;
-    double nb   = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const float diff = std::fabs(a[i] - b[i]);
-        if (std::isnan(diff) || diff > m.max_abs) {
-            m.max_abs = diff;
-        }
-        err2 += (double) diff * (double) diff;
-        dot  += (double) a[i] * (double) b[i];
-        na   += (double) a[i] * (double) a[i];
-        nb   += (double) b[i] * (double) b[i];
-    }
-    if (na > 0.0) {
-        m.nmse = (float) (err2 / na);
-    }
-    if (na > 0.0 && nb > 0.0) {
-        m.cosine = (float) (dot / (std::sqrt(na) * std::sqrt(nb)));
+metrics compare_f32(const std::vector<float> & ref, const std::vector<float> & got) {
+    metrics m = sycl_test::compare_f32(got, ref);
+    if (m.finite && m.max_abs == 0.0 && m.cosine == 0.0) {
+        m.cosine = 1.0;
     }
     return m;
 }
@@ -58,8 +38,9 @@ std::vector<float> make_sin_vec(size_t n, float scale, float phase) {
 }
 
 bool check_result(const char * name, const metrics & vs_cpu, float nmse_tol, float min_cos, float det_diff) {
-    const bool ok = !std::isnan(vs_cpu.max_abs) && !std::isnan(vs_cpu.nmse) &&
-                    vs_cpu.nmse <= nmse_tol && vs_cpu.cosine >= min_cos && det_diff == 0.0f;
+    const bool ok = vs_cpu.finite &&
+                    vs_cpu.nmse <= nmse_tol && vs_cpu.cosine >= min_cos &&
+                    std::isfinite(det_diff) && det_diff == 0.0f;
     printf("[%s] %-40s nmse=%.3e max_abs=%.3e cos=%.7f det=%.1e\n",
            ok ? "PASS" : "FAIL", name, vs_cpu.nmse, vs_cpu.max_abs, vs_cpu.cosine, det_diff);
     if (!ok) {

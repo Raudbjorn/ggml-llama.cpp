@@ -2,6 +2,7 @@
 #include "ggml-sycl.h"
 #include "ggml.h"
 #include "graph-topology.hpp"
+#include "sycl-test-helpers.h"
 
 #include <cmath>
 #include <cstdio>
@@ -16,18 +17,6 @@ static bool check(bool cond, const char * msg) {
         return false;
     }
     return true;
-}
-
-static void set_env_var(const char * name, const char * value) {
-#ifdef _WIN32
-    _putenv_s(name, value ? value : "");
-#else
-    if (value == nullptr) {
-        unsetenv(name);
-    } else {
-        setenv(name, value, 1);
-    }
-#endif
 }
 
 struct host_graph_fixture {
@@ -230,9 +219,9 @@ static bool run_shape_phase(
 }
 
 static bool test_live_sycl_varying_shapes() {
-    set_env_var("GGML_SYCL_ENABLE_GRAPH", "1");
-    set_env_var("GGML_SYCL_GRAPH_MIN_NODES", "1");
-    set_env_var("GGML_SYCL_GRAPH_RECORD_THRESHOLD", "2");
+    sycl_test::set_env_var("GGML_SYCL_ENABLE_GRAPH", "1");
+    sycl_test::set_env_var("GGML_SYCL_GRAPH_MIN_NODES", "1");
+    sycl_test::set_env_var("GGML_SYCL_GRAPH_RECORD_THRESHOLD", "2");
     ggml_backend_t backend = ggml_backend_sycl_init(0);
     if (!check(backend != nullptr, "ggml_backend_sycl_init(0)")) {
         return false;
