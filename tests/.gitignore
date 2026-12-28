@@ -5,6 +5,7 @@
 !fusion/
 !llama-context/
 !test-backend-ops/
+!xe-repro/
 *.o
 ggml-common.h
 **/*.swp

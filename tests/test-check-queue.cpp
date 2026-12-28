@@ -9,7 +9,7 @@ static int probe_printf(const char * format, ...);
 
 #define main check_queue_main
 #define printf probe_printf
-#include "../check_queue.cpp"
+#include "xe-repro/check_queue.cpp"
 #undef printf
 #undef main
 

@@ -42,11 +42,11 @@
 
 # Build Artifacts
 
-/check_queue
-/repro_l0
-/repro_bcs_reset
-/bcs_owned_memory_control
-/repro_mem_pressure
+/tests/xe-repro/check_queue
+/tests/xe-repro/repro_l0
+/tests/xe-repro/repro_bcs_reset
+/tests/xe-repro/bcs_owned_memory_control
+/tests/xe-repro/repro_mem_pressure
 /tags
 /.build/
 /build*
