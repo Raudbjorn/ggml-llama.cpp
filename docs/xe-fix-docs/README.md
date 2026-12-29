@@ -43,12 +43,12 @@ the blitter's KMD-submitted command buffer while its job is pending; the blitter
 scratch zeros, halts on the next mapped allocation, the host stalls, and the next LR-mode
 suspend produces the `Engine reset` after the 640 ms preempt timeout. Compute is on direct
 submission and unaffected. Evidence, runs X1/X4/X5 and the fix ladder:
-[`docs/research/xe-kmd-bcs-copy-engine-2026-09-30.md`](../research/xe-kmd-bcs-copy-engine-2026-09-30.md).
+[`docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md`](../research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md).
 The fork now defaults `UR_L0_USE_COPY_ENGINE=0` on xe by itself (`ggml/src/ggml-sycl/xe-kmd.cpp`),
 and `--load-mode none` removes the per-copy userptr imports (pinned `SYCL_Host` experts).
 NEO master (`8ae033266e`) still fails the same way (X7A); an 11-line NEO patch that retries
 the userptr bind read-only on `EPERM` fixes the trigger (X7B, 0 failed binds, clean with the
-blitter on): `docs/research/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch`.
+blitter on): [`docs/research/software-stack/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch`](../research/software-stack/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch).
 The production drop-in path is `llama-gpu@Ornith-1.5-35B-Q4_K_M.service.d/xe-copy-engine.conf`.
 
 ## Earlier index (preserved historical content)

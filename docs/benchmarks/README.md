@@ -107,9 +107,7 @@ rg -n '^## File: matrix-1006/FINAL-REPORT.md$' \
 ```
 
 The four packed reference files are cataloged, but their embedded copies are
-not counted as additional experiments. The broader
-[repository skill](../../.claude/skills/llama.cpp-a770/SKILL.md) is described
-in the [repository guide](../GUIDE.md#existing-clauderepomix-reference-skills).
+not counted as additional experiments.
 
 ## How to follow the evidence
 

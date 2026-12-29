@@ -1222,7 +1222,7 @@ writes `direction` (`0` forward, `1` inverse) to `op_params + 0` (`op_params[0]`
 and `group_size` (`32`, `64`, or `128`) to `op_params + sizeof(int)` -- because `op_params` is
 `int32_t[16]`, pointer arithmetic places `group_size` at `op_params[4]` (byte offset 16), not
 `op_params[1]`. Keep `ggml/src/ggml.c`, `ggml/src/ggml-cpu/ops.cpp`, `ggml/src/ggml-sycl/ggml-sycl.cpp`,
-and `ggml/src/ggml-sycl/turbo-wht.cpp` using matching offsets.
+`ggml/src/ggml-sycl/turbo-wht.cpp`, `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, and `ggml/src/ggml-vulkan/ggml-vulkan-debug.cpp` using matching offsets.
 
 ## Compile-time Flags
 
