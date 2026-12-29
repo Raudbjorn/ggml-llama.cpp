@@ -4285,7 +4285,6 @@ enum ggml_status ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct g
 #include "../ggml-turbo-centroids.h"
 #undef GGML_TURBO_CENTROIDS_MACROS_ONLY
 static const float turbo_cpu_c3[16] = { GGML_TURBO_CENTROIDS_3BIT_INIT };
-#if TURBO4_USE_4BIT
 static const float turbo_cpu_c4[16] = { GGML_TURBO_CENTROIDS_4BIT_INIT };
 // 16 nibbles (8 bytes, element 2i in the low nibble of byte i) -> 16 int32 lanes
 static inline __m512i turbo_cpu_nib16(const uint8_t * p) {
@@ -4294,7 +4293,6 @@ static inline __m512i turbo_cpu_nib16(const uint8_t * p) {
     return _mm512_and_si512(_mm512_srlv_epi32(w, _mm512_set_epi32(4,0,4,0,4,0,4,0,4,0,4,0,4,0,4,0)),
                             _mm512_set1_epi32(0xF));
 }
-#endif
 
 // 16 2-bit fields (4 bytes, element 4i+j at bits 2j of byte i) -> 16 int32 lanes
 static inline __m512i turbo_cpu_crumb16(const uint8_t * p) {
@@ -4326,7 +4324,6 @@ static void turbo3_to_f32_avx512(const void * GGML_RESTRICT vx, float * GGML_RES
     }
 }
 
-#if TURBO4_USE_4BIT
 static void turbo4_to_f32_avx512(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
     const block_turbo4_0 * x = (const block_turbo4_0 *) vx;
     const __m512 c = _mm512_loadu_ps(turbo_cpu_c4);
@@ -4337,7 +4334,6 @@ static void turbo4_to_f32_avx512(const void * GGML_RESTRICT vx, float * GGML_RES
         }
     }
 }
-#endif
 
 #endif
 
@@ -4345,9 +4341,7 @@ ggml_to_float_t ggml_cpu_get_to_float(enum ggml_type type) {
 #if defined(__AVX512F__)
     switch (type) {
         case GGML_TYPE_TURBO3_0: return turbo3_to_f32_avx512;
-#if TURBO4_USE_4BIT
         case GGML_TYPE_TURBO4_0: return turbo4_to_f32_avx512;
-#endif
         default: break;
     }
 #endif
