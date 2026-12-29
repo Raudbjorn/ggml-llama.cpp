@@ -1,3 +1,4 @@
+#include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-hparams.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-model.h"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <numeric>
+#include <string>
 #include <vector>
 
 static int failures = 0;
@@ -507,6 +509,133 @@ static void test_extreme_gqa_warning() {
     common_set_env("TURBO_AUTO_ASYMMETRIC", old_auto);
 }
 
+static void test_context_kv_block_size_validation() {
+    llama_backend_init();
+
+    // CPU-backed mock GPU device so llama_model::dev_layer() reports GPU without
+    // requiring real GPU hardware.
+    static ggml_backend_device mock_gpu;
+    mock_gpu = *ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    mock_gpu.iface.get_name = [](ggml_backend_dev_t) { return "MockGPU0"; };
+    mock_gpu.iface.get_description = [](ggml_backend_dev_t) { return "Mock GPU backed by CPU"; };
+    mock_gpu.iface.get_type = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    mock_gpu.iface.get_props = [](ggml_backend_dev_t, ggml_backend_dev_props * props) {
+        ggml_backend_dev_get_props(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), props);
+        props->name        = "MockGPU0";
+        props->description = "Mock GPU backed by CPU";
+        props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
+    };
+
+    auto make_model = [&](uint32_t head_k, uint32_t head_v, uint32_t n_head, uint32_t n_head_kv,
+                          uint32_t n_layer, bool use_gpu) -> llama_model_ptr {
+        const std::string arch = (head_k == head_v) ? "llama" : "plamo3";
+        gguf_context_ptr meta(gguf_init_empty());
+        gguf_set_val_str(meta.get(), "general.architecture", arch.c_str());
+        gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "none");
+        gguf_set_val_u32(meta.get(), (arch + ".vocab_size").c_str(), 64);
+        gguf_set_val_u32(meta.get(), (arch + ".context_length").c_str(), 128);
+        gguf_set_val_u32(meta.get(), (arch + ".embedding_length").c_str(), n_head * head_k);
+        gguf_set_val_u32(meta.get(), (arch + ".feed_forward_length").c_str(), 128);
+        gguf_set_val_u32(meta.get(), (arch + ".attention.head_count").c_str(), n_head);
+        gguf_set_val_u32(meta.get(), (arch + ".attention.head_count_kv").c_str(), n_head_kv);
+        gguf_set_val_u32(meta.get(), (arch + ".attention.key_length").c_str(), head_k);
+        gguf_set_val_u32(meta.get(), (arch + ".attention.value_length").c_str(), head_v);
+        gguf_set_val_f32(meta.get(), (arch + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+        gguf_set_val_u32(meta.get(), (arch + ".block_count").c_str(), n_layer);
+
+        auto mparams = llama_model_default_params();
+        ggml_backend_dev_t gpu_devs[] = { &mock_gpu, nullptr };
+        ggml_backend_dev_t cpu_devs[] = { nullptr };
+        mparams.devices      = use_gpu ? gpu_devs : cpu_devs;
+        mparams.n_gpu_layers = use_gpu ? 99 : 0;
+        mparams.no_alloc     = false;
+        auto zero_tensor = [](ggml_tensor * t, void *) {
+            std::vector<uint8_t> zeros(ggml_nbytes(t), 0);
+            ggml_backend_tensor_set(t, zeros.data(), 0, zeros.size());
+        };
+        llama_model_ptr model(llama_model_init_from_user(meta.get(), zero_tensor, nullptr, mparams));
+        GGML_ASSERT(model);
+        return model;
+    };
+
+    const auto old_auto = common_get_env("TURBO_AUTO_ASYMMETRIC");
+    const auto old_mode = common_get_env("TURBO_LAYER_ADAPTIVE");
+
+    std::string errors;
+    llama_log_set([](ggml_log_level level, const char * text, void * data) {
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            *static_cast<std::string *>(data) += text;
+        }
+    }, &errors);
+
+    auto try_init = [&](llama_model * model, ggml_type type_k, ggml_type type_v,
+                        const char * auto_asym, const char * adaptive) -> bool {
+        common_set_env("TURBO_AUTO_ASYMMETRIC", auto_asym ? auto_asym : "");
+        common_set_env("TURBO_LAYER_ADAPTIVE",  adaptive  ? adaptive  : "");
+        errors.clear();
+        auto cparams = llama_context_default_params();
+        cparams.n_ctx           = 32;
+        cparams.n_batch         = 8;
+        cparams.n_ubatch        = 8;
+        cparams.type_k          = type_k;
+        cparams.type_v          = type_v;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cparams.offload_kqv     = false;
+        llama_context_ptr ctx(llama_init_from_model(model, cparams));
+        return ctx != nullptr;
+    };
+
+    // (a) Equal 80-wide heads (Phi-2 style, GQA 1:1): GPU pads both sides to 128 when
+    //     either side is GPU-supported turbo, so q8_0/turbo3 and mode-7 boundary V succeed
+    //     on GPU while CPU layers (no dual-side pad) still reject q8_0 at width 80.
+    {
+        auto gpu_80 = make_model(80, 80, 4, 4, 8, true);
+        auto cpu_80 = make_model(80, 80, 4, 4, 8, false);
+
+        check(try_init(gpu_80.get(), GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0, "1", "0") ? 1 : 0, 1,
+              "gpu head=80 q8_0 K / turbo3 V accepted via dual-side padding");
+        check(try_init(gpu_80.get(), GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, "1", "7") ? 1 : 0, 1,
+              "gpu head=80 turbo2/turbo2 mode-7 (K=turbo2, boundary V=q8_0) accepted via dual-side padding");
+        check(try_init(cpu_80.get(), GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0, "1", "0") ? 1 : 0, 0,
+              "cpu head=80 q8_0 K / turbo3 V rejected (no dual-side padding)");
+        check(errors.find("does not divide n_embd_head_k=80") != std::string::npos ? 1 : 0, 1,
+              "cpu head=80 q8_0 K rejection reports K block-size error");
+        check(try_init(cpu_80.get(), GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, "1", "7") ? 1 : 0, 0,
+              "cpu head=80 turbo2/turbo2 mode-7 boundary V=q8_0 rejected");
+        check(errors.find("does not divide n_embd_head_v=80") != std::string::npos ? 1 : 0, 1,
+              "cpu head=80 mode-7 boundary V rejection reports V block-size error");
+    }
+
+    // (a2) Equal 80-wide heads with high GQA (8:1) + turbo2/turbo2 mode 7: auto-asymmetric
+    //      upgrades K to q8_0 and mode 7 upgrades boundary V to q8_0, leaving no turbo side on
+    //      boundary layers so neither side pads and validation must reject even on GPU.
+    {
+        auto gpu_80_gqa8 = make_model(80, 80, 8, 1, 8, true);
+        check(try_init(gpu_80_gqa8.get(), GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0, "1", "7") ? 1 : 0, 0,
+              "gpu head=80 high-GQA turbo2/turbo2 mode-7 rejected (boundary layer is q8_0/q8_0)");
+    }
+
+    // (b) Unequal heads K=128, V=80 with -ctk turbo3 -ctv f16: adaptive modes 1 and 2
+    //     promote boundary V layers from f16 to q8_0 without padding V (head_k != head_v),
+    //     so validation must NOT return early on unquantized resolved V and must reject.
+    {
+        auto gpu_128_80 = make_model(128, 80, 4, 4, 8, true);
+        check(try_init(gpu_128_80.get(), GGML_TYPE_TURBO3_0, GGML_TYPE_F16, "0", "0") ? 1 : 0, 1,
+              "gpu K=128 V=80 turbo3/f16 uniform mode accepted");
+        for (const char * mode : { "1", "2" }) {
+            check(try_init(gpu_128_80.get(), GGML_TYPE_TURBO3_0, GGML_TYPE_F16, "0", mode) ? 1 : 0, 0,
+                  "gpu K=128 V=80 turbo3/f16 adaptive mode 1/2 rejected (boundary V becomes q8_0)");
+            check(errors.find("V cache type q8_0") != std::string::npos &&
+                  errors.find("does not divide n_embd_head_v=80") != std::string::npos ? 1 : 0, 1,
+                  "adaptive mode 1/2 rejection reports boundary V q8_0 block-size error");
+        }
+    }
+
+    llama_log_set(nullptr, nullptr);
+    common_set_env("TURBO_LAYER_ADAPTIVE", old_mode);
+    common_set_env("TURBO_AUTO_ASYMMETRIC", old_auto);
+}
+
 int main() {
     test_turbo_type_predicate();
     test_innerq_env_enabled();
@@ -543,6 +672,7 @@ int main() {
     test_gqa_width_eff();
     test_hybrid_kv_layer_ordinals();
     test_extreme_gqa_warning();
+    test_context_kv_block_size_validation();
 
     if (failures == 0) {
         std::printf("test-kv-cache-adaptive-mode: all cases PASS\n");
