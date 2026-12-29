@@ -703,6 +703,68 @@ void test_ssm_gather(ggml_backend_t sycl) {
     ggml_free(ctx);
 }
 
+// 9. Batched L2_NORM fusion: independent siblings batch safely, while a WAR overlap
+//    (second norm's destination aliases first norm's source) must decline batching.
+void test_l2_norm_batch(ggml_backend_t sycl, ggml_backend_t cpu, bool war_overlap) {
+    const int64_t ncols   = 128;
+    const int64_t nrows   = 256;
+    const int64_t n_elems = ncols * nrows;
+    const float   eps     = 1e-6f;
+
+    const auto h_x0 = make_sin_vec(n_elems, 1.3f, 0.2f);
+    const auto h_x1 = make_sin_vec(n_elems, 0.9f, 2.7f);
+
+    auto run_on = [&](ggml_backend_t backend, int reps, float & det_diff) {
+        struct ggml_init_params p = { 4 * 1024 * 1024, nullptr, true };
+        struct ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * x0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * n0 = ggml_l2_norm(ctx, x0, eps);
+        ggml_tensor * n1 = ggml_l2_norm(ctx, x1, eps);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, n0);
+        ggml_build_forward_expand(gf, n1);
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        if (war_overlap) {
+            // Simulate allocator reuse: n1 writes over n0's dead input x0.
+            n1->data = x0->data;
+        }
+        ggml_backend_tensor_set(x1, h_x1.data(), 0, ggml_nbytes(x1));
+
+        std::vector<float> first(2 * n_elems), cur(2 * n_elems);
+        det_diff = 0.0f;
+        for (int r = 0; r < reps; ++r) {
+            // Re-upload x0 before every pass because n1 overwrites x0->data under WAR overlap.
+            ggml_backend_tensor_set(x0, h_x0.data(), 0, ggml_nbytes(x0));
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(n0, cur.data(),           0, ggml_nbytes(n0));
+            ggml_backend_tensor_get(n1, cur.data() + n_elems, 0, ggml_nbytes(n1));
+            if (r == 0) {
+                first = cur;
+            } else {
+                const float d = compare_f32(first, cur).max_abs;
+                if (d > det_diff) {
+                    det_diff = d;
+                }
+            }
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return first;
+    };
+
+    float cpu_det = 0.0f;
+    float gpu_det = 0.0f;
+    const auto ref = run_on(cpu, 1, cpu_det);
+    const auto got = run_on(sycl, 10, gpu_det);
+    check_result(war_overlap ? "l2_norm_batch (WAR overlap declined)" : "l2_norm_batch (independent pair)",
+                 compare_f32(ref, got), 1e-10f, 0.999999f, gpu_det);
+}
+
 } // namespace
 
 int main() {
@@ -733,6 +795,8 @@ int main() {
     test_mul_mat_id_weighted_sum(sycl, cpu, GGML_TYPE_Q4_K, false, true);
     test_gdn_prologue(sycl, cpu);
     test_ssm_gather(sycl);
+    test_l2_norm_batch(sycl, cpu, false);
+    test_l2_norm_batch(sycl, cpu, true);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 1, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_F32, 256, 2048);
     test_native_dmmv(sycl, cpu, GGML_TYPE_BF16, 32, 2048);
