@@ -540,7 +540,7 @@ const float TS2_T2[128] = float[128](
     -1,  1, -1,  1,  1, -1,  1, -1,  1, -1, -1, -1, -1, -1,  1, -1
 );
 const float TINV_T2 = 0.08838834764831845;  // 1 / sqrt(128)
-// Lloyd-Max centroids for N(0, 1/128), 4 levels (matches CENTROIDS_2BIT in C ref)
+// Lloyd-Max centroids for N(0, 1/128), 4 levels (matches TURBO_CENTROIDS_2BIT in ggml-turbo-centroids.h)
 const float TC2[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
 // Midpoints between adjacent centroids
 const float TM2[3] = float[3](-0.086728, 0.0, 0.086728);
@@ -655,7 +655,7 @@ const float TS2_T4[128] = float[128](
     -1,  1, -1,  1,  1, -1,  1, -1,  1, -1, -1, -1, -1, -1,  1, -1
 );
 const float TINV_T4 = 0.08838834764831845;  // 1 / sqrt(128)
-// Lloyd-Max centroids for N(0, 1/128), 16 levels (matches CENTROIDS_4BIT in C ref)
+// Lloyd-Max centroids for N(0, 1/128), 16 levels (matches TURBO_CENTROIDS_4BIT in ggml-turbo-centroids.h)
 const float TC4[16] = float[16](
     -0.241529, -0.182877, -0.143016, -0.111036,
     -0.083292, -0.058050, -0.034299, -0.011349,

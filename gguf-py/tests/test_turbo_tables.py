@@ -6,13 +6,6 @@ from pathlib import Path
 class TestTurboTables(unittest.TestCase):
     def test_cpu_sycl_vulkan_centroids_agree(self):
         root = Path(__file__).resolve().parents[2] / "ggml" / "src"
-        paths = [
-            "ggml-vulkan/vulkan-shaders/copy_to_quant.comp",
-            "ggml-vulkan/vulkan-shaders/dequant_turbo3_0.comp",
-            "ggml-vulkan/vulkan-shaders/dequant_funcs.glsl",
-            "ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl",
-            "ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl",
-        ]
         pattern = r"float\s+\w+\[8\]\s*=\s*(?:float\[8\])?[({]([^})]+)[})]"
 
         def values(text):
@@ -22,12 +15,20 @@ class TestTurboTables(unittest.TestCase):
         header = (root / "ggml-turbo-centroids.h").read_text()
         kv, tq3 = map(values, re.findall(r"_CENTROIDS_3BIT_INIT((?:.*\\\n)+.*)", header))
         self.assertEqual((len(kv), len(tq3)), (8, 8))
-        for path in paths:
-            with self.subTest(path=path):
-                tables = [values(t) for t in re.findall(pattern, (root / path).read_text())]
-                self.assertIn(kv, tables)
-                for table in tables:
-                    self.assertIn(table, (kv, tq3))
+        shaders = {
+            "copy_to_quant.comp": [kv],
+            "dequant_turbo3_0.comp": [kv],
+            "flash_attn_dequant.glsl": [kv],
+            "dequant_funcs.glsl": [kv, kv, tq3],
+            "dequant_funcs_cm2.glsl": [kv, kv],
+            "dequant_tq3_1s.comp": [tq3],
+            "mul_mat_vec_tq3_1s.comp": [tq3],
+            "mul_mm_funcs.glsl": [tq3],
+        }
+        for name, expected in shaders.items():
+            with self.subTest(path=name):
+                text = (root / "ggml-vulkan" / "vulkan-shaders" / name).read_text()
+                self.assertEqual([values(t) for t in re.findall(pattern, text)], expected)
 
 
 if __name__ == "__main__":
