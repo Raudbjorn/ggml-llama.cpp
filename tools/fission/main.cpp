@@ -73,6 +73,57 @@ void print_usage(const char * prog) {
         << "  --self-test            run offline unit tests and exit\n";
 }
 
+struct RunMetrics {
+    int  total_prompt_tokens     = 0;
+    int  total_predicted_tokens  = 0;
+    int  delivered_tokens        = 0;
+    bool delivered_had_reasoning = false;
+};
+
+struct RepairSpec {
+    int    first_round_num;
+    int    n_rounds;
+    double base_temp;
+    int    base_seed;
+    size_t max_history; // 0 = include all proposers/diagnostics
+};
+
+bool has_reasoning_trace(const fission::ProposerInput & resp, const std::string & think) {
+    return !resp.reasoning.empty() || !think.empty() || (resp.content.find("<think>") != std::string::npos);
+}
+
+void set_delivered_proposer(
+        const fission::PreparedProposer & prop,
+        std::string & final_answer,
+        RunMetrics & metrics) {
+    final_answer = prop.clean_content;
+    metrics.delivered_tokens = prop.predicted_tokens;
+    metrics.delivered_had_reasoning = prop.has_reasoning;
+}
+
+void apply_synthesizer_result(
+        const fission::ProposerInput & agg,
+        const fission::PreparedProposer & fallback_proposer,
+        fission::json & report,
+        std::string & final_answer,
+        RunMetrics & metrics) {
+    if (!agg.ok) {
+        set_delivered_proposer(fallback_proposer, final_answer, metrics);
+        report["synthesizer_error"] = agg.error;
+        return;
+    }
+    auto [th, vis] = fission::split_think_trace(agg.content);
+    final_answer = fission::trim_whitespace(vis);
+    metrics.delivered_tokens = agg.predicted_tokens;
+    metrics.delivered_had_reasoning = has_reasoning_trace(agg, th);
+    report["synthesizer_tokens"] = agg.predicted_tokens;
+    report["synthesizer_tok_per_sec"] = agg.tok_per_sec;
+    if (final_answer.empty()) {
+        set_delivered_proposer(fallback_proposer, final_answer, metrics);
+        report["synthesizer_error"] = "No visible answer (whitespace or think block only)";
+    }
+}
+
 int run_self_tests() {
     auto assert_eq = [](const std::string & got, const std::string & want, const char * name) -> bool {
         if (got != want) {
@@ -287,39 +338,78 @@ int run_self_tests() {
         }
     }
 
+    // 13. Invalid UTF-8 safe JSON dump (raw 0xFF and truncated multibyte sequence)
+    {
+        const std::string bad_utf8 = std::string("bad\xFF") + "cut" + std::string("\xE4\xB8");
+        const fission::json payload = { { "output", bad_utf8 } };
+        try {
+            const std::string compact = fission::dump_json_safe(payload);
+            const std::string pretty  = fission::dump_json_safe(payload, 2);
+            const fission::json parsed_c = fission::json::parse(compact);
+            const fission::json parsed_p = fission::json::parse(pretty);
+            const std::string got_c = parsed_c.at("output").get<std::string>();
+            const std::string got_p = parsed_p.at("output").get<std::string>();
+            if (got_c != got_p || got_c.find("\xEF\xBF\xBD") == std::string::npos ||
+                got_c.find("bad") != 0 || got_c.find("cut") == std::string::npos) {
+                std::cerr << "FAIL dump_json_safe.replacement\n";
+                ok = false;
+            }
+        } catch (const std::exception & e) {
+            std::cerr << "FAIL dump_json_safe threw: " << e.what() << "\n";
+            ok = false;
+        }
+    }
+
+    // 14. Synthesizer empty / whitespace / think-only fallback to proposer[0]
+    {
+        const auto fallback = fission::make_prepared_proposer("branch#1", "Good proposer answer.", 1000, true, false, 0.4, 42, false);
+        const char * empty_cases[] = {
+            "   \n\t  ",
+            "<think>only hidden reasoning</think>\n  ",
+            "<think>unterminated reasoning without closing tag"
+        };
+        for (const char * content : empty_cases) {
+            fission::ProposerInput agg;
+            agg.model = "synthesizer";
+            agg.ok = true;
+            agg.content = content;
+            agg.predicted_tokens = 77;
+            agg.tok_per_sec = 12.5;
+            fission::json rep;
+            std::string ans;
+            RunMetrics m;
+            apply_synthesizer_result(agg, fallback, rep, ans, m);
+            if (ans != "Good proposer answer." || m.delivered_tokens != 42 || m.delivered_had_reasoning ||
+                !rep.contains("synthesizer_error") || rep.value("synthesizer_tokens", 0) != 77) {
+                std::cerr << "FAIL apply_synthesizer_result.empty_fallback\n";
+                ok = false;
+            }
+        }
+        // Visible synthesizer answer stays preferred and records no error
+        {
+            fission::ProposerInput agg;
+            agg.model = "synthesizer";
+            agg.ok = true;
+            agg.content = "<think>thought</think>Synthesized answer.";
+            agg.predicted_tokens = 55;
+            agg.tok_per_sec = 20.0;
+            fission::json rep;
+            std::string ans;
+            RunMetrics m;
+            apply_synthesizer_result(agg, fallback, rep, ans, m);
+            if (ans != "Synthesized answer." || m.delivered_tokens != 55 || !m.delivered_had_reasoning ||
+                rep.contains("synthesizer_error")) {
+                std::cerr << "FAIL apply_synthesizer_result.visible\n";
+                ok = false;
+            }
+        }
+    }
+
     if (ok) {
-        std::cout << "ALL 12 llama-fission SELF-TESTS PASSED\n";
+        std::cout << "ALL 14 llama-fission SELF-TESTS PASSED\n";
         return 0;
     }
     return 1;
-}
-
-struct RunMetrics {
-    int  total_prompt_tokens     = 0;
-    int  total_predicted_tokens  = 0;
-    int  delivered_tokens        = 0;
-    bool delivered_had_reasoning = false;
-};
-
-struct RepairSpec {
-    int    first_round_num;
-    int    n_rounds;
-    double base_temp;
-    int    base_seed;
-    size_t max_history; // 0 = include all proposers/diagnostics
-};
-
-bool has_reasoning_trace(const fission::ProposerInput & resp, const std::string & think) {
-    return !resp.reasoning.empty() || !think.empty() || (resp.content.find("<think>") != std::string::npos);
-}
-
-void set_delivered_proposer(
-        const fission::PreparedProposer & prop,
-        std::string & final_answer,
-        RunMetrics & metrics) {
-    final_answer = prop.clean_content;
-    metrics.delivered_tokens = prop.predicted_tokens;
-    metrics.delivered_had_reasoning = prop.has_reasoning;
 }
 
 void append_branch_metrics(
@@ -943,17 +1033,7 @@ int main(int argc, char ** argv) {
                 cfg.max_tokens, cfg.enable_thinking, 9001, cfg.reasoning_budget);
             metrics.total_prompt_tokens += agg.prompt_tokens;
             metrics.total_predicted_tokens += agg.predicted_tokens;
-            if (!agg.ok) {
-                set_delivered_proposer(proposers[0], final_answer, metrics);
-                report["synthesizer_error"] = agg.error;
-            } else {
-                auto [th, vis] = fission::split_think_trace(agg.content);
-                final_answer = fission::trim_whitespace(vis);
-                metrics.delivered_tokens = agg.predicted_tokens;
-                metrics.delivered_had_reasoning = has_reasoning_trace(agg, th);
-                report["synthesizer_tokens"] = agg.predicted_tokens;
-                report["synthesizer_tok_per_sec"] = agg.tok_per_sec;
-            }
+            apply_synthesizer_result(agg, proposers[0], report, final_answer, metrics);
         }
     }
 
@@ -974,7 +1054,7 @@ int main(int argc, char ** argv) {
     report["answer"] = final_answer;
 
     if (cfg.json_output) {
-        std::cout << report.dump(2) << "\n";
+        std::cout << fission::dump_json_safe(report, 2) << "\n";
     } else {
         std::cout << final_answer << "\n";
     }
