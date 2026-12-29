@@ -12,6 +12,7 @@
 
 #include <exception>
 #include <optional>
+#include <string>
 #include <sycl/sycl.hpp>
 
 // SYCL device kernel for per-position K^2 profile computation:
@@ -45,9 +46,42 @@ extern "C" bool ggml_innerq_compute_k_squared_profile_sycl(
     const size_t buf_probe_n = (size_t) N * (size_t) D;
     const size_t buf_out_n   = (size_t) D;
 
+    // Declared before `q` so they strictly outlive ~sycl::queue() on both normal
+    // return and stack unwinding.
+    bool        async_failed = false;
+    std::string async_error;
+    auto        async_handler = [&async_failed, &async_error](sycl::exception_list exceptions) noexcept {
+        async_failed = true;
+        for (const std::exception_ptr & ep : exceptions) {
+            try {
+                std::rethrow_exception(ep);
+            } catch (const std::exception & e) {
+                try {
+                    if (async_error.empty()) {
+                        async_error = e.what();
+                    }
+                } catch (...) {
+                }
+            } catch (...) {
+                try {
+                    if (async_error.empty()) {
+                        async_error = "unknown async exception";
+                    }
+                } catch (...) {
+                }
+            }
+        }
+        try {
+            if (async_error.empty()) {
+                async_error = "unknown async exception";
+            }
+        } catch (...) {
+        }
+    };
+
     std::optional<sycl::queue> q;
     try {
-        q.emplace(sycl::default_selector_v);
+        q.emplace(sycl::default_selector_v, async_handler);
     } catch (const std::exception & e) {
         GGML_LOG_WARN("%s: no SYCL device available (%s); falling back to CPU reference\n", __func__, e.what());
         ggml_innerq_compute_k_squared_profile(probe, n_probe, head_dim, out_scales);
@@ -81,10 +115,20 @@ extern "C" bool ggml_innerq_compute_k_squared_profile_sycl(
             });
         });
         q->wait_and_throw();
+        if (async_failed) {
+            GGML_LOG_ERROR("%s: SYCL async execution failed (%s); refusing silent CPU fallback\n",
+                           __func__, async_error.empty() ? "unknown async exception" : async_error.c_str());
+            return false;
+        }
 
         // Read back via host_accessor inside try so a transfer failure throws
         // here rather than being swallowed by ~buffer().
         sycl::host_accessor host_out{buf_out, sycl::read_only};
+        if (async_failed) {
+            GGML_LOG_ERROR("%s: SYCL async execution failed (%s); refusing silent CPU fallback\n",
+                           __func__, async_error.empty() ? "unknown async exception" : async_error.c_str());
+            return false;
+        }
         for (int d = 0; d < D; ++d) {
             out_scales[d] = host_out[d];
         }
