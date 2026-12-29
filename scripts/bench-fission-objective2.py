@@ -34,25 +34,15 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 
-try:
-    from fission_bench_tasks import (
-        CODING_TASKS,
-        ROUTE_TASKS,
-        TOOL_CALL_TASKS,
-        TOOL_CATALOG,
-        split_visible_hidden_harness,
-        validate_json_schema,
-    )
-except ImportError:
-    sys.path.insert(0, str(SCRIPT_DIR))
-    from fission_bench_tasks import (
-        CODING_TASKS,
-        ROUTE_TASKS,
-        TOOL_CALL_TASKS,
-        TOOL_CATALOG,
-        split_visible_hidden_harness,
-        validate_json_schema,
-    )
+sys.path.insert(0, str(SCRIPT_DIR))
+from fission_bench_tasks import (  # noqa: E402
+    CODING_TASKS,
+    ROUTE_TASKS,
+    TOOL_CALL_TASKS,
+    TOOL_CATALOG,
+    split_visible_hidden_harness,
+    validate_json_schema,
+)
 
 CODING_SYSTEM_PROMPT = (
     "You are an expert systems and software engineer. Write clean, idiomatic, "

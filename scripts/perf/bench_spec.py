@@ -78,29 +78,18 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-try:
-    import gpu_faults as gf
-    from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
-    from harness_common import (
-        finish_fault_window as _finish_fault_window,
-        library_path,
-        sha256_file_optional as file_sha256,
-        start_fault_window as _start_fault_window,
-        wait_for_health as _wait_for_health,
-    )
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import gpu_faults as gf
-    from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
-    from harness_common import (
-        finish_fault_window as _finish_fault_window,
-        library_path,
-        sha256_file_optional as file_sha256,
-        start_fault_window as _start_fault_window,
-        wait_for_health as _wait_for_health,
-    )
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders  # noqa: E402
+from harness_common import (  # noqa: E402
+    finish_fault_window as _finish_fault_window,
+    library_path,
+    sha256_file_optional as file_sha256,
+    start_fault_window as _start_fault_window,
+    wait_for_health as _wait_for_health,
+)
+
 RESULTS = HERE / "results"
 RESULTS.mkdir(parents=True, exist_ok=True)
 PROMPTS = Path(os.environ.get("PROMPTS", str(HERE / "prompts.jsonl")))

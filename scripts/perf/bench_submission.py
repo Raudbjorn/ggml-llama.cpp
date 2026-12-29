@@ -16,29 +16,17 @@ import time
 from typing import Any
 import urllib.error
 
-try:
-    import gpu_faults as gf
-    from gpu_tenancy import probe_holders
-    from harness_common import (
-        check_sole_tenancy as _check_sole_tenancy,
-        completion_payload as _completion_payload,
-        request_json,
-        sha256_file,
-        stop_server,
-        wait_for_health as _wait_for_health,
-    )
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import gpu_faults as gf
-    from gpu_tenancy import probe_holders
-    from harness_common import (
-        check_sole_tenancy as _check_sole_tenancy,
-        completion_payload as _completion_payload,
-        request_json,
-        sha256_file,
-        stop_server,
-        wait_for_health as _wait_for_health,
-    )
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import probe_holders  # noqa: E402
+from harness_common import (  # noqa: E402
+    check_sole_tenancy as _check_sole_tenancy,
+    completion_payload as _completion_payload,
+    request_json,
+    sha256_file,
+    stop_server,
+    wait_for_health as _wait_for_health,
+)
 
 
 GRAPH_PROFILE_RE = re.compile(

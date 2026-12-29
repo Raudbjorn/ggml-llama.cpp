@@ -21,11 +21,8 @@ import subprocess
 import sys
 import time
 
-try:
-    import gpu_tenancy
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import gpu_tenancy
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_tenancy  # noqa: E402
 
 
 def load_helper(name: str, filename: str):

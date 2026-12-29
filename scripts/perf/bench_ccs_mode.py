@@ -44,41 +44,23 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-try:
-    import gpu_faults as gf
-    from gpu_tenancy import (
-        DEFAULT_NODE,
-        EXIT_GPU_BUSY,
-        TenancyProbeError,
-        device_of,
-        probe_holders,
-    )
-    from harness_common import (
-        finish_fault_window,
-        library_path,
-        require_sole_tenancy as _require_sole_tenancy,
-        sha256_file_optional as file_sha256,
-        start_fault_window,
-    )
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import gpu_faults as gf
-    from gpu_tenancy import (
-        DEFAULT_NODE,
-        EXIT_GPU_BUSY,
-        TenancyProbeError,
-        device_of,
-        probe_holders,
-    )
-    from harness_common import (
-        finish_fault_window,
-        library_path,
-        require_sole_tenancy as _require_sole_tenancy,
-        sha256_file_optional as file_sha256,
-        start_fault_window,
-    )
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import (  # noqa: E402
+    DEFAULT_NODE,
+    EXIT_GPU_BUSY,
+    TenancyProbeError,
+    device_of,
+    probe_holders,
+)
+from harness_common import (  # noqa: E402
+    finish_fault_window,
+    library_path,
+    require_sole_tenancy as _require_sole_tenancy,
+    sha256_file_optional as file_sha256,
+    start_fault_window,
+)
 
 EXIT_USAGE = 2
 DEFAULT_PROMPTS = HERE / "prompts.jsonl"

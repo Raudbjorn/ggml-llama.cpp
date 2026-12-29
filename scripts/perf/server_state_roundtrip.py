@@ -13,21 +13,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-try:
-    from harness_common import (
-        completion_payload as _completion_payload,
-        request_json as _request_json,
-        stop_server,
-        wait_for_health as _wait_for_health,
-    )
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from harness_common import (
-        completion_payload as _completion_payload,
-        request_json as _request_json,
-        stop_server,
-        wait_for_health as _wait_for_health,
-    )
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_common import (  # noqa: E402
+    completion_payload as _completion_payload,
+    request_json as _request_json,
+    stop_server,
+    wait_for_health as _wait_for_health,
+)
 
 
 RequestJson = Callable[[str, str, dict[str, Any] | None], dict[str, Any]]
