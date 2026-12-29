@@ -19,12 +19,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-try:
-    import gpu_faults as gf
-    from gpu_tenancy import DEFAULT_NODE, TenancyProbeError, describe_holders, probe_holders
-except ImportError:  # pragma: no cover - package import without scripts/perf on sys.path
-    from . import gpu_faults as gf
-    from .gpu_tenancy import DEFAULT_NODE, TenancyProbeError, describe_holders, probe_holders
+import gpu_faults as gf
+from gpu_tenancy import DEFAULT_NODE, TenancyProbeError, describe_holders, probe_holders
 
 
 def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:

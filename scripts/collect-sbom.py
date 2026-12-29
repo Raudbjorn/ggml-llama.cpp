@@ -57,13 +57,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-try:
-    import gpu_faults as gf
-    from harness_common import sha256_file_optional as _sha256_file
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-    import gpu_faults as gf
-    from harness_common import sha256_file_optional as _sha256_file
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+import gpu_faults as gf  # noqa: E402
+from harness_common import sha256_file_optional as _sha256_file  # noqa: E402
 
 SCHEMA_VERSION = 1
 

@@ -55,23 +55,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-try:
-    import gpu_faults as gf
-    from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
-    from gpu_tenancy import DEFAULT_NODE, probe_holders
-    from harness_common import (
-        require_sole_tenancy as _require_sole_tenancy,
-        sha256_file as _sha256_file,
-    )
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-    import gpu_faults as gf
-    from bench_submission import parse_graph_profile_records as _parse_graph_profile_records
-    from gpu_tenancy import DEFAULT_NODE, probe_holders
-    from harness_common import (
-        require_sole_tenancy as _require_sole_tenancy,
-        sha256_file as _sha256_file,
-    )
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+import gpu_faults as gf  # noqa: E402
+from bench_submission import parse_graph_profile_records as _parse_graph_profile_records  # noqa: E402
+from gpu_tenancy import DEFAULT_NODE, probe_holders  # noqa: E402
+from harness_common import (  # noqa: E402
+    require_sole_tenancy as _require_sole_tenancy,
+    sha256_file as _sha256_file,
+)
 
 MODELS_ROOT = os.environ.get("MODELS_ROOT", "/mnt/mrgr")
 

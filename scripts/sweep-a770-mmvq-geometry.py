@@ -22,15 +22,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-try:
-    import gpu_faults as gf
-    from gpu_tenancy import probe_holders
-    from harness_common import require_sole_tenancy as _require_sole_tenancy
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-    import gpu_faults as gf
-    from gpu_tenancy import probe_holders
-    from harness_common import require_sole_tenancy as _require_sole_tenancy
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import probe_holders  # noqa: E402
+from harness_common import require_sole_tenancy as _require_sole_tenancy  # noqa: E402
 
 A770_MAX_WORK_ITEMS: int = 1024
 

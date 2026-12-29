@@ -16,13 +16,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-try:
-    from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
-    from harness_common import library_path, sha256_file
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-    from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
-    from harness_common import library_path, sha256_file
+sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders  # noqa: E402
+from harness_common import library_path, sha256_file  # noqa: E402
 
 T95 = {
     1: 12.706,
