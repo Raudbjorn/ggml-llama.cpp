@@ -80,6 +80,7 @@ static void k_set_rows_turbo_generic(
         block_t * __restrict__ dst,
         const int64_t ne00,
         const int64_t n_indices,
+        const size_t  s01,
         const int64_t s1,
         const float norm_alpha,
         const sycl::nd_item<1> &item_ct1,
@@ -99,7 +100,7 @@ static void k_set_rows_turbo_generic(
     const int64_t i_grp = g % n_groups_per_row;
 
     const idx_t dst_row = src1[i_row];
-    const float * src_row = src0 + i_row * ne00;
+    const float * src_row = (const float *) ((const char *) src0 + (size_t) i_row * s01);
     
     block_t * blk_base = (block_t *)((char *)dst + dst_row*s1) + i_grp * (GROUP_SIZE / QK);
 
@@ -169,6 +170,7 @@ static void set_rows_sycl_turbo(
         block_t * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
+        const size_t  nb01,
         const int64_t s1,
         const float norm_alpha,
         queue_ptr stream) {
@@ -189,7 +191,7 @@ static void set_rows_sycl_turbo(
         h.parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item_ct1) {
             k_set_rows_turbo_generic<idx_t, 128, block_t, QK, quantize_fn, nearest_centroid_fn, CENTROIDS>(
                 src0, src1, dst,
-                ne00, n_indices, s1, norm_alpha,
+                ne00, n_indices, nb01, s1, norm_alpha,
                 item_ct1,
                 shared_mem.get_multi_ptr<sycl::access::decorated::no>().get()
             );
@@ -515,7 +517,7 @@ struct set_rows_sycl_dispatcher {
     void turbo(ggml_type type) const {
         set_rows_sycl_turbo<TIdx, block_t, QK, quantize_fn, nearest_centroid_fn, CENTROIDS>(
             (const float *) src0_d, src1_d, (block_t *) dst->data,
-            ne00, ne01, nb1,
+            ne00, ne01, nb01, nb1,
             ggml_sycl_turbo_v_norm_alpha(type, dst), stream);
     }
 };

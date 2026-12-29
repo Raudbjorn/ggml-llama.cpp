@@ -4602,7 +4602,8 @@ static int ggml_sycl_l2_norm_batch_fused(ggml_backend_sycl_context & ctx, ggml_c
         }
         bool indep = true;
         for (int k = 0; k < count; ++k) {
-            if (ggml_sycl_tensors_overlap(nj->src[0], batch[k]) || ggml_sycl_tensors_overlap(nj, batch[k])) {
+            if (ggml_sycl_tensors_overlap(nj->src[0], batch[k]) || ggml_sycl_tensors_overlap(nj, batch[k]) ||
+                ggml_sycl_tensors_overlap(nj, batch[k]->src[0])) {
                 indep = false;
                 break;
             }

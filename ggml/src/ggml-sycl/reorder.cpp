@@ -178,6 +178,9 @@ static bool reorder_qw_planar(const char * name, uint8_t * data_device, size_t s
     if (!g_ggml_sycl_use_async_mem_op) {
         event.wait();
     }
+    if (tail_tmp.is_host_fallback() || tmp.is_host_fallback()) {
+        event.wait_and_throw();
+    }
     return true;
 }
 
@@ -392,6 +395,9 @@ static bool reorder_qw_q4_k_g256_u4(const ggml_tensor * src0, dpct::queue_ptr st
     ev = stream->memcpy(data_device + (size_t) nblocks * (QK_K / 2), tail_tmp.ptr, tail_bytes);
     if (!g_ggml_sycl_use_async_mem_op) {
         ev.wait();
+    }
+    if (tail_tmp.is_host_fallback() || tmp.is_host_fallback()) {
+        ev.wait_and_throw();
     }
     return true;
 }

@@ -134,10 +134,13 @@ GGML_API ggml_innerq_recovery ggml_innerq_state_recover(
 GGML_API void ggml_innerq_compute_k_squared_profile(
     const float * probe, int n_probe, int head_dim, float * out_scales);
 
-// SYCL device kernel for per-position K^2 profile computation. Same signature
-// and guard contract as the C reference; falls back to the C reference oracle
-// if no SYCL device is available or kernel execution fails.
-GGML_BACKEND_API void ggml_innerq_compute_k_squared_profile_sycl(
+// SYCL device kernel for per-position K^2 profile computation. Same guard
+// contract as the C reference; returns true only when the SYCL device kernel
+// executed and host readback completed cleanly. Returns false on invalid or
+// unsupported inputs, on missing SYCL device (logs a warning and falls back to
+// the C reference), or on SYCL execution/readback failure (logs an error and
+// refuses CPU fallback).
+GGML_BACKEND_API bool ggml_innerq_compute_k_squared_profile_sycl(
     const float * probe, int n_probe, int head_dim, float * out_scales);
 
 #ifdef __cplusplus
