@@ -45,7 +45,7 @@ layout (push_constant) uniform parameter {
     uint stride;       // row stride in elements of the packed staging buffer
 } p;
 
-// TQ3_0_SIGNS in ggml-turbo-quant.c / TQ_WEIGHT_SIGNS in turbo-quant.cuh.
+// TQ_SIGNS in ggml/src/ggml-turbo-centroids.h / TQ_WEIGHT_SIGNS in turbo-quant.cuh.
 // Shared by TQ3 and TQ4, which is why one rotate shader serves both types.
 const float TQ_SIGNS[32] = float[32](
     +1.0, -1.0, +1.0, -1.0, +1.0, +1.0, -1.0, +1.0,

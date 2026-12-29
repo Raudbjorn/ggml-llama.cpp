@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+REPRO_DIR = Path(__file__).resolve().parent / "xe-repro"
 CONTROLS = {
     "repro_bcs_reset.cpp": 10,
     "bcs_owned_memory_control.cpp": 32,
@@ -84,7 +84,7 @@ class ControlTests(unittest.TestCase):
             cls.binaries[source] = root / Path(source).stem
             subprocess.run([
                 "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(root),
-                str(ROOT / source), "-o", str(cls.binaries[source]),
+                str(REPRO_DIR / source), "-o", str(cls.binaries[source]),
             ], check=True, timeout=30)
 
     def run_control(self, source, mode):

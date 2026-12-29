@@ -4,6 +4,7 @@
 
 #include "fattn-xmx.hpp"
 #include "fattn-common.hpp"
+#include <cstdlib>
 #include <sycl/sycl.hpp>
 
 #if GGML_SYCL_FA_XMX_BUILD
@@ -267,7 +268,8 @@ void ggml_sycl_flash_attn_ext_xmx(ggml_backend_sycl_context & ctx, ggml_tensor *
     const char * maskb     = mask ? (const char *) mask->data : nullptr;
     const int64_t mask_nb1 = mask ? mask->nb[1] : 0;
 
-    if (getenv("GGML_SYCL_FA_XMX_DEBUG")) {
+    static const bool xmx_debug = std::getenv("GGML_SYCL_FA_XMX_DEBUG") != nullptr;
+    if (xmx_debug) {
         fprintf(stderr, "[XMX-FA] D=%d kk=%d vk=%d n_q=%d n_head=%d n_kv=%d mask=%d\n",
                 Dq, kk, vk, ne1, n_head, n_kv, maskb ? 1 : 0);
     }

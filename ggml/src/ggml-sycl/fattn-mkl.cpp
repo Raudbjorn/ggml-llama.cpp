@@ -37,7 +37,7 @@ using oneapi::mkl::blas::column_major::gemm;
 // ---------------------------------------------------------------------------
 
 // Pack all GQA Q heads for one KV head into fp16, applying q_scale.
-// Launches one kernel per GQA group — each kernel copies exactly
+// Launches one kernel per GQA group -- each kernel copies exactly
 // n_queries * DKQ elements using the per-group dst offset and
 // per-head source stride.
 static void mkl_fa_pack_q_fp16(
@@ -79,7 +79,7 @@ static void mkl_fa_pack_q_fp16(
 }
 
 // Zero-initialize the online softmax state arrays.
-// KQ_max → -inf, KQ_sum → 0, VKQ_accum → 0.
+// KQ_max -> -inf, KQ_sum -> 0, VKQ_accum -> 0.
 // Merged into one kernel to avoid per-array launch overhead.
 static void mkl_fa_init_softmax_state(
     dpct::queue_ptr stream,
@@ -354,7 +354,7 @@ static void mkl_fa_dequant_chunk(
             const int64_t base_blocks = (int64_t)ikvh * d.s02
                 + (int64_t)chunk_start * d.s01;
             const char * base = d.data + batch_offset + base_blocks * d.ts;
-            // ne02 = ne03 = 1 → s02/s03 inert; head+chunk offset carried by base.
+            // ne02 = ne03 = 1 -> s02/s03 inert; head+chunk offset carried by base.
             to_fp16(base, out, D, this_chunk, 1, 1, d.s01, d.s02, d.s02, stream);
             break;
         }
@@ -364,9 +364,9 @@ static void mkl_fa_dequant_chunk(
 // ---------------------------------------------------------------------------
 // MKL Flash Attention orchestrator
 //
-// Pipeline: dequantize K/V → for each KV head:
-//   pack GQA Q heads → MKL GEMM KQ → online softmax →
-//   MKL GEMM VKQ → accumulate → normalize → scatter to dst
+// Pipeline: dequantize K/V -> for each KV head:
+//   pack GQA Q heads -> MKL GEMM KQ -> online softmax ->
+//   MKL GEMM VKQ -> accumulate -> normalize -> scatter to dst
 // ---------------------------------------------------------------------------
 void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
@@ -426,8 +426,7 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
     // --- Debug output (gated by GGML_SYCL_MKL_FA_DEBUG=1) ---
     static int mkl_call_count = 0;
     mkl_call_count++;
-    static int mkl_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
-    const bool do_print = (mkl_debug == 1);
+    const bool do_print = ggml_sycl_mkl_fa_debug_enabled();
 
     const int64_t q_row_stride  = Q->nb[1] / sizeof(float);
     const int64_t q_head_stride = Q->nb[2] / sizeof(float);
@@ -595,12 +594,12 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
                     MKL_ACCUM(dequant_time_us, t0);
                 }
 
-                // 3b. Query tile loop (INNER) — bounds KQ_f32/S_f16 footprint.
+                // 3b. Query tile loop (INNER) -- bounds KQ_f32/S_f16 footprint.
                 for (int q0 = 0; q0 < n_query_rows; q0 += q_tile_rows) {
                     int q_rows = std::min(q_tile_rows, n_query_rows - q0);
                     sycl::event kq_done, vkq_done;
 
-                    // GEMM: KQ = Q_tile × K_chunk^T
+                    // GEMM: KQ = Q_tile x K_chunk^T
                     {
                         MKL_TAKE_TIME(t0);
                         kq_done = gemm(*stream,

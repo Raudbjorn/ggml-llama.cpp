@@ -8,12 +8,18 @@ import json
 import os
 import subprocess
 import sys
-import time
 import urllib.error
-import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness_common import (  # noqa: E402
+    completion_payload as _completion_payload,
+    request_json as _request_json,
+    stop_server,
+    wait_for_health as _wait_for_health,
+)
 
 
 RequestJson = Callable[[str, str, dict[str, Any] | None], dict[str, Any]]
@@ -22,14 +28,7 @@ GERMANY_PROMPT = "What is the capital of Germany?"
 
 
 def completion_payload(prompt: str, id_slot: int) -> dict[str, Any]:
-    return {
-        "prompt": prompt,
-        "n_predict": 8,
-        "temperature": 0,
-        "seed": 123,
-        "cache_prompt": True,
-        "id_slot": id_slot,
-    }
+    return _completion_payload(prompt, id_slot)
 
 
 def exercise_state_roundtrip(
@@ -83,43 +82,19 @@ def exercise_state_roundtrip(
 
 def make_requester(base_url: str, timeout_s: float) -> RequestJson:
     def request_json(method: str, path: str, payload: dict[str, Any] | None) -> dict[str, Any]:
-        body = None if payload is None else json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(
-            f"{base_url}{path}",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method=method,
-        )
-        with urllib.request.urlopen(request, timeout=timeout_s) as response:
-            parsed = json.loads(response.read().decode("utf-8"))
-        if not isinstance(parsed, dict):
-            raise ValueError(f"expected object response from {path}")
-        return parsed
+        return _request_json(base_url, method, path, payload, timeout_s)
 
     return request_json
 
 
 def wait_for_health(base_url: str, timeout_s: float) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=2) as response:
-                if response.status == 200:
-                    return True
-        except (OSError, urllib.error.URLError):
-            time.sleep(0.5)
-    return False
-
-
-def stop_server(process: subprocess.Popen[Any]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
+    return _wait_for_health(
+        base_url,
+        timeout_s,
+        require_status_ok=False,
+        poll_interval=0.5,
+        request_timeout=2.0,
+    )
 
 
 def parse_args() -> argparse.Namespace:

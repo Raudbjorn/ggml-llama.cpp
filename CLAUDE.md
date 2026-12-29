@@ -25,14 +25,13 @@ rationale and the paper corpus.
   Commits carry an `Assisted-by:` trailer.
 - This checkout usually sits under the multi-checkout workspace `/mnt/mrgr/llama-cpp-sycl-turbo/`,
   whose own `CLAUDE.md` describes the sibling reference repos and the autonomous-loop state files.
-  In-repo `TOPOLOGY.md` is historical - trust live `git` output over it.
 - Session record for the xe KMD blitter root cause, PR #88, the NEO patch, the large-GRF knob
   and PR #89 (2026-09-30/10-01):
   `~/.docs/2026-09-30-to-10-01-arc-a770-xe-kmd-blitter-root-cause-pr88-pr89-session/`
   (README index, timeline, every run with numbers, all review findings and dispositions,
-  open items). The committed evidence is `docs/research/xe-kmd-bcs-copy-engine-2026-09-30.md`,
+  open items). The committed evidence is `docs/research/software-stack/xe-kmd-bcs-copy-engine-2026-09-30.md`,
   `docs/research/sycl/sycl-fa-large-grf-2026-09-30.md` and
-  `docs/research/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch`. Read the
+  `docs/research/software-stack/patches/0001-neo-retry-userptr-bind-readonly-on-eperm.patch`. Read the
   session README before touching `xe-kmd.cpp`, the FA GRF code, or the production unit.
 
 ## Operating contract
@@ -278,7 +277,7 @@ kernel is not at fault. Three fixes exist, keep them straight:
 - `--load-mode none`: host-resident experts go to pinned `SYCL_Host` memory, so no userptr
   bind happens at all (prefill +12 %, decode flat, 6.65 GB owned RAM for Ornith). Production
   runs it.
-- The NEO patch (`docs/research/patches/0001-*`): retry the userptr bind read-only on `EPERM`
+- The NEO patch (`docs/research/software-stack/patches/0001-*`): retry the userptr bind read-only on `EPERM`
   before the sweep. Verified A/B on one library (X7G clean, X7H control stalls). The host's
   `intel-compute-runtime-git` package carries it as patch 050 since 2026-09-30; the fork
   default stays until a compute-runtime release carries it, and the production unit opts out

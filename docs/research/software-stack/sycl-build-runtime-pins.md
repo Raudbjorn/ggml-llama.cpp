@@ -136,7 +136,7 @@ AOT is opt-in proof work only, currently reserved for the canonical 564-chunk
 acceptance probe or an explicitly AOT-scoped task. Configure a separate clean
 ZFS build directory with `-DGGML_SYCL_DEVICE_ARCH=acm-g10`, record the source
 commit before launch, and run detached with a durable log, PID, exact command,
-and exit marker in `RALPH_PROGRESS.md`. The observed clean-build ceiling is
+and exit marker in [RALPH_PROGRESS.md](../sycl/RALPH_PROGRESS.md). The observed clean-build ceiling is
 approximately 45 minutes. Do not reuse a JIT directory for AOT or present an
 AOT artifact as the default product build.
 

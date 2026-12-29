@@ -8,7 +8,6 @@ expect the oneAPI environment to be sourced first.
 
 | Path | Purpose |
 |---|---|
-| `audit-sycl-op-candidates.py` | Maps exported graph op IDs to `ggml_op` names and reports whether selected SYCL port candidates are present, absent, or already implemented. |
 | `collect-sbom.py` | Usable build + runtime SBOM collector, Markdown/JSON/CycloneDX 1.5 renderer (`--format all\|cyclonedx`, `--cyclonedx`), build-vs-run drift detector, `--diff [--fail-on-diff]` stack-drift comparator, and `-- <cmd>` benchmark/test wrapper. Combines CMake's `build-sbom-compile.json` (including configure-time host kernel and compiler/SPIR-V/ocloc hashes), `build-metadata.json`, compiler/SPIR-V/AOT toolchains, linked (`ldd`) + live `dlopen` (`LD_DEBUG=libs --list-devices`) libraries (oneAPI/SYCL/UR, MKL, oneDNN, TBB/TCM/UMF, Level Zero, NEO, IGC/OpenCL-Clang, gmmlib) with package owners and SHA-256s, compiled SYCL macros parsed from `--list-devices`, PCI GPU driver (`xe`/`i915`), GuC/DMC firmware blobs, sysfs tuning, and allowlisted runtime env. Also invocable via `ninja -C <build-dir> sbom`. |
 | `test_collect_sbom.py` | Unit tests for `collect-sbom.py` (env allowlist/secret scrubbing, library categorization, GuC/fault log parsing, CMake/header version parsing, `--list-devices` SYCL macro parsing, build-vs-run drift warnings, CycloneDX 1.5 export, critical-drift diffing, and `$HOME` redaction). |
 | `bench-a770-fork-unique.py` | Benchmarks fork-only A770 modes. Its `product` campaign enforces sole tenancy, alternates paired arms, discards sample 0, records raw JSON, confidence intervals, provenance, kernel fault deltas, and effective KV bandwidth. `--candidate-bin-dir` compares separate builds and requires an explicit `--env`; omit it for environment-only comparisons. |
@@ -19,7 +18,6 @@ expect the oneAPI environment to be sourced first.
 | `test_sweep_a770_mmvq_geometry.py` | Unit tests for geometry bounds/naming, exact correctness parsing, source identity, kernel log continuity, device selection, and fail-closed render-node tenancy checks. |
 | `validate-dense-turbo4-capacity.sh` | Runs the dense low-GQA turbo4 capacity/quality validation workflow and preserves the paired evidence used by the research queue. |
 | `turbo-quality-gate.sh` | Pre-push TurboQuant correctness, perplexity, and context-scaling gate. Strict mode rejects skips, XFAILs, and XPASSes. |
-| `bench-smem-m5.sh` | Apple M5 Max experiment comparing shared-memory pre-dequantization with a baseline at multiple context depths. It is not an A770 runner. |
 
 ### A770 kernel fault checks
 

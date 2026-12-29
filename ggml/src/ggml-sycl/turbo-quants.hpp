@@ -11,48 +11,10 @@
 #include "common.hpp"
 #include "turbo-wht.hpp"
 #include "../ggml-turbo-wht-signs.h"
+#include "../ggml-turbo-centroids.h"
 
-// ---- 2-bit centroids (Lloyd-Max for N(0, 1/128)) ----
-
-static const float TURBO_CENTROIDS_2BIT[4] = {
-    -0.133462f, -0.039994f, 0.039994f, 0.133462f
-};
-
-static const float TURBO_MID_2BIT[3] = {
-    -0.086728f, 0.0f, 0.086728f
-};
-
-// ---- 3-bit centroids (Lloyd-Max for N(0, 1/128)) ----
-
-static const float TURBO_CENTROIDS_3BIT[8] = {
-    -0.190207f, -0.118786f, -0.066822f, -0.021663f,
-     0.021663f,  0.066822f,  0.118786f,  0.190207f
-};
-
-// ---- Midpoints for nearest centroid lookup ----
-
-static const float TURBO_MID_3BIT[7] = {
-    -0.154496f, -0.092804f, -0.044243f, 0.0f,
-     0.044243f,  0.092804f,  0.154496f
-};
-
-// ---- 4-bit centroids (Lloyd-Max for N(0, 1/128)) ----
-
-static const float TURBO_CENTROIDS_4BIT[16] = {
-    -0.241529f, -0.182877f, -0.143016f, -0.111036f,
-    -0.083292f, -0.058050f, -0.034299f, -0.011349f,
-     0.011349f,  0.034299f,  0.058050f,  0.083292f,
-     0.111036f,  0.143016f,  0.182877f,  0.241529f
-};
-
-// ---- Midpoints for nearest 4-bit centroid lookup ----
-
-static const float TURBO_MID_4BIT[15] = {
-    -0.212203f, -0.162947f, -0.127026f, -0.097164f,
-    -0.070671f, -0.046174f, -0.022824f,  0.000000f,
-     0.022824f,  0.046174f,  0.070671f,  0.097164f,
-     0.127026f,  0.162947f,  0.212203f
-};
+// Centroid/midpoint/sign tables (TURBO_CENTROIDS_{2,3,4}BIT, TURBO_MID_{2,3,4}BIT,
+// TQ_CENTROIDS_{3,4}BIT, TQ_SIGNS) come from ../ggml-turbo-centroids.h.
 
 // ---- Nearest 2-bit centroid index ----
 
@@ -185,27 +147,6 @@ static __dpct_inline__ float dequantize_turbo4_0(const block_turbo4_0 * x, int j
     uint8_t idx = (x->qs[j / 2] >> ((j % 2) * 4)) & 0xF;
     return TURBO_CENTROIDS_4BIT[idx] * norm;
 }
-
-// ---- TQ3_1S / TQ4_1S Weight centroids (N(0,1)) ----
-
-static const float TQ_CENTROIDS_3BIT[8] = {
-    -1.996684f, -1.291398f, -0.740341f, -0.247508f,
-     0.230106f,  0.725222f,  1.277503f,  1.988943f
-};
-
-static const float TQ_CENTROIDS_4BIT[16] = {
-    -2.732590f, -2.069017f, -1.618046f, -1.256231f,
-    -0.942340f, -0.656759f, -0.388048f, -0.128395f,
-     0.128395f,  0.388048f,  0.656759f,  0.942340f,
-     1.256231f,  1.618046f,  2.069017f,  2.732590f,
-};
-
-static const float TQ_SIGNS[32] = {
-    +1.0f, -1.0f, +1.0f, -1.0f, +1.0f, +1.0f, -1.0f, +1.0f,
-    -1.0f, -1.0f, +1.0f, -1.0f, +1.0f, +1.0f, -1.0f, +1.0f,
-    -1.0f, -1.0f, +1.0f, -1.0f, +1.0f, -1.0f, -1.0f, +1.0f,
-    -1.0f, +1.0f, +1.0f, -1.0f, +1.0f, -1.0f, -1.0f, +1.0f
-};
 
 // ---- TQ Weight Dequantization Helpers ----
 

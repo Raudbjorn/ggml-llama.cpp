@@ -11,6 +11,7 @@
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-turbo-innerq-runtime.h"
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 #include "llama-memory-hybrid.h"
@@ -63,12 +64,6 @@ static ggml_backend_sycl_failure llama_backend_sched_consume_sycl_failure(ggml_b
 //
 // llama_context
 //
-
-// the InnerQ capture opt-in: LLAMA_ENABLE_INNERQ set, not empty and not 0
-static bool llama_innerq_env_enabled() {
-    const char * env = getenv("LLAMA_ENABLE_INNERQ");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
 
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
@@ -1196,7 +1191,7 @@ void llama_context::sched_new(const sched_params & params) {
 
     // cparams.sched_async_cpu is what runs (llama_get_sched_async_cpu): the graph pins the expert
     // merge only for the worker, and an eval callback keeps every split off it
-    if (cparams.sched_async_cpu && (cparams.cb_eval || llama_innerq_env_enabled())) {
+    if (cparams.sched_async_cpu && (cparams.cb_eval || llama_turbo_innerq_env_enabled())) {
         LLAMA_LOG_WARN("%s: sched_async_cpu ignored: an eval callback runs every split in order\n", __func__);
         cparams.sched_async_cpu = false;
     }
@@ -2739,7 +2734,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
     // model_fp/kv_quant/head_dim checks); this is just the env-var
     // half. Empty/0 values are treated as disabled, matching
     // ggml_innerq_state_decide.
-    const bool innerq_env_enabled = llama_innerq_env_enabled();
+    const bool innerq_env_enabled = llama_turbo_innerq_env_enabled();
     turbo_innerq_eval_capture innerq_cap = {
         /* .mctx                   = */ mctx,
         /* .user_cb                = */ cparams.cb_eval,
@@ -5684,6 +5679,67 @@ llama_context_params llama_context_default_params() {
     return result;
 }
 
+static bool llama_validate_kv_cache_block_size(
+        const llama_model & model,
+        int                 adaptive_mode,
+        ggml_type           resolved_type_k,
+        ggml_type           resolved_type_v,
+        uint32_t            n_kv_layer,
+        const char        * caller) {
+    const bool is_mla = model.hparams.is_mla();
+    uint32_t kv_ord = 0;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        if (!llama_kv_cache_layer_owns_kv(model.arch, model.hparams, il)) {
+            continue;
+        }
+        const uint32_t  ord          = kv_ord++;
+        const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
+                adaptive_mode, resolved_type_k, resolved_type_v, ord, n_kv_layer);
+        const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
+                adaptive_mode, resolved_type_k, resolved_type_v, ord, n_kv_layer);
+        if (!ggml_is_quantized(layer_type_k) && (is_mla || !ggml_is_quantized(layer_type_v))) {
+            continue;
+        }
+
+        const uint32_t head_k = model.hparams.n_embd_head_k(il);
+        const uint32_t head_v = model.hparams.n_embd_head_v(il);
+
+        // Match llama_kv_cache's compute-device test for GPU dual-side padding.
+        ggml_backend_dev_t dev_attn = model.n_devices() ? model.dev_layer(il) : nullptr;
+        const auto dev_attn_type =
+                dev_attn ? ggml_backend_dev_type(dev_attn) : GGML_BACKEND_DEVICE_TYPE_CPU;
+        const bool dev_is_gpu = dev_attn_type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                                dev_attn_type == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+                                dev_attn_type == GGML_BACKEND_DEVICE_TYPE_META;
+
+        const llama_kv_cache_head_dims head_cache = llama_kv_cache_turbo_head_dims(
+                layer_type_k, layer_type_v, head_k, head_v, is_mla, dev_is_gpu);
+
+        auto check_side = [&](const char * side, const char * dim_name, ggml_type layer_type,
+                              uint32_t head_raw, uint32_t head_eff) -> bool {
+            if (!ggml_is_quantized(layer_type)) {
+                return true;
+            }
+            const uint32_t blck_size = ggml_blck_size(layer_type);
+            if (head_eff % blck_size != 0) {
+                LLAMA_LOG_ERROR("%s: %s cache type %s with block size %u does not divide %s=%u\n",
+                    caller, side, ggml_type_name(layer_type), blck_size, dim_name, head_raw);
+                return false;
+            }
+            return true;
+        };
+
+        if (!check_side("K", "n_embd_head_k", layer_type_k, head_k, head_cache.k)) {
+            return false;
+        }
+        // MLA has no separate V cache (V = view of K).
+        if (!is_mla && !check_side("V", "n_embd_head_v", layer_type_v, head_v, head_cache.v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 llama_context * llama_init_from_model(llama_model * model, llama_context_params params) {
     if (!model) {
         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
@@ -5792,56 +5848,18 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
 
     // Resolve the per-layer effective cache types before validating block-size
     // divisibility: auto-asymmetric-K, MoE V-floor, and layer-adaptive can
-    // rewrite a turbo layer to q8_0 or turbo4_0 (see llama-kv-cache.cpp's
-    // constructor), and q8_0's block size of 32 - not turbo's 128-padding -
-    // applies to that layer's actual (unpadded) head dimension.
+    // rewrite a layer to q8_0 or turbo4_0 (see llama-kv-cache.cpp's
+    // constructor), and GPU layers with equal head dims pad both sides via
+    // llama_kv_cache_turbo_head_dims().
     const ggml_type resolved_type_k = llama_kv_cache_resolve_stream_type_k(*model, model->hparams, params.type_k, params.type_v);
     const ggml_type resolved_type_v = llama_kv_cache_resolve_stream_type_v(*model, model->hparams, params.type_v);
     const uint32_t  n_kv_layer      = llama_kv_cache_kv_layer_count(model->arch, model->hparams);
     const int       adaptive_mode   = llama_kv_cache_turbo_layer_adaptive_mode(resolved_type_v, n_kv_layer);
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
-        uint32_t kv_ord = 0;
-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (!llama_kv_cache_layer_owns_kv(model->arch, model->hparams, il)) {
-                continue;
-            }
-            const ggml_type layer_type_k = llama_kv_cache_turbo_layer_adaptive_type_k(
-                adaptive_mode, resolved_type_k, resolved_type_v, kv_ord++, n_kv_layer);
-            const uint32_t blck_size = ggml_blck_size(layer_type_k);
-            uint32_t head_k = model->hparams.n_embd_head_k(il);
-            // Turbo types zero-pad heads to next multiple of 128 in llama-kv-cache.cpp
-            if (ggml_type_is_turbo(layer_type_k) && head_k % 128 != 0) {
-                head_k = ((head_k + 127) / 128) * 128;
-            }
-            if (head_k % blck_size != 0) {
-                LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
-                    __func__, ggml_type_name(layer_type_k), blck_size, model->hparams.n_embd_head_k(il));
-                return nullptr;
-            }
-        }
-    }
-
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(resolved_type_v)) {
-        const bool is_mla = model->hparams.is_mla();
-        uint32_t kv_ord = 0;
-        for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
-            if (!llama_kv_cache_layer_owns_kv(model->arch, model->hparams, il)) {
-                continue;
-            }
-            const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
-                adaptive_mode, resolved_type_k, resolved_type_v, kv_ord++, n_kv_layer);
-            const uint32_t blck_size = ggml_blck_size(layer_type_v);
-            uint32_t head_v = model->hparams.n_embd_head_v(il);
-            // Turbo types zero-pad; MLA has no separate V cache (V = view of K)
-            if (ggml_type_is_turbo(layer_type_v) && !is_mla && head_v % 128 != 0) {
-                head_v = ((head_v + 127) / 128) * 128;
-            }
-            if (head_v % blck_size != 0) {
-                LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
-                    __func__, ggml_type_name(layer_type_v), blck_size, model->hparams.n_embd_head_v(il));
-                return nullptr;
-            }
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        if (!llama_validate_kv_cache_block_size(
+                *model, adaptive_mode, resolved_type_k, resolved_type_v, n_kv_layer, __func__)) {
+            return nullptr;
         }
     }
 

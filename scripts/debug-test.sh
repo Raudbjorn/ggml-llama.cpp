@@ -75,6 +75,9 @@ while getopts "g" opt; do
             gdb_mode=true
             echo "gdb_mode Mode Enabled"
             ;;
+        *)
+            abort "Invalid option"
+            ;;
     esac
 done
 
@@ -102,7 +105,7 @@ if [ ! -d "$repo_root" ]; then
 fi
 
 ## Reset folder to root context of git repo and Create and enter build directory
-pushd "$repo_root"
+pushd "$repo_root" || exit 1
 rm -rf "$build_dir" && mkdir "$build_dir" || abort "Failed to make $build_dir"
 
 
@@ -110,7 +113,7 @@ rm -rf "$build_dir" && mkdir "$build_dir" || abort "Failed to make $build_dir"
 ###########################################################
 
 cmake -B "./$build_dir" -DCMAKE_BUILD_TYPE=Debug || abort "Failed to build environment"
-pushd "$build_dir"
+pushd "$build_dir" || exit 1
 make -j || abort "Failed to compile"
 popd > /dev/null || exit 1
 
@@ -123,8 +126,8 @@ popd > /dev/null || exit 1
 # `-N` : "show-only" disables test execution & shows test commands that you can feed to GDB.
 # `-V` : Verbose Mode
 printf "\n\nGathering tests that fit REGEX: ${test_suite} ...\n"
-pushd "$build_dir"
-tests=($(ctest -R ${test_suite} -V -N | grep -E " +Test +#[0-9]+*" | cut -d':' -f2 | awk '{$1=$1};1'))
+pushd "$build_dir" || exit 1
+mapfile -t tests < <(ctest -R "${test_suite}" -V -N | grep -E " +Test +#[0-9]+*" | cut -d':' -f2 | awk '{$1=$1};1')
 if [ ${#tests[@]} -eq 0 ]; then
     abort "No tests available... check your compilation process..."
 fi
@@ -156,11 +159,8 @@ else
 fi
 
 # Grab all tests commands
-pushd "$build_dir"
-sIFS=$IFS # Save Initial IFS (Internal Field Separator)
-IFS=$'\n' # Change IFS (Internal Field Separator) (So we split ctest output by newline rather than by spaces)
-test_args=($(ctest -R ${test_suite} -V -N | grep "Test command" | cut -d':' -f3 | awk '{$1=$1};1' )) # Get test args
-IFS=$sIFS # Reset IFS (Internal Field Separator)
+pushd "$build_dir" || exit 1
+mapfile -t test_args < <(ctest -R "${test_suite}" -V -N | grep "Test command" | cut -d':' -f3 | awk '{$1=$1};1') # Get test args
 popd > /dev/null || exit 1
 
 # Grab specific test command

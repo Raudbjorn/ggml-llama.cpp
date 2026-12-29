@@ -18,6 +18,10 @@ namespace fission {
 
 using json = nlohmann::json;
 
+inline std::string dump_json_safe(const json & j, int indent = -1) {
+    return j.dump(indent, ' ', false, json::error_handler_t::replace);
+}
+
 struct SamplingProfile {
     std::string name;
     std::vector<double> temperatures;
@@ -188,7 +192,7 @@ public:
             system_prompt, user_prompt, temperature, top_p, top_k,
             presence_penalty, max_tokens, enable_thinking, seed, reasoning_budget);
 
-        const auto http_res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+        const auto http_res = cli.Post("/v1/chat/completions", dump_json_safe(body), "application/json");
         if (!http_res) {
             res.ok = false;
             res.error = "HTTP connection failed to " + base_url_;
@@ -255,7 +259,7 @@ public:
             { "add_special", false },
             { "parse_special", false }
         };
-        const auto http_res = cli.Post("/tokenize", body.dump(), "application/json");
+        const auto http_res = cli.Post("/tokenize", dump_json_safe(body), "application/json");
         if (!http_res || http_res->status != 200) {
             return -1;
         }
@@ -337,7 +341,7 @@ public:
         };
 
         const auto t0 = std::chrono::steady_clock::now();
-        const auto http_res = cli.Post("/v1/decision", body.dump(), "application/json");
+        const auto http_res = cli.Post("/v1/decision", dump_json_safe(body), "application/json");
         const auto t1 = std::chrono::steady_clock::now();
         out.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
@@ -416,7 +420,7 @@ public:
                 } }
             } }
         };
-        const auto http_res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+        const auto http_res = cli.Post("/v1/chat/completions", dump_json_safe(body), "application/json");
         const auto t1 = std::chrono::steady_clock::now();
         out.latency_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (http_res && http_res->status == 200) {
@@ -467,7 +471,7 @@ public:
         };
 
         const auto t0 = std::chrono::steady_clock::now();
-        const auto http_res = cli.Post("/v1/decision", body.dump(), "application/json");
+        const auto http_res = cli.Post("/v1/decision", dump_json_safe(body), "application/json");
         const auto t1 = std::chrono::steady_clock::now();
         out.latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 

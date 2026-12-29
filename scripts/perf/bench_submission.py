@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,11 +15,18 @@ import sys
 import time
 from typing import Any
 import urllib.error
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import gpu_faults as gf
-from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import probe_holders  # noqa: E402
+from harness_common import (  # noqa: E402
+    check_sole_tenancy as _check_sole_tenancy,
+    completion_payload as _completion_payload,
+    request_json,
+    sha256_file,
+    stop_server,
+    wait_for_health as _wait_for_health,
+)
 
 
 GRAPH_PROFILE_RE = re.compile(
@@ -94,51 +100,14 @@ def parse_int_list(value: str) -> list[int]:
     return values
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def request_json(
-    base_url: str, method: str, path: str, payload: dict[str, Any] | None, timeout: float
-) -> dict[str, Any]:
-    body = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(
-        f"{base_url}{path}",
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method=method,
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        result = json.loads(response.read().decode("utf-8"))
-    if not isinstance(result, dict):
-        raise ValueError(f"expected object response from {path}")
-    return result
-
-
 def wait_for_health(base_url: str, timeout: float) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            if request_json(base_url, "GET", "/health", None, 2.0).get("status") == "ok":
-                return True
-        except (OSError, ValueError, urllib.error.URLError):
-            pass
-        time.sleep(0.2)
-    return False
-
-
-def stop_server(process: subprocess.Popen[str]) -> None:
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
+    return _wait_for_health(
+        base_url,
+        timeout,
+        require_status_ok=True,
+        poll_interval=0.2,
+        request_timeout=2.0,
+    )
 
 
 def effective_env(extra: dict[str, str]) -> dict[str, str]:
@@ -203,23 +172,15 @@ def token_suffix(slot: int) -> list[int]:
 
 
 def completion_payload(depth: int, slot: int, n_predict: int) -> dict[str, Any]:
-    return {
-        "prompt": token_prefix(depth) + token_suffix(slot),
-        "n_predict": n_predict,
-        "temperature": 0,
-        "seed": 123,
-        "cache_prompt": True,
-        "id_slot": slot,
-    }
+    return _completion_payload(
+        token_prefix(depth) + token_suffix(slot),
+        slot,
+        n_predict=n_predict,
+    )
 
 
 def check_sole_tenancy(render_node: str) -> None:
-    try:
-        holders = probe_holders(render_node)
-    except TenancyProbeError as exc:
-        raise RuntimeError(f"sole tenancy unproven for {render_node}: {exc}") from exc
-    if holders:
-        raise RuntimeError(f"sole tenancy violated for {render_node}: " + "; ".join(describe_holders(holders)))
+    _check_sole_tenancy(render_node, probe=probe_holders)
 
 
 def parse_graph_profile_records(text: str) -> list[dict[str, Any]]:

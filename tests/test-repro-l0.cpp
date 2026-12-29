@@ -3,7 +3,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #define main repro_main
-#include "../repro_l0.cpp"
+#include "xe-repro/repro_l0.cpp"
 #undef main
 
 static int scenario;

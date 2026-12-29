@@ -12,6 +12,8 @@
 
 #include "common.hpp"
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #include <sycl/backend.hpp>
@@ -94,6 +96,34 @@ int ggml_sycl_get_env(const char *env_name, int default_val) {
         user_number = default_val;
     }
     return user_number;
+}
+
+int ggml_sycl_get_env_strict(const char * env_name, int default_val, int min_val, int max_val,
+                             bool * is_explicit) {
+    if (is_explicit != nullptr) {
+        *is_explicit = false;
+    }
+    const char * env = getenv(env_name);
+    if (env == nullptr || env[0] == '\0') {
+        return default_val;
+    }
+    errno = 0;
+    char * end = nullptr;
+    const long parsed = strtol(env, &end, 10);
+    if (errno == ERANGE || end == env || *end != '\0' ||
+        parsed < (long) min_val || parsed > (long) max_val) {
+        GGML_LOG_WARN("%s: ignoring invalid %s=\"%s\", using %d\n", __func__, env_name, env, default_val);
+        return default_val;
+    }
+    if (is_explicit != nullptr) {
+        *is_explicit = true;
+    }
+    return (int) parsed;
+}
+
+bool ggml_sycl_dnnl_deterministic() {
+    static const bool deterministic = ggml_sycl_get_env("GGML_SYCL_DNNL_DETERMINISTIC", 1) != 0;
+    return deterministic;
 }
 
 int64_t downsample_sycl_global_range(int64_t accumulate_block_num, int64_t block_size) {

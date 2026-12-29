@@ -78,11 +78,18 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import gpu_faults as gf
-from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders  # noqa: E402
+from harness_common import (  # noqa: E402
+    finish_fault_window as _finish_fault_window,
+    library_path,
+    sha256_file_optional as file_sha256,
+    start_fault_window as _start_fault_window,
+    wait_for_health as _wait_for_health,
+)
+
 RESULTS = HERE / "results"
 RESULTS.mkdir(parents=True, exist_ok=True)
 PROMPTS = Path(os.environ.get("PROMPTS", str(HERE / "prompts.jsonl")))
@@ -232,17 +239,7 @@ def server_command(arm: dict[str, Any]) -> str:
 
 
 def wait_health(timeout: float) -> bool:
-    deadline = time.time() + timeout
-    url = f"{BASE}/health"
-    while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                if resp.status == 200:
-                    return True
-        except (urllib.error.URLError, urllib.error.HTTPError, ConnectionError, OSError):
-            pass
-        time.sleep(1.0)
-    return False
+    return _wait_for_health(BASE, timeout, require_status_ok=False, poll_interval=1.0, request_timeout=5.0)
 
 
 def post_json(path: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -344,28 +341,49 @@ def analyze_stochastic_response(resp: dict[str, Any], payload: dict[str, Any],
     if payload != stochastic_payload(payload["prompt"], payload["seed"]):
         raise ValueError("noncanonical stochastic payload")
     tokens = resp.get("tokens")
-    if (not isinstance(tokens, list) or len(tokens) != 512 or
-            any(type(t) is not int or t < 0 for t in tokens)):
+    if (
+        not isinstance(tokens, list)
+        or len(tokens) != 512
+        or any(type(t) is not int or t < 0 for t in tokens)
+    ):
         raise ValueError("stochastic response must contain 512 integer token IDs")
-    if (type(resp.get("tokens_predicted")) is not int or resp["tokens_predicted"] != 512 or
-            resp.get("stop") is not True or resp.get("truncated") is not False or
-            resp.get("stop_type") != "limit"):
+    if (
+        type(resp.get("tokens_predicted")) is not int
+        or resp["tokens_predicted"] != 512
+        or resp.get("stop") is not True
+        or resp.get("truncated") is not False
+        or resp.get("stop_type") != "limit"
+    ):
         raise ValueError("stochastic request did not finish at the fixed token limit")
     settings = resp.get("generation_settings", {})
     suppressed = sampling_qualification.get("suppressed_token_ids")
     unreported = sampling_qualification.get("unreported_settings")
-    if (not isinstance(suppressed, list) or any(type(t) is not int or t < 0 for t in suppressed) or
-            len(set(suppressed)) != len(suppressed) or not isinstance(unreported, dict) or
-            set(unreported) - {"reasoning_budget_tokens", "reasoning_control"} or
-            any(type(value) is not type(payload[key]) or value != payload[key]
-                for key, value in unreported.items())):
+    if (
+        not isinstance(suppressed, list)
+        or any(type(t) is not int or t < 0 for t in suppressed)
+        or len(set(suppressed)) != len(suppressed)
+        or not isinstance(unreported, dict)
+        or set(unreported) - {"reasoning_budget_tokens", "reasoning_control"}
+        or any(
+            type(value) is not type(payload[key]) or value != payload[key]
+            for key, value in unreported.items()
+        )
+    ):
         raise ValueError("invalid stochastic sampling qualification")
     biases = settings.get("logit_bias")
     # Server JSON represents qualified negative-infinity masks as null; equivalent duplicates are harmless.
-    if (not isinstance(biases, list) or
-            any(not isinstance(row, dict) or set(row) != {"token", "bias"} or
-                type(row["token"]) is not int or row["token"] < 0 or row["bias"] is not None for row in biases) or
-            {row["token"] for row in biases} != set(suppressed)):
+    if (
+        not isinstance(biases, list)
+        or any(
+            not isinstance(row, dict)
+            or set(row) != {"token", "bias"}
+            or type(row["token"]) is not int
+            or row["token"] < 0
+            or row["bias"] is not None
+            for row in biases
+        )
+        or {row["token"] for row in biases} != set(suppressed)
+    ):
         raise ValueError("effective stochastic logit_bias mismatch")
     for key in ("seed", "temperature", "samplers", "top_k", "top_p", "min_p", "dynatemp_range",
                 "repeat_penalty", "presence_penalty", "frequency_penalty", "dry_multiplier", "mirostat",
@@ -383,8 +401,12 @@ def analyze_stochastic_response(resp: dict[str, Any], payload: dict[str, Any],
     if types not in ({"draft-mtp", "none,draft-mtp"} if speculative else {"none", ""}):
         raise ValueError("effective speculative route mismatch")
     timings = resp.get("timings", {})
-    if (type(timings.get("prompt_n")) is not int or timings["prompt_n"] != len(payload["prompt"]) or
-            type(timings.get("predicted_n")) is not int or timings["predicted_n"] != 512):
+    if (
+        type(timings.get("prompt_n")) is not int
+        or timings["prompt_n"] != len(payload["prompt"])
+        or type(timings.get("predicted_n")) is not int
+        or timings["predicted_n"] != 512
+    ):
         raise ValueError("server timing token counts do not match fixed work")
     for key in ("predicted_per_second", "prompt_per_second"):
         value = timings.get(key)
@@ -392,8 +414,12 @@ def analyze_stochastic_response(resp: dict[str, Any], payload: dict[str, Any],
             raise ValueError(f"invalid stochastic {key}")
     if speculative:
         drafted, accepted = timings.get("draft_n"), timings.get("draft_n_accepted")
-        if (type(drafted) is not int or type(accepted) is not int or
-                drafted <= 0 or not 0 <= accepted <= drafted):
+        if (
+            type(drafted) is not int
+            or type(accepted) is not int
+            or drafted <= 0
+            or not 0 <= accepted <= drafted
+        ):
             raise ValueError("missing positive speculative execution evidence")
     return {"token_sha256": hashlib.sha256(json.dumps(tokens, separators=(",", ":")).encode()).hexdigest(),
             "fixed_work_valid": True, "distribution_equality_proven": False,
@@ -507,11 +533,6 @@ def scan_log(logpath: Path) -> dict[str, Any]:
     }
 
 
-def library_path(bin_dir: str, inherited: str) -> str:
-    """LD_LIBRARY_PATH with bin_dir first. No empty entry: the loader reads one as the current directory."""
-    return os.pathsep.join(part for part in [bin_dir, *inherited.split(os.pathsep)] if part)
-
-
 def arm_library_path(exe: Path) -> str:
     """The LD_LIBRARY_PATH an arm's server runs with: its own build directory first."""
     return library_path(str(exe.parent), os.environ.get("LD_LIBRARY_PATH", ""))
@@ -586,8 +607,10 @@ def group_alive(group: int) -> bool:
 
 def curve_children(proc: subprocess.Popen) -> set[int]:
     table = process_table()
-    owned = {proc.pid} | {pid for pid, row in table.items()
-                         if row[0] == os.getpid() and pid not in proc.existing_children}
+    owned = {proc.pid} | {
+        pid for pid, row in table.items()
+        if row[0] == os.getpid() and pid not in proc.existing_children
+    }
     while True:
         descendants = {pid for pid, row in table.items() if row[0] in owned}
         if descendants <= owned:
@@ -648,14 +671,23 @@ def read_memory_record(path: Path, identity: str, expected_interval: int = 50) -
     integers = ("interval_ms", "sample_count", "min_free_bytes", "final_free_bytes", "total_bytes", "query_failure_count")
     if any(type(row.get(key)) is not int for key in integers):
         raise ValueError("invalid memory counters")
-    if (row.get("schema_version") != 1 or row.get("launch_id") != identity or
-            row.get("valid") is not True or row.get("completed") is not True or
-            not isinstance(row.get("device"), str) or not row["device"] or
-            not 10 <= row["interval_ms"] <= 1000 or row["interval_ms"] != expected_interval or row["sample_count"] < 2 or
-            row["query_failure_count"] != 0 or row["total_bytes"] <= 0 or
-            not 0 <= row["min_free_bytes"] <= row["final_free_bytes"] <= row["total_bytes"] or
-            not isinstance(row.get("providers"), list) or not row["providers"] or
-            any(p not in ("exact_level_zero", "exact_sycl") for p in row["providers"])):
+    if (
+        row.get("schema_version") != 1
+        or row.get("launch_id") != identity
+        or row.get("valid") is not True
+        or row.get("completed") is not True
+        or not isinstance(row.get("device"), str)
+        or not row["device"]
+        or not 10 <= row["interval_ms"] <= 1000
+        or row["interval_ms"] != expected_interval
+        or row["sample_count"] < 2
+        or row["query_failure_count"] != 0
+        or row["total_bytes"] <= 0
+        or not 0 <= row["min_free_bytes"] <= row["final_free_bytes"] <= row["total_bytes"]
+        or not isinstance(row.get("providers"), list)
+        or not row["providers"]
+        or any(p not in ("exact_level_zero", "exact_sycl") for p in row["providers"])
+    ):
         raise ValueError("invalid or incomplete memory telemetry")
     return row
 
@@ -672,10 +704,14 @@ def memory_workload_check(launch: dict[str, Any], prompts: list[dict[str, Any]])
         if not prompt.get("all_verifier_invariants_ok") or not prompt.get("runs"):
             raise ValueError("memory workload failed response verification")
         for run in prompt["runs"]:
-            if (type(run.get("prompt_tokens")) is not int or run["prompt_tokens"] != count or
-                    type(run.get("completion_tokens")) is not int or
-                    run["completion_tokens"] <= 0 or not run.get("token_ids") or
-                    not run.get("verifier_invariant_ok")):
+            if (
+                type(run.get("prompt_tokens")) is not int
+                or run["prompt_tokens"] != count
+                or type(run.get("completion_tokens")) is not int
+                or run["completion_tokens"] <= 0
+                or not run.get("token_ids")
+                or not run.get("verifier_invariant_ok")
+            ):
                 raise ValueError("memory workload prompt/decode coverage mismatch")
 
 
@@ -708,7 +744,7 @@ def _run_arm_requests(arm: dict[str, Any], prompts: list[dict[str, Any]], logpat
         messages = wp.get("messages") or [{"role": "user", "content": wp.get("prompt", "")}]
         evidence = analyze_native_response(
             post_completion(apply_chat_template(messages), int(wp.get("n_predict", 256))))
-    except Exception as e:  # noqa: BLE001 - any failure, request or response, fails the launch
+    except Exception as e:  # any failure, request or response, fails the launch
         print(f"  !! warmup failed: {e}", flush=True)
         return {"arm": arm, "error": f"warmup failed: {e}", "prompts": []}
     if not evidence["verifier_invariant_ok"]:
@@ -734,12 +770,14 @@ def _run_arm_requests(arm: dict[str, Any], prompts: list[dict[str, Any]], logpat
     return {"arm": arm, "error": None, "prompts": results, "log_scan": log_scan,
             "spec_stats_missing": spec_missing}
 
+
 def run_arm(arm: dict[str, Any], prompts: list[dict[str, Any]], tag: str = "") -> dict[str, Any]:
     logpath = RESULTS / f"{arm['name']}{tag}.log"
     launch = {"arm": arm, "error": "launch incomplete", "prompts": []}
     proc = None
     cancelled = False
     memory_enabled = "LLAMA_BENCH_MEM_LOG" in os.environ
+
     def cancel(signum, _frame):
         raise SystemExit(f"cancelled by signal {signum}")
     handlers = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -817,9 +855,14 @@ def run_arm_curve(arm: dict[str, Any], prompts: list[dict[str, Any]]) -> dict[st
     for prompt in launch["prompts"]:
         for run in prompt["runs"]:
             drafted, accepted = run.get("draft_n"), run.get("draft_n_accepted")
-            if (not isinstance(drafted, int) or isinstance(drafted, bool) or
-                    not isinstance(accepted, int) or isinstance(accepted, bool) or
-                    drafted <= 0 or not 0 <= accepted <= drafted):
+            if (
+                not isinstance(drafted, int)
+                or isinstance(drafted, bool)
+                or not isinstance(accepted, int)
+                or isinstance(accepted, bool)
+                or drafted <= 0
+                or not 0 <= accepted <= drafted
+            ):
                 problems.append(f"{prompt['id']}: invalid or missing draft statistics")
                 continue
             rows.append({"n_draft": drafted, "n_accepted": accepted, "prompt_id": prompt["id"]})
@@ -864,27 +907,12 @@ def gpu_holders() -> list[str]:
 
 
 def start_fault_window(log: Path | None = None) -> gf.LogSnapshot:
-    before = gf.snapshot_kernel_log()
-    if log is not None:
-        # Keep the evidence filenames without disclosing unrelated kernel messages.
-        log.with_suffix(".dmesg-before.txt").write_text(json.dumps({
-            "backend": before.backend, "error": before.error, "records": len(before.lines),
-        }) + "\n")
-    return before
+    return _start_fault_window(log, fault_mod=gf)
 
 
 def finish_fault_window(before: gf.LogSnapshot | None, log: Path | None = None,
                         *, pci_bdf: str | None = None) -> gf.FaultReport:
-    if before is None:  # Preflight failed before a baseline was captured.
-        before = gf.LogSnapshot("unavailable", error="no_baseline")
-    if pci_bdf is None:
-        pci_bdf = gf.render_bdf(RENDER_NODE)
-    report = gf.check_faults_since(before, pci_bdf=pci_bdf)
-    if log is not None:
-        log.with_suffix(".dmesg-after.txt").write_text(json.dumps({
-            **report.metadata(), "faults": report.saved_faults(),
-        }) + "\n")
-    return report
+    return _finish_fault_window(before, log, render_node=RENDER_NODE, pci_bdf=pci_bdf, fault_mod=gf)
 
 
 def dmesg_lines() -> list[str] | None:
@@ -953,13 +981,6 @@ def launch_problems(launch: dict[str, Any]) -> list[str]:
 def ab_exit_code(ok: bool, new_faults: list[str] | None) -> int:
     """0 only for complete launches and an evaluated, empty fault gate."""
     return 0 if ok and new_faults == [] else 1
-
-
-def file_sha256(path: Path) -> str | None:
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return None
 
 
 CORE_LIBRARY_PREFIXES = ("libllama", "libggml", "libmtmd")

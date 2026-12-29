@@ -4,6 +4,7 @@
 
 #include "ggml.h"
 #include "common.hpp"
+#include "graph-profile.hpp"
 #include "element_wise.hpp"
 #include "quants.hpp"
 #include "quantize.hpp"
@@ -1687,8 +1688,7 @@ static q4_k_geometry q4_k_mmvq_geometry() {
         ggml_sycl_info().devices[ggml_sycl_get_device()].hw_info.arch == gpu_arch::intel_gpu_acm_g10) {
         mode = swap_rows ? q4_k_geometry::alternate_rows : q4_k_geometry::unshared;
     }
-    static const bool profile = ggml_sycl_get_env("GGML_SYCL_FFN_FUSION_PROFILE", 0) != 0;
-    if (profile) {
+    if (ggml_sycl_ffn_fusion_profile_enabled()) {
         const int rows = mode == q4_k_geometry::alternate_rows ? (n == 4 ? 1 : 2) : (n == 4 ? 2 : 1);
         fprintf(stderr, "GGML_SYCL_Q4_K_ROWS: n=%d rows=%d path=%s unshared=%d\n",
                 n, rows, fused ? "glu" : "mmvq", mode == q4_k_geometry::unshared);
@@ -2422,9 +2422,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
                                         int64_t             src1_ncols,
                                         int64_t             src1_padded_col_size,
                                         dpct::queue_ptr     stream) {
-    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    if (!ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(src0->type) || !extra ||
-        !extra->optimized_feature.reorder) {
+    if (!ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(src0->type) ||
+        !ggml_sycl_tensor_is_reordered(src0)) {
         return false;
     }
     if (src1_ncols < ggml_sycl_xmx_min_cols(src0->type) || src1_ncols > g_ggml_sycl_xmx_max_cols) {
@@ -2535,8 +2534,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
     // the main device has a larger memory buffer to hold the results from all GPUs
     // nrows_dst == nrows of the matrix that the kernel writes into
 
-    const auto * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(dst->src[0]->extra);
-    const bool   reordered  = src0_extra && src0_extra->optimized_feature.reorder;
+    const bool reordered = ggml_sycl_tensor_is_reordered(dst->src[0]);
 
     for (int i = 0; i < src1_ncols; i++) {
         const size_t src1_ddq_i_offset = i * src1_padded_col_size * q8_1_ts / q8_1_bs;
@@ -2556,8 +2554,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
         };
         switch (src0->type) {
             case GGML_TYPE_Q4_0:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2623,8 +2620,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_Q8_0:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2679,8 +2675,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_Q2_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2707,8 +2702,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_Q3_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2735,8 +2729,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_Q4_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2763,8 +2756,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_Q5_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2791,8 +2783,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_Q6_K:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2852,8 +2843,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_IQ3_XXS:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2873,8 +2863,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_IQ3_S:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2901,8 +2890,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_IQ4_NL:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2921,8 +2909,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_IQ4_XS:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -2949,8 +2936,7 @@ void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tens
                 }
                 break;
             case GGML_TYPE_MXFP4:
-                if ((ggml_tensor_extra_gpu *) dst->src[0]->extra &&
-                    ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder) {
+                if (reordered) {
                     if (i == 0 && src1_ncols > 1 && src1_ncols <= 8) {
                         const int stride_col_y_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
                         const int stride_col_dst     = dst->ne[0];
@@ -3798,12 +3784,7 @@ bool ggml_sycl_mul_mat_vec_q_fused_swiglu(
         return false;
     }
     // Both projections must already be in the reordered layout.
-    if (gate->extra == nullptr || up->extra == nullptr) {
-        return false;
-    }
-    const ggml_tensor_extra_gpu * gate_extra = (const ggml_tensor_extra_gpu *) gate->extra;
-    const ggml_tensor_extra_gpu * up_extra   = (const ggml_tensor_extra_gpu *) up->extra;
-    if (!gate_extra->optimized_feature.reorder || !up_extra->optimized_feature.reorder) {
+    if (!ggml_sycl_tensor_is_reordered(gate) || !ggml_sycl_tensor_is_reordered(up)) {
         return false;
     }
 
@@ -3822,7 +3803,8 @@ bool ggml_sycl_mul_mat_vec_q_fused_swiglu(
         return false;
     }
 
-    if (getenv("GGML_SYCL_FFN_FUSION_DEBUG") != nullptr) {
+    static const bool ffn_debug = ggml_sycl_get_env("GGML_SYCL_FFN_FUSION_DEBUG", 0) != 0;
+    if (ffn_debug) {
         static std::atomic<bool> logged{ false };
         if (!logged.exchange(true)) {
             fprintf(stderr,

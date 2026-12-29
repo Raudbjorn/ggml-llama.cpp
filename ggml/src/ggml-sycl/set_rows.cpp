@@ -80,6 +80,7 @@ static void k_set_rows_turbo_generic(
         block_t * __restrict__ dst,
         const int64_t ne00,
         const int64_t n_indices,
+        const size_t  s01,
         const int64_t s1,
         const float norm_alpha,
         const sycl::nd_item<1> &item_ct1,
@@ -99,7 +100,7 @@ static void k_set_rows_turbo_generic(
     const int64_t i_grp = g % n_groups_per_row;
 
     const idx_t dst_row = src1[i_row];
-    const float * src_row = src0 + i_row * ne00;
+    const float * src_row = (const float *) ((const char *) src0 + (size_t) i_row * s01);
     
     block_t * blk_base = (block_t *)((char *)dst + dst_row*s1) + i_grp * (GROUP_SIZE / QK);
 
@@ -169,20 +170,8 @@ static void set_rows_sycl_turbo(
         block_t * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
-        const int64_t ne02,
-        const int64_t ne03,
-        const int64_t ne11,
-        const int64_t ne12,
-        const int64_t ne13,
-        const int64_t s01,
-        const int64_t s02,
-        const int64_t s03,
-        const int64_t s10,
-        const int64_t s11,
-        const int64_t s12,
+        const size_t  nb01,
         const int64_t s1,
-        const int64_t s2,
-        const int64_t s3,
         const float norm_alpha,
         queue_ptr stream) {
 
@@ -202,7 +191,7 @@ static void set_rows_sycl_turbo(
         h.parallel_for(sycl::nd_range<1>(grid_size * block_size, block_size), [=](sycl::nd_item<1> item_ct1) {
             k_set_rows_turbo_generic<idx_t, 128, block_t, QK, quantize_fn, nearest_centroid_fn, CENTROIDS>(
                 src0, src1, dst,
-                ne00, n_indices, s1, norm_alpha,
+                ne00, n_indices, nb01, s1, norm_alpha,
                 item_ct1,
                 shared_mem.get_multi_ptr<sycl::access::decorated::no>().get()
             );
@@ -284,10 +273,8 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
 template<typename blockType>
 using quantize_row_qk_t = void (*)(const float *, blockType *, int64_t);
 
-using quantize_rows_f_t = size_t (*)(const float *, void *, int64_t, int64_t, const float *);
-
-template <typename TIn, typename TIdx, typename blockType, int qk, quantize_row_qk_t<blockType> quantize_row>
-static void set_rows_sycl_qk_host(
+template <typename TIn, typename TIdx, typename blockType, int qk, typename QuantFn>
+static void set_rows_sycl_host_quant(
         const ggml_tensor * src0,
         const ggml_tensor * src1,
         ggml_tensor * dst,
@@ -306,7 +293,8 @@ static void set_rows_sycl_qk_host(
         const size_t nb1,
         const size_t nb2,
         const size_t nb3,
-        queue_ptr stream) {
+        queue_ptr stream,
+        QuantFn && quant_row) {
     GGML_ASSERT(ne00 % qk == 0);
 
     const size_t src0_bytes = ggml_nbytes(src0);
@@ -340,71 +328,7 @@ static void set_rows_sycl_qk_host(
                     src_row_f32[i00] = (float) src_row[i00];
                 }
 
-                quantize_row(src_row_f32.data(), dst_row_q.data(), ne00);
-
-                const size_t dst_offset = calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 });
-                stream->memcpy((char *) dst->data + dst_offset, dst_row_q.data(), nblocks * sizeof(blockType));
-                stream->wait();
-            }
-        }
-    }
-}
-
-template <typename TIn, typename TIdx, typename blockType, int qk, quantize_rows_f_t quantize_rows>
-static void set_rows_sycl_iq_host(
-        const ggml_tensor * src0,
-        const ggml_tensor * src1,
-        ggml_tensor * dst,
-        const int64_t ne00,
-        const int64_t ne01,
-        const int64_t ne02,
-        const int64_t ne03,
-        const int64_t ne11,
-        const int64_t ne12,
-        const size_t nb01,
-        const size_t nb02,
-        const size_t nb03,
-        const size_t nb10,
-        const size_t nb11,
-        const size_t nb12,
-        const size_t nb1,
-        const size_t nb2,
-        const size_t nb3,
-        queue_ptr stream) {
-    GGML_ASSERT(ne00 % qk == 0);
-
-    const size_t src0_bytes = ggml_nbytes(src0);
-    const size_t src1_bytes = ggml_nbytes(src1);
-
-    std::vector<char> src0_host(src0_bytes);
-    std::vector<char> src1_host(src1_bytes);
-
-    stream->memcpy(src0_host.data(), src0->data, src0_bytes);
-    stream->memcpy(src1_host.data(), src1->data, src1_bytes);
-    stream->wait();
-
-    std::vector<float> src_row_f32(ne00);
-    const int64_t nblocks = ne00 / qk;
-    std::vector<blockType> dst_row_q(nblocks);
-
-    for (int64_t i03 = 0; i03 < ne03; ++i03) {
-        for (int64_t i02 = 0; i02 < ne02; ++i02) {
-            for (int64_t i01 = 0; i01 < ne01; ++i01) {
-                const int64_t i12 = i03 % ne12;
-                const int64_t i11 = i02 % ne11;
-                const int64_t i10 = i01;
-
-                const size_t src1_offset = calculate_offset<3>({ nb10, nb11, nb12 }, { i10, i11, i12 });
-                const int64_t dst_row = *(const TIdx *) (src1_host.data() + src1_offset);
-
-                const size_t src0_row_offset = calculate_offset<3>({ nb01, nb02, nb03 }, { i01, i02, i03 });
-                const TIn * src_row = reinterpret_cast<const TIn *>(src0_host.data() + src0_row_offset);
-
-                for (int64_t i00 = 0; i00 < ne00; ++i00) {
-                    src_row_f32[i00] = (float) src_row[i00];
-                }
-
-                quantize_rows(src_row_f32.data(), dst_row_q.data(), 1, ne00, nullptr);
+                quant_row(src_row_f32.data(), dst_row_q.data(), ne00);
 
                 const size_t dst_offset = calculate_offset<3>({ nb1, nb2, nb3 }, { dst_row, i02, i03 });
                 stream->memcpy((char *) dst->data + dst_offset, dst_row_q.data(), nblocks * sizeof(blockType));
@@ -534,6 +458,59 @@ static void set_rows_sycl(
     );
 }
 
+template <typename TIn, typename TIdx>
+struct set_rows_sycl_dispatcher {
+    const ggml_tensor * src0;
+    const ggml_tensor * src1;
+    ggml_tensor *       dst;
+    const char *        src0_d;
+    const TIdx *        src1_d;
+    int64_t             ne00, ne01, ne02, ne03;
+    int64_t             ne10, ne11, ne12, ne13;
+    size_t              nb00, nb01, nb02, nb03;
+    size_t              nb10, nb11, nb12, nb13;
+    size_t              nb1,  nb2,  nb3;
+    dpct::queue_ptr     stream;
+
+    template <typename TOut>
+    void scalar() const {
+        set_rows_sycl<TIn, TIdx, TOut>(
+            src0_d, src1_d, (char *) dst->data,
+            ne00, ne01, ne02, ne03, ne11, ne12,
+            nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3,
+            sizeof(TIn), sizeof(TOut), stream);
+    }
+
+    template <typename blockType, int qk, cpy_kernel_t cpyblck>
+    void quant() const {
+        set_rows_sycl_q<TIn, TIdx, blockType, qk, cpyblck>(
+            src0_d, src1_d, (blockType *) dst->data,
+            ne00, ne01, ne02, ne03, ne10, ne11, ne12, ne13,
+            nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13,
+            nb1, nb2, nb3, stream);
+    }
+
+    template <typename blockType, int qk, quantize_row_qk_t<blockType> quantize_row>
+    void qk_host() const {
+        set_rows_sycl_host_quant<TIn, TIdx, blockType, qk>(
+            src0, src1, dst,
+            ne00, ne01, ne02, ne03, ne11, ne12,
+            nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream,
+            [](const float * s, blockType * d, int64_t n) { quantize_row(s, d, n); });
+    }
+
+    template <typename block_t, int QK,
+              void (*quantize_fn)(float, block_t *, const sycl::nd_item<1> &),
+              uint8_t (*nearest_centroid_fn)(float),
+              const float * CENTROIDS>
+    void turbo(ggml_type type) const {
+        set_rows_sycl_turbo<TIdx, block_t, QK, quantize_fn, nearest_centroid_fn, CENTROIDS>(
+            (const float *) src0_d, src1_d, (block_t *) dst->data,
+            ne00, ne01, nb01, nb1,
+            ggml_sycl_turbo_v_norm_alpha(type, dst), stream);
+    }
+};
+
 template<typename TIn, typename TIdx>
 static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const char * src0_d = (const char *)src0->data;
@@ -547,58 +524,23 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
     }
 
     dpct::queue_ptr stream = ctx.stream();
+    const set_rows_sycl_dispatcher<TIn, TIdx> dispatch = {
+        src0, src1, dst, src0_d, src1_d,
+        ne00, ne01, ne02, ne03, ne10, ne11, ne12, ne13,
+        nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13,
+        nb1,  nb2,  nb3,  stream,
+    };
+
     switch (dst->type) {
-        case GGML_TYPE_F32:
-            set_rows_sycl<TIn, TIdx, float>(
-                src0_d, src1_d, (char *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                sizeof(TIn), sizeof(float),
-                stream
-            );
-            break;
+        case GGML_TYPE_F32:      dispatch.template scalar<float>(); break;
         case GGML_TYPE_F16:
             dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-            set_rows_sycl<TIn, TIdx, sycl::half>(
-                src0_d, src1_d, (char *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                sizeof(TIn), sizeof(sycl::half),
-                stream
-            );
+            dispatch.template scalar<sycl::half>();
             break;
 #ifdef GGML_SYCL_HAS_BF16
-        case GGML_TYPE_BF16:
-            set_rows_sycl<TIn, TIdx, sycl::ext::oneapi::bfloat16>(
-                src0_d, src1_d, (char *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                sizeof(TIn), sizeof(sycl::ext::oneapi::bfloat16),
-                stream
-            );
-            break;
+        case GGML_TYPE_BF16:     dispatch.template scalar<sycl::ext::oneapi::bfloat16>(); break;
 #endif
-        case GGML_TYPE_F8_E4M3:
-            set_rows_sycl<TIn, TIdx, ggml_fp8_e4m3_t>(
-                src0_d, src1_d, (char *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                sizeof(TIn), sizeof(ggml_fp8_e4m3_t),
-                stream
-            );
-            break;
+        case GGML_TYPE_F8_E4M3:  dispatch.template scalar<ggml_fp8_e4m3_t>(); break;
         case GGML_TYPE_Q8_0:
             if (ggml_sycl_tensor_is_kv_q8_quants_first(dst)) {
                 GGML_ASSERT(src0->type == GGML_TYPE_F32);
@@ -607,231 +549,32 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
                     ne00, ne01, ne02, ne03, ne11, ne12,
                     nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             } else {
-                set_rows_sycl_q<TIn, TIdx, block_q8_0, QK8_0, cpy_blck_f32_q8_0>(
-                    src0_d, src1_d, (block_q8_0 *) dst->data, ne00, ne01, ne02, ne03,
-                    ne10, ne11, ne12, ne13, nb00, nb01,
-                    nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
+                dispatch.template quant<block_q8_0, QK8_0, cpy_blck_f32_q8_0>();
             }
             break;
-        case GGML_TYPE_Q1_0:
-            set_rows_sycl_q<TIn, TIdx, block_q1_0, QK1_0, cpy_blck_f32_q1_0>(
-                src0_d, src1_d, (block_q1_0 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_Q2_0:
-            set_rows_sycl_q<TIn, TIdx, block_q2_0, QK2_0, cpy_blck_f32_q2_0>(
-                src0_d, src1_d, (block_q2_0 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_Q5_1:
-            set_rows_sycl_q<TIn, TIdx, block_q5_1, QK5_1, cpy_blck_f32_q5_1>(
-                src0_d, src1_d, (block_q5_1 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_Q5_0:
-            set_rows_sycl_q<TIn, TIdx, block_q5_0, QK5_0, cpy_blck_f32_q5_0>(
-                src0_d, src1_d, (block_q5_0 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_Q4_1:
-            set_rows_sycl_q<TIn, TIdx, block_q4_1, QK4_1, cpy_blck_f32_q4_1>(
-                src0_d, src1_d, (block_q4_1 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_Q4_0:
-            set_rows_sycl_q<TIn, TIdx, block_q4_0, QK4_0, cpy_blck_f32_q4_0>(
-                src0_d, src1_d, (block_q4_0 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_IQ4_NL:
-            set_rows_sycl_q<TIn, TIdx, block_iq4_nl, QK4_NL, cpy_blck_f32_iq4_nl>(
-                src0_d, src1_d, (block_iq4_nl *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_MXFP4:
-            set_rows_sycl_q<TIn, TIdx, block_mxfp4, QK_MXFP4, cpy_blck_f32_mxfp4>(
-                src0_d, src1_d, (block_mxfp4 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_NVFP4:
-            set_rows_sycl_q<TIn, TIdx, block_nvfp4, QK_NVFP4, cpy_blck_f32_nvfp4>(
-                src0_d, src1_d, (block_nvfp4 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
-                nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
-            break;
-        case GGML_TYPE_Q2_K:
-            set_rows_sycl_qk_host<TIn, TIdx, block_q2_K, QK_K, quantize_row_q2_K_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_Q3_K:
-            set_rows_sycl_qk_host<TIn, TIdx, block_q3_K, QK_K, quantize_row_q3_K_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_Q4_K:
-            set_rows_sycl_qk_host<TIn, TIdx, block_q4_K, QK_K, quantize_row_q4_K_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_Q5_K:
-            set_rows_sycl_qk_host<TIn, TIdx, block_q5_K, QK_K, quantize_row_q5_K_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_Q6_K:
-            set_rows_sycl_qk_host<TIn, TIdx, block_q6_K, QK_K, quantize_row_q6_K_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ2_XXS:
-            set_rows_sycl_iq_host<TIn, TIdx, block_iq2_xxs, QK_K, quantize_iq2_xxs>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ2_XS:
-            set_rows_sycl_iq_host<TIn, TIdx, block_iq2_xs, QK_K, quantize_iq2_xs>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ2_S:
-            set_rows_sycl_iq_host<TIn, TIdx, block_iq2_s, QK_K, quantize_iq2_s>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ3_XXS:
-            set_rows_sycl_qk_host<TIn, TIdx, block_iq3_xxs, QK_K, quantize_row_iq3_xxs_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ3_S:
-            set_rows_sycl_qk_host<TIn, TIdx, block_iq3_s, QK_K, quantize_row_iq3_s_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ1_S:
-            set_rows_sycl_iq_host<TIn, TIdx, block_iq1_s, QK_K, quantize_iq1_s>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ1_M:
-            set_rows_sycl_iq_host<TIn, TIdx, block_iq1_m, QK_K, quantize_iq1_m>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
-        case GGML_TYPE_IQ4_XS:
-            set_rows_sycl_qk_host<TIn, TIdx, block_iq4_xs, QK_K, quantize_row_iq4_xs_ref>(
-                src0, src1, dst,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                stream);
-            break;
+        case GGML_TYPE_Q1_0:     dispatch.template quant<block_q1_0,   QK1_0,    cpy_blck_f32_q1_0>();   break;
+        case GGML_TYPE_Q2_0:     dispatch.template quant<block_q2_0,   QK2_0,    cpy_blck_f32_q2_0>();   break;
+        case GGML_TYPE_Q5_1:     dispatch.template quant<block_q5_1,   QK5_1,    cpy_blck_f32_q5_1>();   break;
+        case GGML_TYPE_Q5_0:     dispatch.template quant<block_q5_0,   QK5_0,    cpy_blck_f32_q5_0>();   break;
+        case GGML_TYPE_Q4_1:     dispatch.template quant<block_q4_1,   QK4_1,    cpy_blck_f32_q4_1>();   break;
+        case GGML_TYPE_Q4_0:     dispatch.template quant<block_q4_0,   QK4_0,    cpy_blck_f32_q4_0>();   break;
+        case GGML_TYPE_IQ4_NL:   dispatch.template quant<block_iq4_nl, QK4_NL,   cpy_blck_f32_iq4_nl>(); break;
+        case GGML_TYPE_MXFP4:    dispatch.template quant<block_mxfp4,  QK_MXFP4, cpy_blck_f32_mxfp4>();  break;
+        case GGML_TYPE_NVFP4:    dispatch.template quant<block_nvfp4,  QK_NVFP4, cpy_blck_f32_nvfp4>();  break;
+        case GGML_TYPE_Q2_K:     dispatch.template qk_host<block_q2_K,    QK_K, quantize_row_q2_K_ref>();    break;
+        case GGML_TYPE_Q3_K:     dispatch.template qk_host<block_q3_K,    QK_K, quantize_row_q3_K_ref>();    break;
+        case GGML_TYPE_Q4_K:     dispatch.template qk_host<block_q4_K,    QK_K, quantize_row_q4_K_ref>();    break;
+        case GGML_TYPE_Q5_K:     dispatch.template qk_host<block_q5_K,    QK_K, quantize_row_q5_K_ref>();    break;
+        case GGML_TYPE_Q6_K:     dispatch.template qk_host<block_q6_K,    QK_K, quantize_row_q6_K_ref>();    break;
+        case GGML_TYPE_IQ4_XS:   dispatch.template qk_host<block_iq4_xs,  QK_K, quantize_row_iq4_xs_ref>();  break;
         case GGML_TYPE_TURBO2_0:
-            set_rows_sycl_turbo<TIdx, block_turbo2_0, QK_TURBO2, quantize_turbo2_0<1>, turbo_nearest_centroid_2bit, TURBO_CENTROIDS_2BIT>(
-                (const float *)src0_d, src1_d, (block_turbo2_0 *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12, ne13,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                ggml_sycl_turbo_v_norm_alpha(GGML_TYPE_TURBO2_0, dst),
-                stream
-            );
+            dispatch.template turbo<block_turbo2_0, QK_TURBO2, quantize_turbo2_0<1>, turbo_nearest_centroid_2bit, TURBO_CENTROIDS_2BIT>(GGML_TYPE_TURBO2_0);
             break;
         case GGML_TYPE_TURBO3_0:
-            set_rows_sycl_turbo<TIdx, block_turbo3_0, QK_TURBO3, quantize_turbo3_0<1>, turbo_nearest_centroid_3bit, TURBO_CENTROIDS_3BIT>(
-                (const float *)src0_d, src1_d, (block_turbo3_0 *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12, ne13,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                ggml_sycl_turbo_v_norm_alpha(GGML_TYPE_TURBO3_0, dst),
-                stream
-            );
+            dispatch.template turbo<block_turbo3_0, QK_TURBO3, quantize_turbo3_0<1>, turbo_nearest_centroid_3bit, TURBO_CENTROIDS_3BIT>(GGML_TYPE_TURBO3_0);
             break;
         case GGML_TYPE_TURBO4_0:
-            set_rows_sycl_turbo<TIdx, block_turbo4_0, QK_TURBO4, quantize_turbo4_0<1>, turbo_nearest_centroid_4bit, TURBO_CENTROIDS_4BIT>(
-                (const float *)src0_d, src1_d, (block_turbo4_0 *)dst->data,
-                ne00, ne01, ne02, ne03,
-                ne11, ne12, ne13,
-                nb01, nb02, nb03,
-                nb10, nb11, nb12,
-                nb1, nb2, nb3,
-                ggml_sycl_turbo_v_norm_alpha(GGML_TYPE_TURBO4_0, dst),
-                stream
-            );
+            dispatch.template turbo<block_turbo4_0, QK_TURBO4, quantize_turbo4_0<1>, turbo_nearest_centroid_4bit, TURBO_CENTROIDS_4BIT>(GGML_TYPE_TURBO4_0);
             break;
 
         default:

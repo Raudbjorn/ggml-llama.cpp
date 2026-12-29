@@ -35,6 +35,7 @@
 #include "ggml-sycl.h"
 #include "../ggml/src/ggml-sycl/ggml-sycl-test.h"
 #include "ggml-innerq.h"   // P3.2.2: minimal host state machine (see header for surface)
+#include "sycl-test-helpers.h"
 
 
 #include <cmath>
@@ -61,16 +62,7 @@ static int g_xfail    = 0;  // XFAIL probes still failing -> expected, green
 static int g_skips    = 0;
 
 static int set_innerq_env(const char * value) {
-#if defined(_WIN32)
-    return _putenv_s("LLAMA_ENABLE_INNERQ", value != nullptr ? value : "");
-#else
-    if (value != nullptr) {
-        return setenv("LLAMA_ENABLE_INNERQ", value, 1);
-    }
-    // POSIX requires unsetenv() to return int; capture it explicitly so
-    // call sites that treat nonzero as failure see the real status.
-    return unsetenv("LLAMA_ENABLE_INNERQ");
-#endif
+    return sycl_test::set_env_var("LLAMA_ENABLE_INNERQ", value);
 }
 
 // deterministic N(0,1) data so CPU and SYCL see identical inputs
@@ -113,30 +105,10 @@ static void q8_kv_quants_first_host(std::vector<char> & data) {
     }
 }
 
-struct err_stats {
-    double nmse;       // ||test - ref||^2 / ||ref||^2
-    double max_abs;    // max |test - ref|
-    double cosine;     // cosine similarity (catches scale-correct-but-rotated output)
-    double norm_ratio; // ||test|| / ||ref||: catches a wrong global gain that cosine misses
-};
+using err_stats = sycl_test::compare_metrics;
 
 static err_stats compare(const std::vector<float> & test, const std::vector<float> & ref) {
-    double se = 0.0, sref = 0.0, stest = 0.0, dot = 0.0, maxa = 0.0;
-    const size_t n = ref.size();
-    for (size_t i = 0; i < n; ++i) {
-        const double d = (double) test[i] - (double) ref[i];
-        se    += d * d;
-        sref  += (double) ref[i]  * (double) ref[i];
-        stest += (double) test[i] * (double) test[i];
-        dot   += (double) test[i] * (double) ref[i];
-        maxa   = std::max(maxa, std::fabs(d));
-    }
-    err_stats s;
-    s.nmse   = sref > 0.0 ? se / sref : se;
-    s.cosine = (sref > 0.0 && stest > 0.0) ? dot / (std::sqrt(sref) * std::sqrt(stest)) : 0.0;
-    s.max_abs = maxa;
-    s.norm_ratio = (sref > 0.0 && stest > 0.0) ? std::sqrt(stest / sref) : 0.0;
-    return s;
+    return sycl_test::compare_f32(test, ref);
 }
 
 // verdict thresholds. CPU vs GPU will never be bit-identical (different
@@ -156,6 +128,7 @@ static err_stats compare(const std::vector<float> & test, const std::vector<floa
 // Exp::XFAIL -> known-broken; it must NOT pass yet. A PASS becomes XPASS and
 //              reds the gate ("promote to GATE"), signalling the fix landed.
 static bool meets_pass(const err_stats & s, Tol tol) {
+    if (!s.finite) return false;
     if (tol == Tol::STD) return s.nmse < 1e-3 && s.cosine > 0.999;
     // Bands calibrated on the A770 baseline: passing turbo3/4 probes sit at
     // norm_ratio 0.96..1.00, so [0.85, 1.15] leaves ~0.11 margin below the min
@@ -164,6 +137,7 @@ static bool meets_pass(const err_stats & s, Tol tol) {
     return s.cosine > 0.95 && s.norm_ratio > 0.85 && s.norm_ratio < 1.15;
 }
 static bool meets_warn(const err_stats & s, Tol tol) {
+    if (!s.finite) return false;
     if (tol == Tol::STD) return s.nmse < 5e-2 && s.cosine > 0.99;
     // turbo2 legitimately under-reconstructs to ~0.786 (2-bit), so the warn floor
     // stays well below it while still catching a missing-norm bug (ratio ~0.1).
@@ -192,9 +166,8 @@ static void skip(const char * label, const char * why) {
 // broken kernel can hang the device/JIT outright, which no runtime support
 // check can turn into a SKIP -- and this gate must always terminate.
 static bool turbo_fa_enabled() {
-    const char * v = getenv("LLAMA_TEST_TURBO_FA");
     // exact match: values like "false"/"off" must not enable a hang-prone path
-    return v != nullptr && strcmp(v, "1") == 0;
+    return sycl_test::env_is_one("LLAMA_TEST_TURBO_FA");
 }
 
 // Run a single-output graph on `backend`. `build` creates the graph (naming any
@@ -500,6 +473,42 @@ static void probe_q8_0_layout_copy(
     verdict(label, compare(test, expected), Tol::STD, Exp::GATE);
 }
 
+// (2b) SET_ROWS shapes and types the device kernels cannot write must be rejected, not run.
+static void probe_set_rows_support(ggml_backend_t sycl) {
+    struct support_case { const char * label; ggml_type type; int64_t ne2; bool strided_idx; bool want; };
+    const support_case cases[] = {
+        { "turbo3_0 one slice",       GGML_TYPE_TURBO3_0, 1, false, true  },
+        { "turbo3_0 two slices",      GGML_TYPE_TURBO3_0, 2, false, false },
+        { "turbo3_0 strided indices", GGML_TYPE_TURBO3_0, 1, true,  false },
+        { "iq4_xs",                   GGML_TYPE_IQ4_XS,   1, false, true  },
+        { "iq1_s",                    GGML_TYPE_IQ1_S,    1, false, false },
+        { "iq1_m",                    GGML_TYPE_IQ1_M,    1, false, false },
+        { "iq2_xxs",                  GGML_TYPE_IQ2_XXS,  1, false, false },
+        { "iq2_xs",                   GGML_TYPE_IQ2_XS,   1, false, false },
+        { "iq2_s",                    GGML_TYPE_IQ2_S,    1, false, false },
+        { "iq3_xxs",                  GGML_TYPE_IQ3_XXS,  1, false, false },
+        { "iq3_s",                    GGML_TYPE_IQ3_S,    1, false, false },
+    };
+    for (const auto & c : cases) {
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, c.type, 256, 8, c.ne2);
+        ggml_tensor * src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 3, c.ne2);
+        ggml_tensor * ids = nullptr;
+        if (c.strided_idx) {
+            // one column of a [2, 3] index matrix (view before transpose so source nb[0] is contiguous)
+            ggml_tensor * mat = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 2, 3);
+            ids = ggml_transpose(ctx, ggml_view_2d(ctx, mat, 1, 3, mat->nb[1], 0));
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 3, c.ne2);
+        }
+        const bool got = ggml_backend_supports_op(sycl, ggml_set_rows(ctx, dst, src, ids));
+        const bool ok  = got == c.want;
+        printf("  [%s] set_rows support: %s -> %s\n", ok ? "PASS" : "FAIL", c.label, got ? "yes" : "no");
+        if (!ok) g_failures++;
+        ggml_free(ctx);
+    }
+}
+
 // (2b) SET_ROWS turbo quantize-store path: F32 -> turbo write, on-device.
 // probe_dequant (above) only exercises CPY reading pre-quantized bytes; it
 // never runs the GPU's own quantize kernel (k_set_rows_turbo_generic in
@@ -508,19 +517,28 @@ static void probe_q8_0_layout_copy(
 // CPU (via ggml_get_type_traits) and compares -- isolating the SYCL SET_ROWS
 // quantize kernel from everything else in the KV-cache path.
 static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
-                                 ggml_type type, const char * name, int64_t K, int64_t rows) {
-    auto src_f32 = gen_normal(K * rows, 0x5E70 ^ (uint32_t) type);
+                                 ggml_type type, const char * name, int64_t K, int64_t rows,
+                                 bool strided = false) {
+    // Strided mode mimics a fused wqkv projection where V is a 2D view with
+    // row stride nb01 = 3 * K * sizeof(float) > K * sizeof(float).
+    const int64_t row_stride_elems = strided ? 3 * K : K;
+    const size_t  slice_off_bytes  = strided ? (size_t) (2 * K) * sizeof(float) : 0;
+    auto src_f32 = gen_normal((size_t) row_stride_elems * (size_t) rows,
+                              (strided ? 0x5E71u : 0x5E70u) ^ (uint32_t) type);
     std::vector<int64_t> idx(rows);
     for (int64_t i = 0; i < rows; ++i) idx[i] = i;  // identity permutation
 
     char label[64];
-    snprintf(label, sizeof(label), "set_rows %s (quantize)", name);
+    snprintf(label, sizeof(label), strided ? "set_rows %s (strided)" : "set_rows %s (quantize)", name);
 
     auto build = [=](ggml_context * ctx) -> ggml_tensor * {
         ggml_tensor * dst = ggml_new_tensor_2d(ctx, type, K, rows);
         ggml_set_name(dst, "dst");
-        ggml_tensor * src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, rows);
-        ggml_set_name(src, "src");
+        ggml_tensor * src_backing = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row_stride_elems, rows);
+        ggml_set_name(src_backing, "src_backing");
+        ggml_tensor * src = strided
+            ? ggml_view_2d(ctx, src_backing, K, rows, src_backing->nb[1], slice_off_bytes)
+            : src_backing;
         ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
         ggml_set_name(ids, "ids");
         ggml_tensor * result = ggml_set_rows(ctx, dst, src, ids);
@@ -529,12 +547,12 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
         return result;
     };
     auto set_inputs = [=](ggml_context * ctx) {
-        ggml_backend_tensor_set(ggml_get_tensor(ctx, "src"), src_f32.data(), 0, src_f32.size() * sizeof(float));
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "src_backing"), src_f32.data(), 0, src_f32.size() * sizeof(float));
         ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), idx.data(), 0, idx.size() * sizeof(int64_t));
     };
 
     ggml_init_params p = {
-        ggml_tensor_overhead() * 8 + ggml_graph_overhead() + (1u << 20), nullptr, true
+        ggml_tensor_overhead() * 12 + ggml_graph_overhead() + (1u << 20), nullptr, true
     };
 
     bool cpu_ok = true, sycl_ok = true;
@@ -547,7 +565,13 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_build_forward_expand(gf, out_cpu);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_cpu, cpu);
         set_inputs(ctx_cpu);
-        ggml_backend_graph_compute(cpu, gf);
+        if (ggml_backend_graph_compute(cpu, gf) != GGML_STATUS_SUCCESS) {
+            printf("  [FAIL] %s CPU graph computation failed\n", label);
+            g_failures++;
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx_cpu);
+            return;
+        }
         cpu_bytes.resize(ggml_nbytes(out_cpu));
         ggml_backend_tensor_get(out_cpu, cpu_bytes.data(), 0, cpu_bytes.size());
         ggml_backend_buffer_free(buf);
@@ -598,9 +622,9 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
     const float alpha = raw && *end == '\0' && val > 0 && val < 10 ? val : 1.0f;
     tt->to_float(v_bytes.data(), ref.data(), K * rows);
     const auto stats = compare(ref, test);
-    const bool ok = stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - alpha) < 0.001 * alpha;
-    printf("  [%s] set_rows %s K=%d V/K=%.5f expected=%.5f cosine=%.6f\n",
-           ok ? "PASS" : "FAIL", name, (int) K, stats.norm_ratio, alpha, stats.cosine);
+    const bool ok = stats.finite && stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - alpha) < 0.001 * alpha;
+    printf("  [%s] set_rows %s%s K=%d V/K=%.5f expected=%.5f cosine=%.6f\n",
+           ok ? "PASS" : "FAIL", name, strided ? " (strided)" : "", (int) K, stats.norm_ratio, alpha, stats.cosine);
     if (!ok) g_failures++;
 }
 
@@ -855,7 +879,7 @@ static void probe_sparse_v(ggml_backend_t sycl) {
         }
         const auto stats = compare({test.begin() + h*d, test.begin() + (h+1)*d}, ref);
         // Even the mode-2 denominator bug loses 1.35% of the norm despite perfect cosine.
-        const bool ok = stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - 1.0) < 0.003;
+        const bool ok = stats.finite && stats.cosine > 0.99999 && std::fabs(stats.norm_ratio - 1.0) < 0.003;
         printf("  [%s] sparse V %s tail=%g cosine=%.6f |t|/|r|=%.5f\n",
                ok ? "PASS" : "FAIL", h == 0 ? "constant" : "amplified", tail, stats.cosine, stats.norm_ratio);
         if (!ok) g_failures++;
@@ -1192,10 +1216,14 @@ int main() {
         sycl, true, true, "cpy q8 quants-first->quants-first");
 
     printf("\n[2b] SET_ROWS quantize-store (F32 -> turbo write, on-device)\n"); // GATE
+    probe_set_rows_support(sycl);
     for (int64_t K : {128, 256}) {
         probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO2_0, "turbo2_0", K, 16);
         probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", K, 16);
         probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", K, 16);
+        probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO2_0, "turbo2_0", K, 16, /*strided=*/true);
+        probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", K, 16, /*strided=*/true);
+        probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", K, 16, /*strided=*/true);
     }
 
     printf("\n[3] mat-vec dot product (mul_mat, turbo weights)\n");      // GATE, +K=256
@@ -1210,7 +1238,7 @@ int main() {
     probe_attn_noflash(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", 128);
     probe_attn_noflash(cpu, sycl, GGML_TYPE_TURBO4_0, "turbo4_0", 128);
 
-    // [3c] Non-FA attention GQA sweep — exercises the broadcast path with realistic
+    // [3c] Non-FA attention GQA sweep -- exercises the broadcast path with realistic
     // GQA ratios from the validation fleet (head_dim=128 across all 3 models):
     //   4:1  llama-3.1-8B / mistral-7b  (head_count=32, head_count_kv=8)
     //   8:1  Qwen3-Coder-30B-A3B        (head_count=32, head_count_kv=4)
@@ -1265,8 +1293,7 @@ int main() {
         }
     }
 
-    const char * mkl_test = getenv("LLAMA_TEST_MKL_FA");
-    if (mkl_test && strcmp(mkl_test, "1") == 0) {
+    if (sycl_test::env_is_one("LLAMA_TEST_MKL_FA")) {
         printf("\n[4d] flash attention MKL boundaries and mask offsets\n");
         probe_fa_f16(cpu, sycl, 128, 31, "fallback", 4, 1, 1024);
         probe_fa_f16(cpu, sycl, 128, 32, "fallback", 4, 1, 1016);
@@ -1335,9 +1362,9 @@ int main() {
         probe_fa_f16_nomask(cpu, sycl, 128, 8, 1, 250); // n_kv % Bc != 0: tail guard (prefill)
     }
 
-    // [6b] FA VEC GQA sweep at d=128 — f16 + q8_0 only (turbo VEC FA stays under [5b]).
+    // [6b] FA VEC GQA sweep at d=128 -- f16 + q8_0 only (turbo VEC FA stays under [5b]).
     // Same coverage-shape rationale as [4b]. The VEC kernel is the crash-prone one
-    // (runs LAST), but f16/q8_0 don't wedge on A770 — only turbo has the hang risk.
+    // (runs LAST), but f16/q8_0 don't wedge on A770 -- only turbo has the hang risk.
     printf("\n[6b] flash attention VEC GQA sweep (d=128, n_q=1) - GATE, f16 + q8_0 across llama/mistral 4:1 + qwen3 8:1\n");
     for (int64_t gqa_q : {4, 8}) {
         const int64_t gqa_kv = 1;
@@ -1345,12 +1372,12 @@ int main() {
         probe_flash_attn(cpu, sycl, GGML_TYPE_Q8_0, "q8_0", 128, 1, "vec", Exp::GATE, /*force=*/true, gqa_q, gqa_kv);
     }
 
-    // [7] d=256 FA stress probe — EXPLICITLY GATED. d=256 reproducibly HANGS the A770 SYCL FA
+    // [7] d=256 FA stress probe -- EXPLICITLY GATED. d=256 reproducibly HANGS the A770 SYCL FA
     // path on both tile (n_q=8) and vec (n_q=1) kernels (device-lost, not garbage). CI gates
-    // must terminate, and a hang cannot be caught at runtime — so d=256 is NOT in the
+    // must terminate, and a hang cannot be caught at runtime -- so d=256 is NOT in the
     // default sweep. This opt-in env-var-gated section exists so a developer can re-test it
     // after a driver/IGC bump to see if the hang was upstream-fixed. Set LLAMA_TEST_FA256=1.
-    if (getenv("LLAMA_TEST_FA256")) {
+    if (sycl_test::env_is_one("LLAMA_TEST_FA256")) {
         printf("\n[7] flash attention d=256 (OPT-IN, known-hang-risk on A770) - f16 only at this stage\n");
         probe_fa_f16(cpu, sycl, 256, 8, "tile");
         probe_fa_f16(cpu, sycl, 256, 1, "vec");
@@ -1391,7 +1418,7 @@ int main() {
     //
     // For the engineering-side context (header-only spec of ggml_innerq_state /
     // ggml_innerq_probe / ggml_innerq_host, the SYCL-backend touchpoint list, and the
-    if (getenv("LLAMA_TEST_INNERQ")) {
+    if (sycl_test::env_is_one("LLAMA_TEST_INNERQ")) {
         printf("\n[8] InnerQ FA skeleton (P3.2.1/P3.2.2: host state machine + state-decide/k-scale probes)\n");
         printf("   policy contract: see RALPH_TASKS.md (section P3.2) + docs/research/innerq-host-state-machine-spec-2026-07-07.md\n");
         // [8a] Host state machine correctness probe (P3.2.2 unit, no PPL run).
@@ -1492,7 +1519,7 @@ int main() {
             float k_scale = ggml_innerq_state_k_squared_scale(pass_key);
             // k_squared_scale == 1.0 iff k_should_be_one else != 1.0.
             int is_one = (k_scale == 1.0f) ? 1 : 0;
-            if (is_one != c.k_should_be_one) {
+            if (!std::isfinite(k_scale) || is_one != c.k_should_be_one) {
                 printf("   [8a] FAIL: %s expected k_one=%d, got k_scale=%f\n",
                        c.label, c.k_should_be_one, (double) k_scale);
                 ++k_scale_failures;
@@ -1550,7 +1577,7 @@ int main() {
             ggml_innerq_compute_k_squared_profile(probe_const.data(), n_probe, 128, scales);
             const float expected = 1.0f / std::sqrt(1.0f + c * c);
             for (int d = 0; d < 128; ++d) {
-                if (std::fabs(scales[d] - expected) > 1e-5f) {
+                if (!std::isfinite(scales[d]) || std::fabs(scales[d] - expected) > 1e-5f) {
                     printf("   [8b] FAIL: const-input probe scale[%d] = %f, expected %f\n",
                            d, (double) scales[d], (double) expected);
                     ++k2_failures;
@@ -1574,7 +1601,7 @@ int main() {
                 const double v1 = 0.05 * (127 - d);
                 const double ms = (v0 * v0 + v1 * v1) / 2.0;
                 const float expected = (float)(1.0 / std::sqrt(1.0 + ms));
-                if (std::fabs(scales[d] - expected) > 1e-4f) {
+                if (!std::isfinite(scales[d]) || std::fabs(scales[d] - expected) > 1e-4f) {
                     printf("   [8b] FAIL: per-position probe scale[%d] = %f, expected %f\n",
                            d, (double) scales[d], (double) expected);
                     ++k2_failures;
@@ -1637,16 +1664,9 @@ int main() {
         //
         // Compares ggml_innerq_compute_k_squared_profile_sycl against
         // the C reference (ggml_innerq_compute_k_squared_profile) on
-        // the same input. Both functions have the same signature;
-        // the SYCL implementation falls back to the C reference if
-        // no SYCL device is available (which is the expected state
-        // on the A770 with the current AOT build). The probe verifies
-        // they agree to within float tolerance.
-        //
-        // The full AOT link takes hours; this probe verifies the
-        // SOURCE is correct. The runtime behavior is exercised when
-        // the harness is run with a real SYCL device available
-        // (e.g., the host CPU emulator with a different build).
+        // the same input. Tests 1-3 require the SYCL wrapper to return
+        // true (device kernel executed) so a silent fallback to the C
+        // reference cannot false-pass.
         {
             int k3_failures = 0;
             // Test 1: zero-input probe. Both should return 1.0 for all d.
@@ -1655,7 +1675,11 @@ int main() {
                 float scales_cpu[128] = {0};
                 float scales_sycl[128] = {0};
                 ggml_innerq_compute_k_squared_profile(probe_zero.data(), 1, 128, scales_cpu);
-                ggml_innerq_compute_k_squared_profile_sycl(probe_zero.data(), 1, 128, scales_sycl);
+                const bool ran_sycl = ggml_innerq_compute_k_squared_profile_sycl(probe_zero.data(), 1, 128, scales_sycl);
+                if (!ran_sycl) {
+                    printf("   [8c] FAIL: zero-input SYCL kernel fell back to C reference\n");
+                    ++k3_failures;
+                }
                 for (int d = 0; d < 128; ++d) {
                     if (scales_cpu[d] != 1.0f || scales_sycl[d] != 1.0f) {
                         printf("   [8c] FAIL: zero-input d=%d cpu=%f sycl=%f\n",
@@ -1671,17 +1695,21 @@ int main() {
                 float scales_cpu[128] = {0};
                 float scales_sycl[128] = {0};
                 ggml_innerq_compute_k_squared_profile(probe_const.data(), 8, 128, scales_cpu);
-                ggml_innerq_compute_k_squared_profile_sycl(probe_const.data(), 8, 128, scales_sycl);
+                const bool ran_sycl = ggml_innerq_compute_k_squared_profile_sycl(probe_const.data(), 8, 128, scales_sycl);
+                if (!ran_sycl) {
+                    printf("   [8c] FAIL: const-input SYCL kernel fell back to C reference\n");
+                    ++k3_failures;
+                }
                 const float expected = 1.0f / std::sqrt(1.0f + c * c);
                 for (int d = 0; d < 128; ++d) {
                     const float cpu = scales_cpu[d];
                     const float gpu = scales_sycl[d];
-                    if (std::fabs(cpu - expected) > 1e-5f) {
+                    if (!std::isfinite(cpu) || std::fabs(cpu - expected) > 1e-5f) {
                         printf("   [8c] FAIL: const-input d=%d cpu=%f, expected %f\n",
                                d, (double) cpu, (double) expected);
                         ++k3_failures;
                     }
-                    if (std::fabs(gpu - expected) > 1e-5f) {
+                    if (!std::isfinite(gpu) || std::fabs(gpu - expected) > 1e-5f) {
                         printf("   [8c] FAIL: const-input d=%d sycl=%f, expected %f\n",
                                d, (double) gpu, (double) expected);
                         ++k3_failures;
@@ -1689,7 +1717,7 @@ int main() {
                 }
             }
             // Test 3: per-position probe. Each function should produce
-        // the same per-position scales within float tolerance.
+            // the same per-position scales within float tolerance.
             {
                 std::vector<float> probe(2 * 128);
                 for (int d = 0; d < 128; ++d) {
@@ -1699,9 +1727,14 @@ int main() {
                 float scales_cpu[128] = {0};
                 float scales_sycl[128] = {0};
                 ggml_innerq_compute_k_squared_profile(probe.data(), 2, 128, scales_cpu);
-                ggml_innerq_compute_k_squared_profile_sycl(probe.data(), 2, 128, scales_sycl);
+                const bool ran_sycl = ggml_innerq_compute_k_squared_profile_sycl(probe.data(), 2, 128, scales_sycl);
+                if (!ran_sycl) {
+                    printf("   [8c] FAIL: per-position SYCL kernel fell back to C reference\n");
+                    ++k3_failures;
+                }
                 for (int d = 0; d < 128; ++d) {
-                    if (std::fabs(scales_cpu[d] - scales_sycl[d]) > 1e-5f) {
+                    if (!std::isfinite(scales_cpu[d]) || !std::isfinite(scales_sycl[d]) ||
+                        std::fabs(scales_cpu[d] - scales_sycl[d]) > 1e-5f) {
                         printf("   [8c] FAIL: per-position d=%d cpu=%f sycl=%f (delta %g)\n",
                                d, (double) scales_cpu[d], (double) scales_sycl[d],
                                (double) std::fabs(scales_cpu[d] - scales_sycl[d]));
@@ -1786,8 +1819,6 @@ int main() {
                 printf("   [8d] InnerQ recovery policy: PASS (retry-init once, hard-fail -> static turbo, freeze last-good)\n");
             }
         }
-
-                    // not a regression catcher.
     } else {
         printf("\n[8] InnerQ FA - SKIPPED (set LLAMA_TEST_INNERQ=1 to opt in; default OFF per P3.2 section 5 default-state)\n");
     }

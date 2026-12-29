@@ -480,6 +480,16 @@ static inline bool ggml_sycl_tensor_is_kv_q8_quants_first(const ggml_tensor * te
     return ggml_tensor_is_kv_q8_quants_first(tensor);
 }
 
+static inline bool ggml_sycl_tensor_is_reordered(const ggml_tensor * t) {
+    return t != nullptr && t->extra != nullptr &&
+           static_cast<const ggml_tensor_extra_gpu *>(t->extra)->optimized_feature.reorder;
+}
+
+static inline bool ggml_sycl_tensor_is_q4k_g256_u4(const ggml_tensor * t) {
+    return t != nullptr && t->extra != nullptr &&
+           static_cast<const ggml_tensor_extra_gpu *>(t->extra)->optimized_feature.q4k_g256_u4;
+}
+
 void * ggml_sycl_malloc_device(size_t size, sycl::queue &q,
                                ggml_sycl_mem_type type = GGML_SYCL_MEM_DIRECT);
 void ggml_sycl_free_device(void *ptr, sycl::queue &q);
@@ -930,6 +940,9 @@ inline bool ggml_sycl_dnnl_has_optimized_gemm(int device) {
 #endif
 
 int ggml_sycl_get_env(const char *env_name, int default_val);
+int ggml_sycl_get_env_strict(const char * env_name, int default_val, int min_val, int max_val,
+                             bool * is_explicit = nullptr);
+bool ggml_sycl_dnnl_deterministic();
 
 // True when GGML_SYCL_MAX_WG_PER_CU was set and accepted by the device-info parser (an
 // invalid value falls back to the default and does not count). Read by the FA launch

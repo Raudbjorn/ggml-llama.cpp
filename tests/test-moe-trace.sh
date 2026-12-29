@@ -250,7 +250,8 @@ dups=$(grep -v '^#' "$work_dir/grove.csv" | awk -F, 'NR > 1 { print $1 "," $2 }'
 [ "$dups" -eq 0 ] || fail "grovemoe: $dups (pos, layer) pairs have more than one row"
 grep -q "second router in the same layer" "$work_dir/grove.log" || fail "grovemoe: no note about the second router"
 # and lists only the main experts' gate, up and down tensors
-if grep '^# expert_tensors=' "$work_dir/grove.csv" | grep -vqE '^# expert_tensors=[0-9]+:[^,]+,[^,]+,[^,]+$'; then
+grep -q '^# expert_tensors=' "$work_dir/grove.csv" || fail "grovemoe: no expert_tensors lines"
+if grep -vqE '^# expert_tensors=[0-9]+:[^,]+,[^,]+,[^,]+$' < <(grep '^# expert_tensors=' "$work_dir/grove.csv"); then
     fail "grovemoe: expert_tensors lines must hold the 3 main expert tensors: $(grep '^# expert_tensors=' "$work_dir/grove.csv" | head -n 1)"
 fi
 if [ -n "$python_bin" ]; then
@@ -541,7 +542,7 @@ sys.path.insert(0, sys.argv[1])
 import gguf
 model = gguf.GGUFReader(sys.argv[2], "r+")
 gate = next(t for t in model.tensors if t.name == "blk.0.ffn_gate_inp.weight")
-gate.data[1] += 0.5  # numpy rows are experts
+gate.data.reshape(-1, gate.data.shape[-1])[1] += 0.5  # numpy rows are experts
 model.data.flush()
 PY
     for m in qwen3moe-moe row1; do

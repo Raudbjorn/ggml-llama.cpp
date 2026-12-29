@@ -57,6 +57,10 @@ static inline float fattn_normalize(float value, float rowsum) {
     return value == 0.0f && rowsum == 0.0f ? 0.0f : value / rowsum;
 }
 
+static constexpr bool ggml_sycl_is_turbo_kv_type(int type) {
+    return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
+}
+
 typedef void (*fattn_kernel_t)(
     const char* Q,
     const char* K,
@@ -100,6 +104,7 @@ typedef void (*fattn_kernel_t)(
     const float sparse_v_threshold);
 
 bool ggml_sycl_fattn_profile_enabled();
+bool ggml_sycl_mkl_fa_debug_enabled();
 
 void ggml_sycl_fattn_profile_record(
     bool tile_route,
@@ -1243,32 +1248,37 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
-        const size_t bs = ggml_blck_size(K->type);
-        const size_t ts = ggml_type_size(K->type);
+    const auto stage_kv_to_f16 = [&](const ggml_tensor * T, uintptr_t buf_ptr,
+                                     const char *& data, size_t & nb1, size_t & nb2, size_t & nb3) {
+        const size_t bs = ggml_blck_size(T->type);
+        const size_t ts = ggml_type_size(T->type);
 
-        GGML_ASSERT(extra.K_buffer_ptr);
-        sycl::half * K_f16_ptr = (sycl::half *) extra.K_buffer_ptr;
-        if (ggml_is_contiguously_allocated(K)) {
-            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(K->type, K);
-            to_fp16(K_data, K_f16_ptr, ggml_nelements(K), main_stream);
+        GGML_ASSERT(buf_ptr);
+        sycl::half * f16_ptr = (sycl::half *) buf_ptr;
+        if (ggml_is_contiguously_allocated(T)) {
+            to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(T->type, T);
+            to_fp16(data, f16_ptr, ggml_nelements(T), main_stream);
 
-            nb11 = nb11 * bs * sizeof(sycl::half) / ts;
-            nb12 = nb12 * bs * sizeof(sycl::half) / ts;
-            nb13 = nb13 * bs * sizeof(sycl::half) / ts;
+            nb1 = nb1 * bs * sizeof(sycl::half) / ts;
+            nb2 = nb2 * bs * sizeof(sycl::half) / ts;
+            nb3 = nb3 * bs * sizeof(sycl::half) / ts;
         } else {
-            GGML_ASSERT(K->nb[0] == ts);
-            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(K->type, K);
-            const int64_t s01 = nb11 / ts;
-            const int64_t s02 = nb12 / ts;
-            const int64_t s03 = nb13 / ts;
-            to_fp16(K_data, K_f16_ptr, K->ne[0], K->ne[1], K->ne[2], K->ne[3], s01, s02, s03, main_stream);
+            GGML_ASSERT(T->nb[0] == ts);
+            to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(T->type, T);
+            const int64_t s01 = nb1 / ts;
+            const int64_t s02 = nb2 / ts;
+            const int64_t s03 = nb3 / ts;
+            to_fp16(data, f16_ptr, T->ne[0], T->ne[1], T->ne[2], T->ne[3], s01, s02, s03, main_stream);
 
-            nb11 = K->ne[0] * sizeof(sycl::half);
-            nb12 = K->ne[1] * nb11;
-            nb13 = K->ne[2] * nb12;
+            nb1 = T->ne[0] * sizeof(sycl::half);
+            nb2 = T->ne[1] * nb1;
+            nb3 = T->ne[2] * nb2;
         }
-        K_data = (char *) K_f16_ptr;
+        data = (const char *) f16_ptr;
+    };
+
+    if (need_f16_K && K->type != GGML_TYPE_F16) {
+        stage_kv_to_f16(K, extra.K_buffer_ptr, K_data, nb11, nb12, nb13);
     }
 
     if (need_f16_V && V->type != GGML_TYPE_F16) {
@@ -1278,32 +1288,7 @@ void launch_fattn(
             nb22   = nb12;
             nb23   = nb13;
         } else {
-            const size_t bs = ggml_blck_size(V->type);
-            const size_t ts = ggml_type_size(V->type);
-
-            GGML_ASSERT(extra.V_buffer_ptr);
-            sycl::half * V_f16_ptr = (sycl::half *) extra.V_buffer_ptr;
-            if (ggml_is_contiguously_allocated(V)) {
-                to_fp16_sycl_t to_fp16 = ggml_get_to_fp16_sycl(V->type, V);
-                to_fp16(V_data, V_f16_ptr, ggml_nelements(V), main_stream);
-                V_data = (char *) V_f16_ptr;
-
-                nb21 = nb21 * bs * sizeof(sycl::half) / ts;
-                nb22 = nb22 * bs * sizeof(sycl::half) / ts;
-                nb23 = nb23 * bs * sizeof(sycl::half) / ts;
-            } else {
-                GGML_ASSERT(V->nb[0] == ts);
-                to_fp16_nc_sycl_t to_fp16 = ggml_get_to_fp16_nc_sycl(V->type, V);
-                const int64_t s01 = nb21 / ts;
-                const int64_t s02 = nb22 / ts;
-                const int64_t s03 = nb23 / ts;
-                to_fp16(V_data, V_f16_ptr, V->ne[0], V->ne[1], V->ne[2], V->ne[3], s01, s02, s03, main_stream);
-
-                nb21 = V->ne[0] * sizeof(sycl::half);
-                nb22 = V->ne[1] * nb21;
-                nb23 = V->ne[2] * nb22;
-            }
-            V_data = (char *) V_f16_ptr;
+            stage_kv_to_f16(V, extra.V_buffer_ptr, V_data, nb21, nb22, nb23);
         }
     }
     if (profile) {

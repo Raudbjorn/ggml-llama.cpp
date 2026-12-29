@@ -27,6 +27,7 @@ struct ggml_sycl_graph_profile {
 };
 
 bool ggml_sycl_graph_profile_enabled();
+bool ggml_sycl_ffn_fusion_profile_enabled();
 ggml_sycl_graph_profile & ggml_sycl_graph_profile_data();
 uint64_t ggml_sycl_elapsed_us(std::chrono::steady_clock::time_point start);
 

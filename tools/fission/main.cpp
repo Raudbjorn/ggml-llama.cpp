@@ -73,6 +73,57 @@ void print_usage(const char * prog) {
         << "  --self-test            run offline unit tests and exit\n";
 }
 
+struct RunMetrics {
+    int  total_prompt_tokens     = 0;
+    int  total_predicted_tokens  = 0;
+    int  delivered_tokens        = 0;
+    bool delivered_had_reasoning = false;
+};
+
+struct RepairSpec {
+    int    first_round_num;
+    int    n_rounds;
+    double base_temp;
+    int    base_seed;
+    size_t max_history; // 0 = include all proposers/diagnostics
+};
+
+bool has_reasoning_trace(const fission::ProposerInput & resp, const std::string & think) {
+    return !resp.reasoning.empty() || !think.empty() || (resp.content.find("<think>") != std::string::npos);
+}
+
+void set_delivered_proposer(
+        const fission::PreparedProposer & prop,
+        std::string & final_answer,
+        RunMetrics & metrics) {
+    final_answer = prop.clean_content;
+    metrics.delivered_tokens = prop.predicted_tokens;
+    metrics.delivered_had_reasoning = prop.has_reasoning;
+}
+
+void apply_synthesizer_result(
+        const fission::ProposerInput & agg,
+        const fission::PreparedProposer & fallback_proposer,
+        fission::json & report,
+        std::string & final_answer,
+        RunMetrics & metrics) {
+    if (!agg.ok) {
+        set_delivered_proposer(fallback_proposer, final_answer, metrics);
+        report["synthesizer_error"] = agg.error;
+        return;
+    }
+    auto [th, vis] = fission::split_think_trace(agg.content);
+    final_answer = fission::trim_whitespace(vis);
+    metrics.delivered_tokens = agg.predicted_tokens;
+    metrics.delivered_had_reasoning = has_reasoning_trace(agg, th);
+    report["synthesizer_tokens"] = agg.predicted_tokens;
+    report["synthesizer_tok_per_sec"] = agg.tok_per_sec;
+    if (final_answer.empty()) {
+        set_delivered_proposer(fallback_proposer, final_answer, metrics);
+        report["synthesizer_error"] = "No visible answer (whitespace or think block only)";
+    }
+}
+
 int run_self_tests() {
     auto assert_eq = [](const std::string & got, const std::string & want, const char * name) -> bool {
         if (got != want) {
@@ -287,17 +338,102 @@ int run_self_tests() {
         }
     }
 
+    // 13. Invalid UTF-8 safe JSON dump (raw 0xFF and truncated multibyte sequence)
+    {
+        const std::string bad_utf8 = std::string("bad\xFF") + "cut" + std::string("\xE4\xB8");
+        const fission::json payload = { { "output", bad_utf8 } };
+        try {
+            const std::string compact = fission::dump_json_safe(payload);
+            const std::string pretty  = fission::dump_json_safe(payload, 2);
+            const fission::json parsed_c = fission::json::parse(compact);
+            const fission::json parsed_p = fission::json::parse(pretty);
+            const std::string got_c = parsed_c.at("output").get<std::string>();
+            const std::string got_p = parsed_p.at("output").get<std::string>();
+            if (got_c != got_p || got_c.find("\xEF\xBF\xBD") == std::string::npos ||
+                got_c.find("bad") != 0 || got_c.find("cut") == std::string::npos) {
+                std::cerr << "FAIL dump_json_safe.replacement\n";
+                ok = false;
+            }
+        } catch (const std::exception & e) {
+            std::cerr << "FAIL dump_json_safe threw: " << e.what() << "\n";
+            ok = false;
+        }
+    }
+
+    // 14. Synthesizer empty / whitespace / think-only fallback to proposer[0]
+    {
+        const auto fallback = fission::make_prepared_proposer("branch#1", "Good proposer answer.", 1000, true, false, 0.4, 42, false);
+        const char * empty_cases[] = {
+            "   \n\t  ",
+            "<think>only hidden reasoning</think>\n  ",
+            "<think>unterminated reasoning without closing tag"
+        };
+        for (const char * content : empty_cases) {
+            fission::ProposerInput agg;
+            agg.model = "synthesizer";
+            agg.ok = true;
+            agg.content = content;
+            agg.predicted_tokens = 77;
+            agg.tok_per_sec = 12.5;
+            fission::json rep;
+            std::string ans;
+            RunMetrics m;
+            apply_synthesizer_result(agg, fallback, rep, ans, m);
+            if (ans != "Good proposer answer." || m.delivered_tokens != 42 || m.delivered_had_reasoning ||
+                !rep.contains("synthesizer_error") || rep.value("synthesizer_tokens", 0) != 77) {
+                std::cerr << "FAIL apply_synthesizer_result.empty_fallback\n";
+                ok = false;
+            }
+        }
+        // Visible synthesizer answer stays preferred and records no error
+        {
+            fission::ProposerInput agg;
+            agg.model = "synthesizer";
+            agg.ok = true;
+            agg.content = "<think>thought</think>Synthesized answer.";
+            agg.predicted_tokens = 55;
+            agg.tok_per_sec = 20.0;
+            fission::json rep;
+            std::string ans;
+            RunMetrics m;
+            apply_synthesizer_result(agg, fallback, rep, ans, m);
+            if (ans != "Synthesized answer." || m.delivered_tokens != 55 || !m.delivered_had_reasoning ||
+                rep.contains("synthesizer_error")) {
+                std::cerr << "FAIL apply_synthesizer_result.visible\n";
+                ok = false;
+            }
+        }
+    }
+
     if (ok) {
-        std::cout << "ALL 12 llama-fission SELF-TESTS PASSED\n";
+        std::cout << "ALL 14 llama-fission SELF-TESTS PASSED\n";
         return 0;
     }
     return 1;
 }
 
-} // namespace
+void append_branch_metrics(
+        const std::vector<fission::ProposerInput> & branches,
+        fission::json & branch_arr,
+        RunMetrics & metrics,
+        int & total_branch_tokens) {
+    for (const auto & b : branches) {
+        metrics.total_prompt_tokens += b.prompt_tokens;
+        metrics.total_predicted_tokens += b.predicted_tokens;
+        total_branch_tokens += b.predicted_tokens;
+        branch_arr.push_back({
+            { "model", b.model },
+            { "ok", b.ok },
+            { "temperature", b.temperature },
+            { "prompt_tokens", b.prompt_tokens },
+            { "tokens", b.predicted_tokens },
+            { "tok_per_sec", b.tok_per_sec },
+            { "error", b.error }
+        });
+    }
+}
 
-int main(int argc, char ** argv) {
-    Config cfg;
+bool parse_cli_args(int argc, char ** argv, Config & cfg, int & exit_code) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto need_val = [&](const char * flag) -> std::string {
@@ -323,7 +459,8 @@ int main(int argc, char ** argv) {
         };
         if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
-            return 0;
+            exit_code = 0;
+            return false;
         } else if (arg == "--self-test") {
             cfg.self_test = true;
         } else if (arg == "--url") {
@@ -360,13 +497,15 @@ int main(int argc, char ** argv) {
             cfg.reasoning_budget = parse_int_arg("--reasoning-budget");
             if (cfg.reasoning_budget < -1) {
                 std::cerr << "Error: --reasoning-budget must be >= -1\n";
-                return 2;
+                exit_code = 2;
+                return false;
             }
         } else if (arg == "--repair-reasoning-budget") {
             cfg.repair_reasoning_budget = parse_int_arg("--repair-reasoning-budget");
             if (cfg.repair_reasoning_budget < -2) {
                 std::cerr << "Error: --repair-reasoning-budget must be >= -2\n";
-                return 2;
+                exit_code = 2;
+                return false;
             }
         } else if (arg == "--adaptive") {
             cfg.adaptive = true;
@@ -375,28 +514,33 @@ int main(int argc, char ** argv) {
         } else {
             std::cerr << "Unknown argument: " << arg << "\n";
             print_usage(argv[0]);
-            return 2;
+            exit_code = 2;
+            return false;
         }
     }
 
     if (cfg.self_test) {
-        return run_self_tests();
+        exit_code = run_self_tests();
+        return false;
     }
 
     if (cfg.mode != "auto" && cfg.mode != "coding" && cfg.mode != "creative" && cfg.mode != "analysis") {
         std::cerr << "Error: unknown --mode '" << cfg.mode
                   << "' (expected: auto | coding | creative | analysis)\n";
-        return 2;
+        exit_code = 2;
+        return false;
     }
     if (cfg.strategy != "auto" && cfg.strategy != "self-fusion" && cfg.strategy != "debate" &&
         cfg.strategy != "rank" && cfg.strategy != "code-verify" && cfg.strategy != "single") {
         std::cerr << "Error: unknown --strategy '" << cfg.strategy
                   << "' (expected: auto | self-fusion | debate | rank | code-verify | single)\n";
-        return 2;
+        exit_code = 2;
+        return false;
     }
     if (cfg.strategy == "code-verify" && cfg.verify_cmd.empty()) {
         std::cerr << "Error: --strategy code-verify requires --verify-cmd.\n";
-        return 2;
+        exit_code = 2;
+        return false;
     }
 
     if (!cfg.verify_cmd.empty() && !fission::is_sandboxed_verify_cmd(cfg.verify_cmd)) {
@@ -406,7 +550,8 @@ int main(int argc, char ** argv) {
                 << "Executing untrusted model-generated code directly on the host is unsafe.\n"
                 << "Use: --verify-cmd \"scripts/fission-verify.sh {file}\"\n"
                 << "Or pass --unsafe-unsandboxed-verify to override this check.\n";
-            return 2;
+            exit_code = 2;
+            return false;
         }
         std::cerr
             << "WARNING: running --verify-cmd without bwrap sandboxing (--unsafe-unsandboxed-verify).\n"
@@ -418,7 +563,8 @@ int main(int argc, char ** argv) {
             std::ifstream ifs(cfg.prompt_file);
             if (!ifs) {
                 std::cerr << "Error: could not open prompt file: " << cfg.prompt_file << "\n";
-                return 2;
+                exit_code = 2;
+                return false;
             }
             std::ostringstream oss;
             oss << ifs.rdbuf();
@@ -432,7 +578,166 @@ int main(int argc, char ** argv) {
     cfg.prompt = fission::trim_whitespace(cfg.prompt);
     if (cfg.prompt.empty()) {
         std::cerr << "Error: empty prompt. Provide --prompt, --prompt-file, or stdin.\n";
-        return 2;
+        exit_code = 2;
+        return false;
+    }
+
+    return true;
+}
+
+void select_passing_candidate(
+        fission::LlamaServerClient & client,
+        const Config & cfg,
+        const std::vector<fission::PreparedProposer> & passing,
+        fission::json & report,
+        std::string & final_answer,
+        RunMetrics & metrics) {
+    size_t chosen = 0;
+    if (passing.size() > 1 && cfg.use_decision_api) {
+        auto rk = client.decide_best_candidate(cfg.prompt, passing);
+        report["rank_decision"] = {
+            { "used_decision_api", rk.used_decision_api },
+            { "chosen", rk.best_index + 1 },
+            { "probability", rk.probability },
+            { "latency_ms", rk.latency_ms }
+        };
+        chosen = static_cast<size_t>(rk.best_index);
+    }
+    set_delivered_proposer(passing[chosen], final_answer, metrics);
+}
+
+bool run_repair_rounds(
+        fission::LlamaServerClient & client,
+        const Config & cfg,
+        const fission::SamplingProfile & profile,
+        const std::string & sys_prompt,
+        bool repair_enable_thinking,
+        int repair_budget,
+        const RepairSpec & spec,
+        std::vector<fission::PreparedProposer> & proposers,
+        std::vector<std::string> & diagnostics,
+        fission::json & report,
+        std::string & final_answer,
+        RunMetrics & metrics) {
+    for (int r = 0; r < spec.n_rounds && !proposers.empty(); ++r) {
+        std::string repair_prompt;
+        if (spec.max_history > 0 && proposers.size() > spec.max_history) {
+            const size_t keep = std::min(spec.max_history, std::min(proposers.size(), diagnostics.size()));
+            std::vector<fission::PreparedProposer> recent_props(proposers.end() - keep, proposers.end());
+            std::vector<std::string> recent_diags(diagnostics.end() - keep, diagnostics.end());
+            repair_prompt = fission::build_code_repair_prompt(cfg.prompt, recent_props, recent_diags);
+        } else {
+            repair_prompt = fission::build_code_repair_prompt(cfg.prompt, proposers, diagnostics);
+        }
+        const int round_num = spec.first_round_num + r;
+        const std::string report_key = "repair_round_" + std::to_string(round_num);
+        auto rep = client.chat_complete(
+            "repair#" + std::to_string(round_num), sys_prompt, repair_prompt,
+            spec.base_temp + 0.1 * r, profile.top_p, profile.top_k, 0.0,
+            cfg.max_tokens, repair_enable_thinking, spec.base_seed + r, repair_budget);
+        if (!rep.ok) {
+            report[report_key] = {
+                { "passed", false },
+                { "error", rep.error }
+            };
+            continue;
+        }
+        metrics.total_prompt_tokens += rep.prompt_tokens;
+        metrics.total_predicted_tokens += rep.predicted_tokens;
+        auto [th, vis] = fission::split_think_trace(rep.content);
+        const bool rep_had_reasoning = has_reasoning_trace(rep, th);
+        const std::string clean_rep = fission::trim_whitespace(fission::strip_zero_width_watermarks(vis));
+        auto vr = fission::run_verify_cmd(cfg.verify_cmd, clean_rep, cfg.verify_timeout_sec);
+        report[report_key] = {
+            { "passed", vr.passed },
+            { "exit_code", vr.exit_code },
+            { "prompt_tokens", rep.prompt_tokens },
+            { "tokens", rep.predicted_tokens },
+            { "tok_per_sec", rep.tok_per_sec },
+            { "output", vr.output.substr(0, 600) }
+        };
+        if (vr.passed) {
+            final_answer = clean_rep;
+            metrics.delivered_tokens = rep.predicted_tokens;
+            metrics.delivered_had_reasoning = rep_had_reasoning;
+            return true;
+        }
+        if (!clean_rep.empty()) {
+            proposers.push_back(fission::make_prepared_proposer(
+                rep.model, clean_rep, cfg.proposer_max_chars, true, true,
+                rep.temperature, rep.predicted_tokens, rep_had_reasoning));
+            diagnostics.push_back(vr.output.substr(0, 1500));
+        }
+    }
+    return false;
+}
+
+void run_debate_rounds(
+        fission::LlamaServerClient & client,
+        const Config & cfg,
+        const fission::SamplingProfile & profile,
+        const std::string & sys_prompt,
+        bool preserve_code,
+        std::vector<fission::PreparedProposer> & proposers,
+        RunMetrics & metrics) {
+    const size_t max_conc = static_cast<size_t>(std::max(1, cfg.concurrency));
+    for (int r = 0; r < cfg.rounds; ++r) {
+        auto build_debate_prompt_for = [&](size_t idx) -> std::string {
+            std::vector<fission::PreparedProposer> others;
+            others.reserve(proposers.size() - 1);
+            for (size_t j = 0; j < proposers.size(); ++j) {
+                if (idx != j) {
+                    others.push_back(proposers[j]);
+                }
+            }
+            return fission::build_debate_prompt(cfg.prompt, proposers[idx], others);
+        };
+        auto run_one = [&](size_t idx, const std::string & dp) {
+            const double temp = profile.temperatures[idx % profile.temperatures.size()];
+            return client.chat_complete(
+                "debate#" + std::to_string(idx + 1), sys_prompt, dp,
+                temp, profile.top_p, profile.top_k, profile.presence_penalty,
+                cfg.max_tokens, cfg.enable_thinking, 3001 + static_cast<int>(idx), cfg.reasoning_budget);
+        };
+
+        std::vector<fission::ProposerInput> next_branches;
+        next_branches.reserve(proposers.size());
+        for (size_t base = 0; base < proposers.size(); base += max_conc) {
+            const size_t end = std::min(proposers.size(), base + max_conc);
+            if (max_conc == 1) {
+                next_branches.push_back(run_one(base, build_debate_prompt_for(base)));
+            } else {
+                std::vector<std::future<fission::ProposerInput>> dfuts;
+                dfuts.reserve(end - base);
+                for (size_t i = base; i < end; ++i) {
+                    std::string dp = build_debate_prompt_for(i);
+                    dfuts.push_back(std::async(std::launch::async, [&, i, dp = std::move(dp)]() {
+                        return run_one(i, dp);
+                    }));
+                }
+                for (auto & f : dfuts) {
+                    next_branches.push_back(f.get());
+                }
+            }
+        }
+        for (const auto & nb : next_branches) {
+            metrics.total_prompt_tokens += nb.prompt_tokens;
+            metrics.total_predicted_tokens += nb.predicted_tokens;
+        }
+        auto next_proposers = fission::prepare_proposers(next_branches, cfg.proposer_max_chars, true, preserve_code);
+        if (!next_proposers.empty()) {
+            proposers = std::move(next_proposers);
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    Config cfg;
+    int parse_exit = 0;
+    if (!parse_cli_args(argc, argv, cfg, parse_exit)) {
+        return parse_exit;
     }
 
     const auto wall_t0 = std::chrono::steady_clock::now();
@@ -469,10 +774,7 @@ int main(int argc, char ** argv) {
     std::string final_answer;
     bool verification_failed = false;
     bool escalated = false;
-    bool delivered_had_reasoning = false;
-    int total_prompt_tokens = 0;
-    int total_predicted_tokens = 0;
-    int delivered_tokens = 0;
+    RunMetrics metrics;
     const bool repair_enable_thinking = (cfg.repair_reasoning_budget != -2) ? true : cfg.enable_thinking;
     const int repair_budget = (cfg.repair_reasoning_budget != -2) ? cfg.repair_reasoning_budget : cfg.reasoning_budget;
 
@@ -509,10 +811,10 @@ int main(int argc, char ** argv) {
             std::cerr << "Error: model produced no visible answer (empty or unterminated think block).\n";
             return 1;
         }
-        total_prompt_tokens += r.prompt_tokens;
-        total_predicted_tokens += r.predicted_tokens;
-        delivered_tokens = r.predicted_tokens;
-        delivered_had_reasoning = !r.reasoning.empty() || !th.empty() || (r.content.find("<think>") != std::string::npos);
+        metrics.total_prompt_tokens += r.prompt_tokens;
+        metrics.total_predicted_tokens += r.predicted_tokens;
+        metrics.delivered_tokens = r.predicted_tokens;
+        metrics.delivered_had_reasoning = has_reasoning_trace(r, th);
         report["branches"] = fission::json::array({ {
             { "model", r.model },
             { "prompt_tokens", r.prompt_tokens },
@@ -524,20 +826,6 @@ int main(int argc, char ** argv) {
         double branch_wall_s = 0.0;
         int total_branch_tokens = 0;
         fission::json branch_arr = fission::json::array();
-        auto record_branch = [&](const fission::ProposerInput & b) {
-            total_prompt_tokens += b.prompt_tokens;
-            total_predicted_tokens += b.predicted_tokens;
-            total_branch_tokens += b.predicted_tokens;
-            branch_arr.push_back({
-                { "model", b.model },
-                { "ok", b.ok },
-                { "temperature", b.temperature },
-                { "prompt_tokens", b.prompt_tokens },
-                { "tokens", b.predicted_tokens },
-                { "tok_per_sec", b.tok_per_sec },
-                { "error", b.error }
-            });
-        };
 
         std::vector<fission::PreparedProposer> proposers;
         std::vector<std::string> diagnostics;
@@ -551,9 +839,7 @@ int main(int argc, char ** argv) {
             cfg.enable_thinking, cfg.reasoning_budget, 0);
         const auto p1_t1 = std::chrono::steady_clock::now();
         branch_wall_s += std::chrono::duration<double>(p1_t1 - p1_t0).count();
-        for (const auto & b : b1_vec) {
-            record_branch(b);
-        }
+        append_branch_metrics(b1_vec, branch_arr, metrics, total_branch_tokens);
         auto p1 = fission::prepare_proposers(b1_vec, cfg.proposer_max_chars, true, true);
         if (!p1.empty()) {
             auto vr = fission::run_verify_cmd(cfg.verify_cmd, p1[0].clean_content, cfg.verify_timeout_sec);
@@ -564,9 +850,7 @@ int main(int argc, char ** argv) {
                 { "output", vr.output.substr(0, 600) }
             });
             if (vr.passed) {
-                final_answer = p1[0].clean_content;
-                delivered_tokens = p1[0].predicted_tokens;
-                delivered_had_reasoning = p1[0].has_reasoning;
+                set_delivered_proposer(p1[0], final_answer, metrics);
                 solved = true;
             } else {
                 proposers.push_back(std::move(p1[0]));
@@ -578,44 +862,10 @@ int main(int argc, char ** argv) {
 
         // Phase 2: Verifier-guided repair#1 before escalating to additional branches
         if (!solved && cfg.rounds >= 1 && !proposers.empty()) {
-            const std::string repair_prompt = fission::build_code_repair_prompt(cfg.prompt, proposers, diagnostics);
-            auto rep = client.chat_complete(
-                "repair#1", sys_prompt, repair_prompt,
-                0.25, profile.top_p, profile.top_k, 0.0,
-                cfg.max_tokens, repair_enable_thinking, 7001, repair_budget);
-            if (!rep.ok) {
-                report["repair_round_1"] = {
-                    { "passed", false },
-                    { "error", rep.error }
-                };
-            } else {
-                total_prompt_tokens += rep.prompt_tokens;
-                total_predicted_tokens += rep.predicted_tokens;
-                auto [th, vis] = fission::split_think_trace(rep.content);
-                const bool rep_had_reasoning =
-                    !rep.reasoning.empty() || !th.empty() || (rep.content.find("<think>") != std::string::npos);
-                const std::string clean_rep = fission::trim_whitespace(fission::strip_zero_width_watermarks(vis));
-                auto vr = fission::run_verify_cmd(cfg.verify_cmd, clean_rep, cfg.verify_timeout_sec);
-                report["repair_round_1"] = {
-                    { "passed", vr.passed },
-                    { "exit_code", vr.exit_code },
-                    { "prompt_tokens", rep.prompt_tokens },
-                    { "tokens", rep.predicted_tokens },
-                    { "tok_per_sec", rep.tok_per_sec },
-                    { "output", vr.output.substr(0, 600) }
-                };
-                if (vr.passed) {
-                    final_answer = clean_rep;
-                    delivered_tokens = rep.predicted_tokens;
-                    delivered_had_reasoning = rep_had_reasoning;
-                    solved = true;
-                } else if (!clean_rep.empty()) {
-                    proposers.push_back(fission::make_prepared_proposer(
-                        rep.model, clean_rep, cfg.proposer_max_chars, true, true,
-                        rep.temperature, rep.predicted_tokens, rep_had_reasoning));
-                    diagnostics.push_back(vr.output.substr(0, 1500));
-                }
-            }
+            solved = run_repair_rounds(
+                client, cfg, profile, sys_prompt, repair_enable_thinking, repair_budget,
+                RepairSpec{ 1, 1, 0.25, 7001, 0 },
+                proposers, diagnostics, report, final_answer, metrics);
         }
 
         // Phase 3: Escalate to remaining branches (#2..#samples) with early exit on pass
@@ -631,9 +881,7 @@ int main(int argc, char ** argv) {
                     repair_enable_thinking, repair_budget, start);
                 const auto p3_t1 = std::chrono::steady_clock::now();
                 branch_wall_s += std::chrono::duration<double>(p3_t1 - p3_t0).count();
-                for (const auto & b : esc_batch) {
-                    record_branch(b);
-                }
+                append_branch_metrics(esc_batch, branch_arr, metrics, total_branch_tokens);
                 auto esc_props = fission::prepare_proposers(esc_batch, cfg.proposer_max_chars, true, true);
                 std::vector<fission::PreparedProposer> esc_passing;
                 for (size_t i = 0; i < esc_props.size(); ++i) {
@@ -655,69 +903,18 @@ int main(int argc, char ** argv) {
                     }
                 }
                 if (!esc_passing.empty()) {
-                    size_t chosen = 0;
-                    if (esc_passing.size() > 1 && cfg.use_decision_api) {
-                        auto rk = client.decide_best_candidate(cfg.prompt, esc_passing);
-                        report["rank_decision"] = {
-                            { "used_decision_api", rk.used_decision_api },
-                            { "chosen", rk.best_index + 1 },
-                            { "probability", rk.probability },
-                            { "latency_ms", rk.latency_ms }
-                        };
-                        chosen = static_cast<size_t>(rk.best_index);
-                    }
-                    final_answer = esc_passing[chosen].clean_content;
-                    delivered_tokens = esc_passing[chosen].predicted_tokens;
-                    delivered_had_reasoning = esc_passing[chosen].has_reasoning;
+                    select_passing_candidate(client, cfg, esc_passing, report, final_answer, metrics);
                     solved = true;
                 }
             }
             report["verification_escalated"] = esc_ver_arr;
 
             // Post-escalation repair over up to 3 most recent failed candidates
-            for (int r = 0; r < cfg.rounds && !solved && !proposers.empty(); ++r) {
-                const size_t keep = std::min<size_t>(3, proposers.size());
-                std::vector<fission::PreparedProposer> recent_props(proposers.end() - keep, proposers.end());
-                std::vector<std::string> recent_diags(diagnostics.end() - keep, diagnostics.end());
-                const std::string repair_prompt = fission::build_code_repair_prompt(cfg.prompt, recent_props, recent_diags);
-                const int round_num = r + 2;
-                auto rep = client.chat_complete(
-                    "repair#" + std::to_string(round_num), sys_prompt, repair_prompt,
-                    0.35 + 0.1 * r, profile.top_p, profile.top_k, 0.0,
-                    cfg.max_tokens, repair_enable_thinking, 7001 + round_num, repair_budget);
-                if (!rep.ok) {
-                    report["repair_round_" + std::to_string(round_num)] = {
-                        { "passed", false },
-                        { "error", rep.error }
-                    };
-                    continue;
-                }
-                total_prompt_tokens += rep.prompt_tokens;
-                total_predicted_tokens += rep.predicted_tokens;
-                auto [th, vis] = fission::split_think_trace(rep.content);
-                const bool rep_had_reasoning =
-                    !rep.reasoning.empty() || !th.empty() || (rep.content.find("<think>") != std::string::npos);
-                const std::string clean_rep = fission::trim_whitespace(fission::strip_zero_width_watermarks(vis));
-                auto vr = fission::run_verify_cmd(cfg.verify_cmd, clean_rep, cfg.verify_timeout_sec);
-                report["repair_round_" + std::to_string(round_num)] = {
-                    { "passed", vr.passed },
-                    { "exit_code", vr.exit_code },
-                    { "prompt_tokens", rep.prompt_tokens },
-                    { "tokens", rep.predicted_tokens },
-                    { "tok_per_sec", rep.tok_per_sec },
-                    { "output", vr.output.substr(0, 600) }
-                };
-                if (vr.passed) {
-                    final_answer = clean_rep;
-                    delivered_tokens = rep.predicted_tokens;
-                    delivered_had_reasoning = rep_had_reasoning;
-                    solved = true;
-                } else if (!clean_rep.empty()) {
-                    proposers.push_back(fission::make_prepared_proposer(
-                        rep.model, clean_rep, cfg.proposer_max_chars, true, true,
-                        rep.temperature, rep.predicted_tokens, rep_had_reasoning));
-                    diagnostics.push_back(vr.output.substr(0, 1500));
-                }
+            if (!solved && !proposers.empty()) {
+                solved = run_repair_rounds(
+                    client, cfg, profile, sys_prompt, repair_enable_thinking, repair_budget,
+                    RepairSpec{ 2, cfg.rounds, 0.35, 7003, 3 },
+                    proposers, diagnostics, report, final_answer, metrics);
             }
         }
 
@@ -747,20 +944,7 @@ int main(int argc, char ** argv) {
 
         int total_branch_tokens = 0;
         fission::json branch_arr = fission::json::array();
-        for (const auto & b : branches) {
-            total_prompt_tokens += b.prompt_tokens;
-            total_predicted_tokens += b.predicted_tokens;
-            total_branch_tokens += b.predicted_tokens;
-            branch_arr.push_back({
-                { "model", b.model },
-                { "ok", b.ok },
-                { "temperature", b.temperature },
-                { "prompt_tokens", b.prompt_tokens },
-                { "tokens", b.predicted_tokens },
-                { "tok_per_sec", b.tok_per_sec },
-                { "error", b.error }
-            });
-        }
+        append_branch_metrics(branches, branch_arr, metrics, total_branch_tokens);
         report["branches"] = branch_arr;
         report["branch_wall_ms"] = branch_wall_s * 1000.0;
         report["aggregate_branch_tok_per_sec"] = (branch_wall_s > 0.0) ? (total_branch_tokens / branch_wall_s) : 0.0;
@@ -797,73 +981,15 @@ int main(int argc, char ** argv) {
             report["verification_round_1"] = ver_arr;
             report["round_1_passed"] = static_cast<int>(passing.size());
 
-            if (passing.size() == 1) {
-                final_answer = passing[0].clean_content;
-                delivered_tokens = passing[0].predicted_tokens;
-                delivered_had_reasoning = passing[0].has_reasoning;
-                report["verified"] = true;
-            } else if (passing.size() > 1) {
-                // Rank passing candidates via /v1/decision if enabled
-                if (cfg.use_decision_api) {
-                    auto rk = client.decide_best_candidate(cfg.prompt, passing);
-                    report["rank_decision"] = {
-                        { "used_decision_api", rk.used_decision_api },
-                        { "chosen", rk.best_index + 1 },
-                        { "probability", rk.probability },
-                        { "latency_ms", rk.latency_ms }
-                    };
-                    final_answer = passing[static_cast<size_t>(rk.best_index)].clean_content;
-                    delivered_tokens = passing[static_cast<size_t>(rk.best_index)].predicted_tokens;
-                    delivered_had_reasoning = passing[static_cast<size_t>(rk.best_index)].has_reasoning;
-                } else {
-                    final_answer = passing[0].clean_content;
-                    delivered_tokens = passing[0].predicted_tokens;
-                    delivered_had_reasoning = passing[0].has_reasoning;
-                }
+            if (!passing.empty()) {
+                select_passing_candidate(client, cfg, passing, report, final_answer, metrics);
                 report["verified"] = true;
             } else {
                 // 0 passed -> run Fission code-repair rounds feeding exact verifier stderr
-                bool repaired = false;
-                for (int r = 0; r < cfg.rounds && !repaired; ++r) {
-                    const std::string repair_prompt = fission::build_code_repair_prompt(cfg.prompt, proposers, diagnostics);
-                    auto rep = client.chat_complete(
-                        "repair#" + std::to_string(r + 1), sys_prompt, repair_prompt,
-                        0.25 + 0.1 * r, profile.top_p, profile.top_k, 0.0,
-                        cfg.max_tokens, repair_enable_thinking, 7001 + r, repair_budget);
-                    if (!rep.ok) {
-                        report["repair_round_" + std::to_string(r + 1)] = {
-                            { "passed", false },
-                            { "error", rep.error }
-                        };
-                        continue;
-                    }
-                    total_prompt_tokens += rep.prompt_tokens;
-                    total_predicted_tokens += rep.predicted_tokens;
-                    auto [th, vis] = fission::split_think_trace(rep.content);
-                    const bool rep_had_reasoning =
-                        !rep.reasoning.empty() || !th.empty() || (rep.content.find("<think>") != std::string::npos);
-                    const std::string clean_rep = fission::trim_whitespace(fission::strip_zero_width_watermarks(vis));
-                    auto vr = fission::run_verify_cmd(cfg.verify_cmd, clean_rep, cfg.verify_timeout_sec);
-                    report["repair_round_" + std::to_string(r + 1)] = {
-                        { "passed", vr.passed },
-                        { "exit_code", vr.exit_code },
-                        { "prompt_tokens", rep.prompt_tokens },
-                        { "tokens", rep.predicted_tokens },
-                        { "tok_per_sec", rep.tok_per_sec },
-                        { "output", vr.output.substr(0, 600) }
-                    };
-                    if (vr.passed) {
-                        final_answer = clean_rep;
-                        delivered_tokens = rep.predicted_tokens;
-                        delivered_had_reasoning = rep_had_reasoning;
-                        repaired = true;
-                    } else if (!clean_rep.empty()) {
-                        proposers.push_back(fission::make_prepared_proposer(
-                            rep.model, clean_rep, cfg.proposer_max_chars, true, true,
-                            rep.temperature, rep.predicted_tokens, rep_had_reasoning));
-                        diagnostics.push_back(vr.output.substr(0, 1500));
-                    }
-                }
+                const bool repaired = run_repair_rounds(
+                    client, cfg, profile, sys_prompt, repair_enable_thinking, repair_budget,
+                    RepairSpec{ 1, cfg.rounds, 0.25, 7001, 0 },
+                    proposers, diagnostics, report, final_answer, metrics);
                 report["verified"] = repaired;
                 if (!repaired) {
                     verification_failed = true;
@@ -880,78 +1006,22 @@ int main(int argc, char ** argv) {
                     { "latency_ms", rk.latency_ms }
                 };
                 if (rk.used_decision_api) {
-                    final_answer = proposers[static_cast<size_t>(rk.best_index)].clean_content;
-                    delivered_tokens = proposers[static_cast<size_t>(rk.best_index)].predicted_tokens;
-                    delivered_had_reasoning = proposers[static_cast<size_t>(rk.best_index)].has_reasoning;
+                    set_delivered_proposer(proposers[static_cast<size_t>(rk.best_index)], final_answer, metrics);
                 }
             }
             if (final_answer.empty()) {
                 const std::string rp = fission::build_rank_prompt(cfg.prompt, proposers);
                 auto jg = client.chat_complete(
                     "judge", "", rp, 0.0, 1.0, 1, 0.0, 32, false, 42);
-                total_prompt_tokens += jg.prompt_tokens;
-                total_predicted_tokens += jg.predicted_tokens;
+                metrics.total_prompt_tokens += jg.prompt_tokens;
+                metrics.total_predicted_tokens += jg.predicted_tokens;
                 const int idx = jg.ok ? fission::parse_rank_choice(jg.content, static_cast<int>(proposers.size())) : 0;
-                final_answer = proposers[static_cast<size_t>(idx)].clean_content;
-                delivered_tokens = proposers[static_cast<size_t>(idx)].predicted_tokens;
-                delivered_had_reasoning = proposers[static_cast<size_t>(idx)].has_reasoning;
+                set_delivered_proposer(proposers[static_cast<size_t>(idx)], final_answer, metrics);
             }
         } else {
             // Stage 3C: Optional debate round(s) followed by Fission synthesis
             if (effective_strategy == "debate" && proposers.size() >= 2) {
-                const size_t max_conc = static_cast<size_t>(std::max(1, cfg.concurrency));
-                for (int r = 0; r < cfg.rounds; ++r) {
-                    std::vector<fission::ProposerInput> next_branches;
-                    next_branches.reserve(proposers.size());
-                    for (size_t base = 0; base < proposers.size(); base += max_conc) {
-                        const size_t end = std::min(proposers.size(), base + max_conc);
-                        if (max_conc == 1) {
-                            const size_t i = base;
-                            std::vector<fission::PreparedProposer> others;
-                            for (size_t j = 0; j < proposers.size(); ++j) {
-                                if (i != j) {
-                                    others.push_back(proposers[j]);
-                                }
-                            }
-                            const std::string dp = fission::build_debate_prompt(cfg.prompt, proposers[i], others);
-                            const double temp = profile.temperatures[i % profile.temperatures.size()];
-                            next_branches.push_back(client.chat_complete(
-                                "debate#" + std::to_string(i + 1), sys_prompt, dp,
-                                temp, profile.top_p, profile.top_k, profile.presence_penalty,
-                                cfg.max_tokens, cfg.enable_thinking, 3001 + static_cast<int>(i), cfg.reasoning_budget));
-                        } else {
-                            std::vector<std::future<fission::ProposerInput>> dfuts;
-                            dfuts.reserve(end - base);
-                            for (size_t i = base; i < end; ++i) {
-                                std::vector<fission::PreparedProposer> others;
-                                for (size_t j = 0; j < proposers.size(); ++j) {
-                                    if (i != j) {
-                                        others.push_back(proposers[j]);
-                                    }
-                                }
-                                const std::string dp = fission::build_debate_prompt(cfg.prompt, proposers[i], others);
-                                const double temp = profile.temperatures[i % profile.temperatures.size()];
-                                dfuts.push_back(std::async(std::launch::async, [&, i, dp, temp]() {
-                                    return client.chat_complete(
-                                        "debate#" + std::to_string(i + 1), sys_prompt, dp,
-                                        temp, profile.top_p, profile.top_k, profile.presence_penalty,
-                                        cfg.max_tokens, cfg.enable_thinking, 3001 + static_cast<int>(i), cfg.reasoning_budget);
-                                }));
-                            }
-                            for (auto & f : dfuts) {
-                                next_branches.push_back(f.get());
-                            }
-                        }
-                    }
-                    for (const auto & nb : next_branches) {
-                        total_prompt_tokens += nb.prompt_tokens;
-                        total_predicted_tokens += nb.predicted_tokens;
-                    }
-                    auto next_proposers = fission::prepare_proposers(next_branches, cfg.proposer_max_chars, true, preserve_code);
-                    if (!next_proposers.empty()) {
-                        proposers = std::move(next_proposers);
-                    }
-                }
+                run_debate_rounds(client, cfg, profile, sys_prompt, preserve_code, proposers, metrics);
             }
 
             const std::string synth_prompt = fission::build_synthesis_prompt(
@@ -961,43 +1031,30 @@ int main(int argc, char ** argv) {
                 profile.agg_temperature, profile.top_p, profile.top_k,
                 (effective_mode == "creative") ? 1.1 : 0.0,
                 cfg.max_tokens, cfg.enable_thinking, 9001, cfg.reasoning_budget);
-            total_prompt_tokens += agg.prompt_tokens;
-            total_predicted_tokens += agg.predicted_tokens;
-            if (!agg.ok) {
-                final_answer = proposers[0].clean_content;
-                delivered_tokens = proposers[0].predicted_tokens;
-                delivered_had_reasoning = proposers[0].has_reasoning;
-                report["synthesizer_error"] = agg.error;
-            } else {
-                auto [th, vis] = fission::split_think_trace(agg.content);
-                final_answer = fission::trim_whitespace(vis);
-                delivered_tokens = agg.predicted_tokens;
-                delivered_had_reasoning =
-                    !agg.reasoning.empty() || !th.empty() || (agg.content.find("<think>") != std::string::npos);
-                report["synthesizer_tokens"] = agg.predicted_tokens;
-                report["synthesizer_tok_per_sec"] = agg.tok_per_sec;
-            }
+            metrics.total_prompt_tokens += agg.prompt_tokens;
+            metrics.total_predicted_tokens += agg.predicted_tokens;
+            apply_synthesizer_result(agg, proposers[0], report, final_answer, metrics);
         }
     }
 
     const auto wall_t1 = std::chrono::steady_clock::now();
     // Exclude hidden reasoning tokens from delivered_tokens while retaining
     // total_predicted_tokens as the full generation cost.
-    if (!final_answer.empty() && delivered_had_reasoning) {
+    if (!final_answer.empty() && metrics.delivered_had_reasoning) {
         const int visible_tokens = client.count_tokens(final_answer);
         if (visible_tokens >= 0) {
-            delivered_tokens = visible_tokens;
+            metrics.delivered_tokens = visible_tokens;
         }
     }
     report["total_wall_ms"] = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
-    report["total_prompt_tokens"] = total_prompt_tokens;
-    report["total_predicted_tokens"] = total_predicted_tokens;
-    report["delivered_tokens"] = delivered_tokens;
-    report["total_tokens"] = total_prompt_tokens + total_predicted_tokens;
+    report["total_prompt_tokens"] = metrics.total_prompt_tokens;
+    report["total_predicted_tokens"] = metrics.total_predicted_tokens;
+    report["delivered_tokens"] = metrics.delivered_tokens;
+    report["total_tokens"] = metrics.total_prompt_tokens + metrics.total_predicted_tokens;
     report["answer"] = final_answer;
 
     if (cfg.json_output) {
-        std::cout << report.dump(2) << "\n";
+        std::cout << fission::dump_json_safe(report, 2) << "\n";
     } else {
         std::cout << final_answer << "\n";
     }

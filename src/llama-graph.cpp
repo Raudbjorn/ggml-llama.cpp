@@ -3420,7 +3420,9 @@ static ggml_tensor * llm_graph_prepare_turbo_kv_query(
         return q;
     }
 
-    const int64_t target_head = k_is_turbo ? ((q->ne[0] + 127) / 128) * 128 : k->ne[0];
+    const int64_t target_head = k_is_turbo
+        ? static_cast<int64_t>(llama_kv_cache_turbo_pad_head_dim(static_cast<uint32_t>(q->ne[0])))
+        : k->ne[0];
     if (q->ne[0] < target_head) {
         const int64_t pad = target_head - q->ne[0];
         q = ggml_pad(ctx, q, pad, 0, 0, 0);

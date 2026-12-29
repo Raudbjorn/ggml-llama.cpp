@@ -133,12 +133,51 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 static constexpr int LLAMA_TURBO_INNERQ_CHANNELS =
         (int) llama_turbo_innerq_runtime_snapshot::N_CHANNELS;
 
+static bool llama_kv_env_is_disabled(const char * env_val) {
+    return env_val != nullptr && env_val[0] == '0';
+}
+
+struct llama_kv_adaptive_mode_spec {
+    int          mode;
+    bool         changes_k;
+    bool         is_v_only;
+    uint32_t     first_n;
+    uint32_t     last_n;
+    ggml_type    boundary_type;
+    ggml_type    interior_type;
+    const char * banner_log;
+};
+
+static const llama_kv_adaptive_mode_spec * llama_kv_adaptive_mode_lookup(int mode) {
+    static constexpr llama_kv_adaptive_mode_spec specs[] = {
+        { 1, true,  false, 4, 4, GGML_TYPE_Q8_0,     GGML_TYPE_COUNT,    nullptr },
+        { 2, true,  false, 0, 8, GGML_TYPE_Q8_0,     GGML_TYPE_COUNT,    nullptr },
+        { 5, false, true,  2, 2, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0,
+          "llama_kv_cache: Boundary V mode 5: first2+last2 V=turbo4, rest V=turbo2\n" },
+        { 6, false, true,  0, 8, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0,
+          "llama_kv_cache: V-only LA mode 6: last8 V=turbo4, rest V=turbo2\n" },
+        { 7, false, true,  2, 2, GGML_TYPE_Q8_0,     GGML_TYPE_TURBO2_0,
+          "llama_kv_cache: Boundary V mode 7: first2+last2 V=q8_0, rest V=turbo2\n" },
+    };
+    for (const auto & spec : specs) {
+        if (spec.mode == mode) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+static bool llama_kv_adaptive_is_boundary(const llama_kv_adaptive_mode_spec & spec, uint32_t il, uint32_t n_layer) {
+    return il < spec.first_n || il >= n_layer - spec.last_n;
+}
+
 bool llama_kv_cache_adaptive_mode_is_supported(int mode) {
-    return mode == 1 || mode == 2 || mode == 5 || mode == 6 || mode == 7;
+    return llama_kv_adaptive_mode_lookup(mode) != nullptr;
 }
 
 bool llama_kv_cache_adaptive_mode_changes_k(int mode) {
-    return mode == 1 || mode == 2;
+    const auto * spec = llama_kv_adaptive_mode_lookup(mode);
+    return spec != nullptr && spec->changes_k;
 }
 
 bool llama_kv_cache_adaptive_mode_changes_v(int mode) {
@@ -167,19 +206,17 @@ bool llama_kv_cache_auto_asymmetric_turbo_k(
 
 llama_kv_cache_head_dims llama_kv_cache_turbo_head_dims(
         ggml_type type_k, ggml_type type_v, uint32_t head_k, uint32_t head_v, bool is_mla, bool dev_is_gpu) {
-    const auto pad128 = [](uint32_t d) { return ((d + 127) / 128) * 128; };
-
     const bool k_is_turbo = ggml_type_is_turbo(type_k);
     const bool v_is_turbo = !is_mla && ggml_type_is_turbo(type_v);
     const bool has_cpu_only_turbo =
-            type_k == GGML_TYPE_TURBO5_0 || type_k == GGML_TYPE_TURBO6_0 ||
-            (!is_mla && (type_v == GGML_TYPE_TURBO5_0 || type_v == GGML_TYPE_TURBO6_0));
+            llama_kv_cache_is_cpu_only_turbo(type_k) ||
+            (!is_mla && llama_kv_cache_is_cpu_only_turbo(type_v));
     const bool pad_both   = dev_is_gpu && !is_mla && !has_cpu_only_turbo &&
                             (k_is_turbo || v_is_turbo) && head_k == head_v;
 
     return {
-        (k_is_turbo || pad_both) ? pad128(head_k) : head_k,
-        (v_is_turbo || pad_both) ? pad128(head_v) : head_v,
+        (k_is_turbo || pad_both) ? llama_kv_cache_turbo_pad_head_dim(head_k) : head_k,
+        (v_is_turbo || pad_both) ? llama_kv_cache_turbo_pad_head_dim(head_v) : head_v,
     };
 }
 
@@ -255,7 +292,7 @@ uint32_t llama_kv_cache_kv_layer_ordinal(llm_arch arch, const llama_hparams & hp
 
 ggml_type llama_kv_cache_apply_moe_v_floor(
         uint32_t n_expert, ggml_type type_v, const char * env_val) {
-    if (env_val != nullptr && env_val[0] == '0') {
+    if (llama_kv_env_is_disabled(env_val)) {
         return type_v;
     }
     if (n_expert > 0 && (type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0)) {
@@ -278,9 +315,7 @@ ggml_type llama_kv_cache_resolve_stream_type_k(
     }
     const uint32_t gqa_ratio = llama_kv_cache_max_gqa_ratio(hparams);
     const bool     is_qwen_family = llm_arch_is_qwen(model.arch);
-
-    const char * env = getenv("TURBO_AUTO_ASYMMETRIC");
-    const bool disabled = (env && env[0] == '0');
+    const bool     disabled = llama_kv_env_is_disabled(getenv("TURBO_AUTO_ASYMMETRIC"));
 
     if (llama_kv_cache_auto_asymmetric_turbo_k(disabled, gqa_ratio, is_qwen_family, type_k, type_v)) {
         return GGML_TYPE_Q8_0;
@@ -303,14 +338,10 @@ int llama_kv_cache_turbo_layer_adaptive_mode(ggml_type type_v, uint32_t n_layer)
 
 ggml_type llama_kv_cache_turbo_layer_adaptive_type_k(
         int mode, ggml_type type_k, ggml_type /* type_v */, uint32_t il, uint32_t n_layer) {
-    const bool is_turbo = ggml_type_is_turbo(type_k);
-    if (is_turbo && n_layer >= 8 && il < n_layer) {
-        if (mode == 1 && (il < 4 || il >= n_layer - 4)) {
-            return GGML_TYPE_Q8_0;
-        }
-        if (mode == 2 && il >= n_layer - 8) {
-            return GGML_TYPE_Q8_0;
-        }
+    const auto * spec = llama_kv_adaptive_mode_lookup(mode);
+    if (spec != nullptr && spec->changes_k && ggml_type_is_turbo(type_k) && n_layer >= 8 && il < n_layer &&
+        llama_kv_adaptive_is_boundary(*spec, il, n_layer)) {
+        return spec->boundary_type;
     }
     return type_k;
 }
@@ -320,24 +351,212 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     if (n_layer < 8 || il >= n_layer) {
         return type_v;
     }
-    const bool is_turbo   = ggml_type_is_turbo(type_k);
-    const bool v_is_turbo = ggml_type_is_turbo(type_v);
-    if (mode == 1 && is_turbo && (il < 4 || il >= n_layer - 4)) {
-        return GGML_TYPE_Q8_0;
+    const auto * spec = llama_kv_adaptive_mode_lookup(mode);
+    if (spec == nullptr) {
+        return type_v;
     }
-    if (mode == 2 && is_turbo && il >= n_layer - 8) {
-        return GGML_TYPE_Q8_0;
+    if (spec->changes_k) {
+        return (ggml_type_is_turbo(type_k) && llama_kv_adaptive_is_boundary(*spec, il, n_layer))
+            ? spec->boundary_type
+            : type_v;
     }
-    if (mode == 5 && v_is_turbo) {
-        return (il < 2 || il >= n_layer - 2) ? GGML_TYPE_TURBO4_0 : GGML_TYPE_TURBO2_0;
-    }
-    if (mode == 6 && v_is_turbo) {
-        return (il >= n_layer - 8) ? GGML_TYPE_TURBO4_0 : GGML_TYPE_TURBO2_0;
-    }
-    if (mode == 7 && v_is_turbo) {
-        return (il < 2 || il >= n_layer - 2) ? GGML_TYPE_Q8_0 : GGML_TYPE_TURBO2_0;
+    if (spec->is_v_only && ggml_type_is_turbo(type_v)) {
+        return llama_kv_adaptive_is_boundary(*spec, il, n_layer) ? spec->boundary_type : spec->interior_type;
     }
     return type_v;
+}
+
+bool llama_kv_cache_adaptive_mode_engages(int mode, ggml_type type_k, ggml_type type_v, uint32_t n_layer) {
+    const auto * spec = llama_kv_adaptive_mode_lookup(mode);
+    if (spec == nullptr || n_layer < 8) {
+        return false;
+    }
+    return spec->changes_k ? ggml_type_is_turbo(type_k) : (spec->is_v_only && ggml_type_is_turbo(type_v));
+}
+
+struct llama_kv_quants_first_policy {
+    bool requested       = true;
+    bool explicit_opt_in = false;
+};
+
+static llama_kv_quants_first_policy llama_kv_read_quants_first_policy() {
+    // The quants-first q8_0 KV row layout is the default; set
+    // GGML_SYCL_Q8_KV_QUANTS_FIRST=0 to fall back to canonical block rows.
+    // The per-layer gate still restricts it to SYCL q8_0 128-element heads.
+    const char * const env = getenv("GGML_SYCL_Q8_KV_QUANTS_FIRST");
+    const bool opted_out = llama_kv_env_is_disabled(env);
+    return {
+        /* .requested       = */ !opted_out,
+        // Only an explicit opt-in warrants a warning when the layer gate rejects it;
+        // the default-on path must stay silent for every non-qualifying cache.
+        /* .explicit_opt_in = */ env != nullptr && env[0] != '\0' && !opted_out,
+    };
+}
+
+static int llama_kv_resolve_and_log_adaptive_mode(
+        ggml_type type_k, ggml_type type_v, uint32_t n_kv_layer) {
+    // Layer-adaptive: use higher precision for quality-sensitive layers
+    // Config: TURBO_LAYER_ADAPTIVE env var controls the strategy
+    //   0 = uniform (default)
+    //   1 = q8_0 K+V for first+last 4 layers
+    //   2 = q8_0 K+V for last 8 layers
+    //   5 = Boundary V: first2+last2 V=turbo4, rest V=turbo2 (K unchanged)
+    //   6 = V-only: last 8 V=turbo4, rest V=turbo2 (K unchanged)
+    //   7 = Boundary V (recommended): first2+last2 V=q8_0, rest V=turbo2 (K unchanged)
+    //
+    // Selected once per cache construction -- deliberately NOT static: each
+    // cache must decide from its own type_v/model shape/env. Use KV-bearing
+    // layer count and ordinals so hybrid recurrent/SSM architectures target
+    // their actual boundary KV layers (identical to il / n_layer on dense models).
+    const char * const env = getenv("TURBO_LAYER_ADAPTIVE");
+    const int adaptive_mode = llama_kv_cache_adaptive_mode(env, type_v, n_kv_layer);
+    if (adaptive_mode > 0) {
+        // The per-layer switch ignores the mode for non-turbo KV types or
+        // shallow models; only log "enabled" when the mode will actually
+        // engage so users are not misled.
+        if (!llama_kv_cache_adaptive_mode_engages(adaptive_mode, type_k, type_v, n_kv_layer)) {
+            LLAMA_LOG_WARN("llama_kv_cache: layer-adaptive mode %d requested but inert for type_k=%s type_v=%s n_kv_layer=%u (ignored)\n",
+                adaptive_mode, ggml_type_name(type_k), ggml_type_name(type_v), n_kv_layer);
+        } else if (env != nullptr) {
+            LLAMA_LOG_INFO("llama_kv_cache: layer-adaptive mode %d enabled (env)\n", adaptive_mode);
+        } else {
+            LLAMA_LOG_INFO("llama_kv_cache: Boundary V auto-enabled for turbo2-V (opt-out: TURBO_LAYER_ADAPTIVE=0)\n");
+        }
+    } else if (env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0) {
+        LLAMA_LOG_WARN("llama_kv_cache: unsupported TURBO_LAYER_ADAPTIVE value '%s' ignored\n", env);
+    }
+    return adaptive_mode;
+}
+
+struct llama_kv_turbo_log_state {
+    bool logged_pad_k    = false;
+    bool logged_pad_v    = false;
+    bool warned_fa_dims  = false;
+    bool warned_pad_cost = false;
+};
+
+static void llama_kv_log_turbo_layer_padding(
+        llama_kv_turbo_log_state & state,
+        const char               * caller,
+        uint32_t                   il,
+        bool                       is_mla,
+        bool                       dev_is_gpu,
+        ggml_backend_dev_t         dev_attn,
+        ggml_type                  layer_type_k,
+        ggml_type                  layer_type_v,
+        bool                       k_is_turbo,
+        bool                       v_is_turbo,
+        uint32_t                   head_k,
+        uint32_t                   head_v,
+        llama_kv_cache_head_dims   head_cache,
+        uint32_t                   n_embd_k_gqa,
+        uint32_t                   n_embd_v_gqa,
+        uint32_t                   n_embd_k_gqa_eff,
+        uint32_t                   n_embd_v_gqa_eff) {
+    if (!state.logged_pad_k && n_embd_k_gqa_eff != n_embd_k_gqa) {
+        state.logged_pad_k = true;
+        LLAMA_LOG_INFO("%s: turbo zero-padding K head_dim %u -> %u (cache %u -> %u, first at layer %u)\n",
+                       caller, head_k, head_cache.k, n_embd_k_gqa, n_embd_k_gqa_eff, il);
+    }
+    if (!state.logged_pad_v && n_embd_v_gqa_eff != n_embd_v_gqa) {
+        state.logged_pad_v = true;
+        LLAMA_LOG_INFO("%s: turbo zero-padding V head_dim %u -> %u (cache %u -> %u, first at layer %u)\n",
+                       caller, head_v, head_cache.v, n_embd_v_gqa, n_embd_v_gqa_eff, il);
+    }
+
+    if (!state.warned_fa_dims && dev_is_gpu && !is_mla && (k_is_turbo || v_is_turbo) &&
+        (head_cache.k != head_cache.v || head_cache.k % 128 != 0 || head_cache.k > 512)) {
+        state.warned_fa_dims = true;
+        LLAMA_LOG_WARN("%s: TurboQuant KV on %s (first at layer %u) has head_k=%u, head_v=%u (padded %u/%u); "
+                       "GPU flash attention requires matching 128-aligned dims <= 512 and may fall back to CPU\n",
+                       caller, ggml_backend_dev_name(dev_attn), il, head_k, head_v,
+                       head_cache.k, head_cache.v);
+    }
+
+    // Padding the non-turbo side can cost more than storing both sides in that type unpadded
+    // (q8_0 K + turbo3 V at D=64: 136 + 50 bytes per head per token against 68 + 68).
+    const bool plain_side_padded = k_is_turbo != v_is_turbo &&
+                                   head_cache.k != head_k && head_cache.v != head_v;
+    if (!state.warned_pad_cost && plain_side_padded) {
+        const ggml_type plain = k_is_turbo ? layer_type_v : layer_type_k;
+        const size_t padded_bytes = ggml_row_size(layer_type_k, n_embd_k_gqa_eff) +
+                                    ggml_row_size(layer_type_v, n_embd_v_gqa_eff);
+        const size_t plain_bytes  = ggml_row_size(plain, n_embd_k_gqa) + ggml_row_size(plain, n_embd_v_gqa);
+        if (padded_bytes >= plain_bytes) {
+            state.warned_pad_cost = true;
+            LLAMA_LOG_WARN("%s: K=%s V=%s at head_dim %u is padded to %u on both sides for GPU flash attention "
+                           "(first at layer %u): %zu bytes per token per layer against %zu for %s on both sides, "
+                           "so TurboQuant saves no KV memory here; consider -ctk %s -ctv %s\n",
+                           caller, ggml_type_name(layer_type_k), ggml_type_name(layer_type_v), head_k,
+                           head_cache.k, il, padded_bytes, plain_bytes, ggml_type_name(plain),
+                           ggml_type_name(plain), ggml_type_name(plain));
+        }
+    }
+}
+
+static void llama_kv_check_device_cache_type(
+        ggml_backend_dev_t dev, ggml_tensor * k, ggml_tensor * v, const char * dev_name) {
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+    // SET_ROWS writes through a view of the cache. A CPU fallback cannot write a device allocation,
+    // so ask the device about the store cpy_k()/cpy_v() will build.
+    auto check_side = [&](ggml_tensor * cache, const char * kv) {
+        if (!cache || cache->type == GGML_TYPE_F32 || cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_BF16) {
+            return;
+        }
+        ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+        if (!ctx) {
+            throw std::runtime_error("failed to create ggml context for the kv cache type check");
+        }
+        ggml_tensor * dst  = ggml_view_2d(ctx.get(), cache, cache->ne[0], cache->ne[1], cache->nb[1], 0);
+        ggml_tensor * src  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, cache->ne[0], 1);
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+        if (!ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dst, src, idxs))) {
+            throw std::runtime_error(format("%s cache type %s cannot be written on %s; "
+                                            "keep the KV cache in host memory (-nkvo)",
+                                            kv, ggml_type_name(cache->type), dev_name));
+        }
+    };
+    check_side(k, "K");
+    check_side(v, "V");
+}
+
+static void llama_kv_apply_q8_quants_first(
+        const llama_kv_quants_first_policy & policy,
+        bool                                 in_file,
+        uint32_t                             il,
+        const char                         * dev_name,
+        ggml_tensor                        * k,
+        ggml_tensor                        * v,
+        ggml_type                            layer_type_k,
+        ggml_type                            layer_type_v,
+        uint32_t                             head_k,
+        uint32_t                             head_v,
+        bool                                 v_trans,
+        const char                         * caller) {
+    const bool quants_first_layer =
+        policy.requested && !in_file &&
+        k != nullptr &&
+        v != nullptr &&
+        strstr(dev_name, "SYCL") != nullptr &&
+        layer_type_k == GGML_TYPE_Q8_0 &&
+        layer_type_v == GGML_TYPE_Q8_0 &&
+        head_k == 128 &&
+        head_v == 128 &&
+        !v_trans;
+    if (quants_first_layer) {
+        k->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        v->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
+        if (il == 0) {
+            LLAMA_LOG_INFO("%s: q8_0 KV quants-first layout enabled for 128-element heads\n", caller);
+        }
+    } else if (policy.explicit_opt_in && il == 0) {
+        LLAMA_LOG_WARN(
+            "%s: GGML_SYCL_Q8_KV_QUANTS_FIRST ignored (dev=%s type_k=%s type_v=%s head_k=%u head_v=%u v_trans=%d)\n",
+            caller, dev_name, ggml_type_name(layer_type_k), ggml_type_name(layer_type_v),
+            head_k, head_v, (int) v_trans);
+    }
 }
 
 llama_kv_cache::llama_kv_cache(
@@ -379,8 +598,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    const char * innerq_env = getenv("LLAMA_ENABLE_INNERQ");
-    innerq_active = innerq_env && innerq_env[0] != '\0' && innerq_env[0] != '0';
+    innerq_active = llama_turbo_innerq_env_enabled();
 
     // Use the same effective K and V types as the context's validation and streaming pre-scan.
     // Ordering invariant: resolve auto-asymmetric K using the requested type_v first, then
@@ -404,15 +622,6 @@ llama_kv_cache::llama_kv_cache(
 
     // Include nextn-only layers even for an MTP draft with n_layer() == 0.
     const uint32_t n_layer = hparams.n_layer_all;
-
-    // SET_ROWS writes through a view of the cache. A CPU fallback cannot write a device allocation.
-    auto check_cache_type = [](ggml_type type, const char * kv, const char * dev_name) {
-        if (type == GGML_TYPE_TURBO5_0 || type == GGML_TYPE_TURBO6_0) {
-            throw std::runtime_error(format("%s cache type %s is CPU-only, but the cache is on %s; "
-                                            "keep the KV cache in host memory (-nkvo)",
-                                            kv, ggml_type_name(type), dev_name));
-        }
-    };
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -476,61 +685,10 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
-    // Layer-adaptive: use higher precision for quality-sensitive layers
-    // Config: TURBO_LAYER_ADAPTIVE env var controls the strategy
-    //   0 = uniform (default)
-    //   1 = q8_0 K+V for first+last 4 layers
-    //   2 = q8_0 K+V for last 8 layers
-    //   5 = Boundary V: first2+last2 V=turbo4, rest V=turbo2 (K unchanged)
-    //   6 = V-only: last 8 V=turbo4, rest V=turbo2 (K unchanged)
-    //   7 = Boundary V (recommended): first2+last2 V=q8_0, rest V=turbo2 (K unchanged)
-    //
-    // Selected once per cache construction -- deliberately NOT static: each
-    // cache must decide from its own type_v/model shape/env. Use KV-bearing
-    // layer count and ordinals so hybrid recurrent/SSM architectures target
-    // their actual boundary KV layers (identical to il / n_layer on dense models).
     const uint32_t n_kv_layer = llama_kv_cache_kv_layer_count(model.arch, hparams);
-    const char * const turbo_layer_adaptive_env = getenv("TURBO_LAYER_ADAPTIVE");
-    const int adaptive_mode = llama_kv_cache_adaptive_mode(turbo_layer_adaptive_env, type_v, n_kv_layer);
-    // The quants-first q8_0 KV row layout is the default; set
-    // GGML_SYCL_Q8_KV_QUANTS_FIRST=0 to fall back to canonical block rows.
-    // The per-layer gate below still restricts it to SYCL q8_0 128-element heads.
-    const char * const quants_first_env = getenv("GGML_SYCL_Q8_KV_QUANTS_FIRST");
-    const bool quants_first_opted_out = quants_first_env != nullptr && quants_first_env[0] == '0';
-    const bool quants_first_requested = !quants_first_opted_out;
-    // Only an explicit opt-in warrants a warning when the layer gate rejects it;
-    // the default-on path must stay silent for every non-qualifying cache.
-    const bool quants_first_explicit =
-        quants_first_env != nullptr && quants_first_env[0] != '\0' && !quants_first_opted_out;
-    if (adaptive_mode > 0) {
-        // The per-layer switch ignores the mode for non-turbo KV types or
-        // shallow models; only log "enabled" when the mode will actually
-        // engage so users are not misled.
-        const bool is_turbo_k = ggml_type_is_turbo(type_k);
-        const bool is_turbo_v = ggml_type_is_turbo(type_v);
-        const bool n_layer_ok  = n_kv_layer >= 8;
-        const bool will_engage = n_layer_ok && (
-            (llama_kv_cache_adaptive_mode_changes_k(adaptive_mode) && is_turbo_k) ||
-            (llama_kv_cache_adaptive_mode_changes_v(adaptive_mode) && is_turbo_v));
-        if (!will_engage) {
-            LLAMA_LOG_WARN("llama_kv_cache: layer-adaptive mode %d requested but inert for type_k=%s type_v=%s n_kv_layer=%u (ignored)\n",
-                adaptive_mode, ggml_type_name(type_k), ggml_type_name(type_v), n_kv_layer);
-        } else if (turbo_layer_adaptive_env != nullptr) {
-            LLAMA_LOG_INFO("llama_kv_cache: layer-adaptive mode %d enabled (env)\n", adaptive_mode);
-        } else {
-            LLAMA_LOG_INFO("llama_kv_cache: Boundary V auto-enabled for turbo2-V (opt-out: TURBO_LAYER_ADAPTIVE=0)\n");
-        }
-    } else if (turbo_layer_adaptive_env != nullptr &&
-               turbo_layer_adaptive_env[0] != '\0' &&
-               strcmp(turbo_layer_adaptive_env, "0") != 0) {
-        LLAMA_LOG_WARN("llama_kv_cache: unsupported TURBO_LAYER_ADAPTIVE value '%s' ignored\n",
-            turbo_layer_adaptive_env);
-    }
-
-    bool logged_turbo_pad_k    = false;
-    bool logged_turbo_pad_v    = false;
-    bool warned_turbo_fa_dims  = false;
-    bool warned_turbo_pad_cost = false;
+    const int adaptive_mode = llama_kv_resolve_and_log_adaptive_mode(type_k, type_v, n_kv_layer);
+    const llama_kv_quants_first_policy quants_first = llama_kv_read_quants_first_policy();
+    llama_kv_turbo_log_state turbo_log_state;
 
     // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
     // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
@@ -647,10 +805,8 @@ llama_kv_cache::llama_kv_cache(
         const ggml_type layer_type_v = llama_kv_cache_turbo_layer_adaptive_type_v(
                 adaptive_mode, type_k, type_v, kv_ord, n_kv_layer);
         if (kv_ord == 0 && ggml_type_is_turbo(type_v) && n_kv_layer >= 8) {
-            switch (adaptive_mode) {
-                case 5: LLAMA_LOG_INFO("llama_kv_cache: Boundary V mode 5: first2+last2 V=turbo4, rest V=turbo2\n"); break;
-                case 6: LLAMA_LOG_INFO("llama_kv_cache: V-only LA mode 6: last8 V=turbo4, rest V=turbo2\n"); break;
-                case 7: LLAMA_LOG_INFO("llama_kv_cache: Boundary V mode 7: first2+last2 V=q8_0, rest V=turbo2\n"); break;
+            if (const auto * spec = llama_kv_adaptive_mode_lookup(adaptive_mode); spec && spec->banner_log) {
+                LLAMA_LOG_INFO("%s", spec->banner_log);
             }
         }
 
@@ -669,86 +825,30 @@ llama_kv_cache::llama_kv_cache(
                                 dev_attn_type == GGML_BACKEND_DEVICE_TYPE_META;
         const llama_kv_cache_head_dims head_cache = llama_kv_cache_turbo_head_dims(
                 layer_type_k, layer_type_v, n_embd_head_k, n_embd_head_v, is_mla, dev_is_gpu);
-        const bool plain_side_padded = k_is_turbo != v_is_turbo &&
-                                       head_cache.k != n_embd_head_k && head_cache.v != n_embd_head_v;
 
         const uint32_t n_embd_k_gqa_eff = llama_kv_cache_gqa_width_eff(n_embd_k_gqa, n_embd_head_k, head_cache.k);
         const uint32_t n_embd_v_gqa_eff = has_v
                 ? llama_kv_cache_gqa_width_eff(n_embd_v_gqa, n_embd_head_v, head_cache.v)
                 : n_embd_v_gqa;
-        if (!logged_turbo_pad_k && n_embd_k_gqa_eff != n_embd_k_gqa) {
-            logged_turbo_pad_k = true;
-            LLAMA_LOG_INFO("%s: turbo zero-padding K head_dim %u -> %u (cache %u -> %u, first at layer %u)\n",
-                           __func__, n_embd_head_k, head_cache.k, n_embd_k_gqa, n_embd_k_gqa_eff, il);
-        }
-        if (!logged_turbo_pad_v && n_embd_v_gqa_eff != n_embd_v_gqa) {
-            logged_turbo_pad_v = true;
-            LLAMA_LOG_INFO("%s: turbo zero-padding V head_dim %u -> %u (cache %u -> %u, first at layer %u)\n",
-                           __func__, n_embd_head_v, head_cache.v, n_embd_v_gqa, n_embd_v_gqa_eff, il);
-        }
-
-        if (!warned_turbo_fa_dims && dev_is_gpu && !is_mla && (k_is_turbo || v_is_turbo) &&
-            (head_cache.k != head_cache.v || head_cache.k % 128 != 0 || head_cache.k > 512)) {
-            warned_turbo_fa_dims = true;
-            LLAMA_LOG_WARN("%s: TurboQuant KV on %s (first at layer %u) has head_k=%u, head_v=%u (padded %u/%u); "
-                           "GPU flash attention requires matching 128-aligned dims <= 512 and may fall back to CPU\n",
-                           __func__, ggml_backend_dev_name(dev_attn), il, n_embd_head_k, n_embd_head_v,
-                           head_cache.k, head_cache.v);
-        }
-
-        // Padding the non-turbo side can cost more than storing both sides in that type unpadded
-        // (q8_0 K + turbo3 V at D=64: 136 + 50 bytes per head per token against 68 + 68).
-        if (!warned_turbo_pad_cost && plain_side_padded) {
-            const ggml_type plain = k_is_turbo ? layer_type_v : layer_type_k;
-            const size_t padded_bytes = ggml_row_size(layer_type_k, n_embd_k_gqa_eff) +
-                                        ggml_row_size(layer_type_v, n_embd_v_gqa_eff);
-            const size_t plain_bytes  = ggml_row_size(plain, n_embd_k_gqa) + ggml_row_size(plain, n_embd_v_gqa);
-            if (padded_bytes >= plain_bytes) {
-                warned_turbo_pad_cost = true;
-                LLAMA_LOG_WARN("%s: K=%s V=%s at head_dim %u is padded to %u on both sides for GPU flash attention "
-                               "(first at layer %u): %zu bytes per token per layer against %zu for %s on both sides, "
-                               "so TurboQuant saves no KV memory here; consider -ctk %s -ctv %s\n",
-                               __func__, ggml_type_name(layer_type_k), ggml_type_name(layer_type_v), n_embd_head_k,
-                               head_cache.k, il, padded_bytes, plain_bytes, ggml_type_name(plain),
-                               ggml_type_name(plain), ggml_type_name(plain));
-            }
-        }
-
-        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-            check_cache_type(layer_type_k, "K", dev_name);
-            if (has_v) {
-                check_cache_type(layer_type_v, "V", dev_name);
-            }
-        }
+        llama_kv_log_turbo_layer_padding(
+                turbo_log_state, __func__, il, is_mla, dev_is_gpu, dev_attn,
+                layer_type_k, layer_type_v, k_is_turbo, v_is_turbo,
+                n_embd_head_k, n_embd_head_v, head_cache,
+                n_embd_k_gqa, n_embd_v_gqa, n_embd_k_gqa_eff, n_embd_v_gqa_eff);
 
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa_eff, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa_eff, kv_size, n_stream) : nullptr;
 
-        const bool quants_first_layer =
-            quants_first_requested && !in_file &&
-            k != nullptr &&
-            v != nullptr &&
-            strstr(dev_name, "SYCL") != nullptr &&
-            layer_type_k == GGML_TYPE_Q8_0 &&
-            layer_type_v == GGML_TYPE_Q8_0 &&
-            n_embd_head_k == 128 &&
-            n_embd_head_v == 128 &&
-            !v_trans;
-        if (quants_first_layer) {
-            k->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
-            v->flags |= GGML_TENSOR_FLAG_KV_Q8_QUANTS_FIRST;
-            if (il == 0) {
-                LLAMA_LOG_INFO("%s: q8_0 KV quants-first layout enabled for 128-element heads\n", __func__);
-            }
-        } else if (quants_first_explicit && il == 0) {
-            LLAMA_LOG_WARN(
-                "%s: GGML_SYCL_Q8_KV_QUANTS_FIRST ignored (dev=%s type_k=%s type_v=%s head_k=%u head_v=%u v_trans=%d)\n",
-                __func__, dev_name, ggml_type_name(layer_type_k), ggml_type_name(layer_type_v),
-                n_embd_head_k, n_embd_head_v, (int) v_trans);
-        }
+        llama_kv_apply_q8_quants_first(
+                quants_first, in_file, il, dev_name, k, v,
+                layer_type_k, layer_type_v, n_embd_head_k, n_embd_head_v, v_trans, __func__);
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+
+        if (!in_file) {
+            llama_kv_check_device_cache_type(dev, k, v, dev_name);
+        }
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;

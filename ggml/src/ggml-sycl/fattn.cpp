@@ -25,7 +25,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <tuple>
 
 #ifdef GGML_SYCL_TESTING
 #include "ggml-sycl-test.h"
@@ -132,11 +137,6 @@ bool ggml_sycl_fa_large_grf_supported(int device) {
     }
     return false;
 }
-#include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <mutex>
-#include <tuple>
 
 
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
@@ -575,6 +575,144 @@ static bool ggml_sycl_fattn_kv_type_supported(ggml_type type) {
     }
 }
 
+bool ggml_sycl_mkl_fa_debug_enabled() {
+    static const bool enabled = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0) == 1;
+    return enabled;
+}
+
+static bool ggml_sycl_fa_xmx_enabled() {
+    // Presence-only semantics per docs/backend/SYCL.md (any set value enables XMX).
+    static const bool enabled = std::getenv("GGML_SYCL_FA_XMX") != nullptr;
+    return enabled;
+}
+
+static best_fattn_kernel fattn_route_turbo(const int device, const gpu_arch arch, const ggml_tensor * dst,
+                                           const bool allow_onednn, const bool bias_indexed,
+                                           const bool K_quants_first, const bool V_quants_first,
+                                           const bool xmx_features_ok) {
+#ifndef GGML_SYCL_TURBO_QUANT
+    GGML_UNUSED(device);
+    GGML_UNUSED(arch);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(allow_onednn);
+    GGML_UNUSED(bias_indexed);
+    GGML_UNUSED(K_quants_first);
+    GGML_UNUSED(V_quants_first);
+    GGML_UNUSED(xmx_features_ok);
+    return BEST_FATTN_KERNEL_NONE;
+#else
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    // VEC and opt-in XMX decode Turbo KV and back up oneDNN prefill.
+    const auto supported = [](ggml_type type) {
+        // Match the compiled VEC pairs, not the full CPU turbo family.
+        return ggml_sycl_is_turbo_kv_type(type) || type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0;
+    };
+    const int64_t d = Q->ne[0];
+    if (!supported(K->type) || !supported(V->type) || K_quants_first || V_quants_first ||
+        bias_indexed || (mask && mask->ne[2] != 1) || d != K->ne[0] || d != V->ne[0] ||
+        (d != 128 && d != 256 && d != 512)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+    const bool xmx_ok = ggml_sycl_fa_xmx_enabled() && xmx_features_ok && K->type == V->type && d <= 256;
+    // VEC reads a whole work-group of K/V rows per iteration, without a checked tail.
+    const int sparse_v_mode = ggml_sycl_can_skip_v(V->type, Q->ne[1]) ? ggml_sycl_turbo_sparse_v_mode() : 0;
+    const int nthreads = d == 512 ? 128 : ggml_sycl_fattn_vec_get_nthreads_device(arch, sparse_v_mode);
+    const bool vec_ok = K->ne[1] % nthreads == 0;
+    // oneDNN only where XMX or VEC can take over if the partition is declined or execute throws.
+    if (allow_onednn && (xmx_ok || vec_ok) && Q->ne[1] >= 32 &&
+        !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+        return BEST_FATTN_KERNEL_ONEDNN;
+    }
+    if (xmx_ok) {
+        return BEST_FATTN_KERNEL_XMX;
+    }
+    return vec_ok ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+#endif
+}
+
+// MKL path: XMX-accelerated GEMM for prompt processing (all KV cache types).
+// The MKL kernel converts non-F16 K/V to F16 via to_fp16_sycl before GEMM,
+// so quantized, F16, BF16, and F32 caches all benefit from XMX acceleration.
+// Activates automatically when flash-attn is enabled (--flash-attn on or -fa)
+// and n_kv >= 1024. Falls through to TILE/VEC for ALiBi, logit softcap,
+// and mismatched batch dimensions (unsupported by the MKL kernel).
+// Set GGML_SYCL_ENABLE_MKL_FA=0 to force TILE/VEC path for A/B testing.
+// Note: MKL GEMM calls are incompatible with SYCL graph capture replay.
+static best_fattn_kernel fattn_route_mkl(const ggml_tensor * dst, const int gqa_ratio,
+                                         const float max_bias, const float logit_softcap,
+                                         const bool bias_indexed, const bool kv_types_ok) {
+    const ggml_tensor * Q     = dst->src[0];
+    const ggml_tensor * K     = dst->src[1];
+    const ggml_tensor * V     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+
+    const bool standard_shape = Q->ne[0] >= 64 && Q->ne[0] <= 512 &&
+        Q->ne[0] % 64 == 0 && Q->ne[0] == V->ne[0];
+    // GLM-4.7 Flash's MLA shape is already expressible by the MKL pipeline:
+    // KQ GEMM uses DKQ=576 while VKQ and output use DV=512. Keep this narrow
+    // until other mismatched K/V shapes have independent correctness data.
+    const bool glm_mla_shape = Q->ne[0] == 576 && K->ne[0] == 576 &&
+        V->ne[0] == 512 && gqa_ratio == 20 &&
+        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+
+    if (g_ggml_sycl_enable_mkl_fa != 1 || !kv_types_ok || bias_indexed || !mask || sinks || gqa_ratio < 2 ||
+        !(standard_shape || glm_mla_shape) ||
+        Q->ne[1] < 32 || K->ne[1] < 1024 ||
+        max_bias != 0.0f || logit_softcap != 0.0f ||
+        !(Q->ne[3] == K->ne[3] || K->ne[3] == 1)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // F16 K/V strides must be a multiple of ne[0]*2 (the natural row size
+    // in bytes). This passes both dense (nb1 == ne0*2) and interleaved
+    // (nb1 == H * ne0*2). Only pathological test strides like nb1=32 or
+    // nb1=75 for ne0=40 fall through to TILE.
+    for (const ggml_tensor * t : {K, V}) {
+        const bool glm_v_stride = glm_mla_shape && t == V &&
+            V->view_src && V->nb[1] == K->nb[1];
+        if (!glm_v_stride && t->type == GGML_TYPE_F16 &&
+                t->nb[1] % (t->ne[0] * 2) != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+    }
+    return BEST_FATTN_KERNEL_MKL;
+}
+
+static best_fattn_kernel fattn_route_decode_vec_or_tile(const gpu_arch arch, const ggml_tensor * Q,
+                                                        const ggml_tensor * K, const ggml_tensor * V,
+                                                        const bool can_use_vector_kernel,
+                                                        const bool gqa_opt_applies) {
+    if (!can_use_vector_kernel) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+    if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+        if (Q->ne[1] == 1) {
+            // BMG (D=256) and Alchemist (D=128, 256): single-query f16 decode runs
+            // substantially faster on VEC than on GQA-optimized TILE (+37%..+40% on A770).
+            const bool bmg_vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
+                                         arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
+            const bool acm_vec_decode = (arch == gpu_arch::intel_gpu_acm_g10 ||
+                                         arch == gpu_arch::intel_gpu_acm_g11 ||
+                                         arch == gpu_arch::intel_gpu_acm_g12) &&
+                                        (Q->ne[0] == 128 || Q->ne[0] == 256);
+            if (bmg_vec_decode || acm_vec_decode || !gqa_opt_applies) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+        }
+    } else if (Q->ne[1] <= 2) {
+        // TILE is faster for quantized KV decode on Xe2 (BMG); keep VEC on untested archs
+        if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
+            return BEST_FATTN_KERNEL_TILE;
+        }
+        return BEST_FATTN_KERNEL_VEC;
+    }
+    return BEST_FATTN_KERNEL_TILE;
+}
+
 // allow_onednn = false picks the native kernel that recovers a declined or failed oneDNN SDPA.
 static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const ggml_tensor * dst,
                                                          bool allow_onednn = true) {
@@ -590,7 +728,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * V       = dst->src[2];
     const ggml_tensor * mask    = dst->src[3];
-    const ggml_tensor * sinks   = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
     const bool direct_kv_rows_tile =
         kv_rows != nullptr && ggml_sycl_flash_attn_ext_kv_rows_use_direct_tile(dst);
@@ -630,58 +767,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     const bool K_quants_first = K->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(K);
     const bool V_quants_first = V->type == GGML_TYPE_Q8_0 && ggml_sycl_tensor_is_kv_q8_quants_first(V);
     if (ggml_type_is_turbo(K->type) || ggml_type_is_turbo(V->type)) {
-#ifndef GGML_SYCL_TURBO_QUANT
-        return BEST_FATTN_KERNEL_NONE;
-#else
-        // VEC and opt-in XMX decode Turbo KV and back up oneDNN prefill.
-        const auto supported = [](ggml_type type) {
-            // Match the compiled VEC pairs, not the full CPU turbo family.
-            return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0 ||
-                   type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0;
-        };
-        const int64_t d = Q->ne[0];
-        if (!supported(K->type) || !supported(V->type) || K_quants_first || V_quants_first ||
-            bias_indexed || (mask && mask->ne[2] != 1) || d != K->ne[0] || d != V->ne[0] ||
-            (d != 128 && d != 256 && d != 512)) {
-            return BEST_FATTN_KERNEL_NONE;
-        }
-        const bool xmx_ok = getenv("GGML_SYCL_FA_XMX") && xmx_features_ok && K->type == V->type && d <= 256;
-        // VEC reads a whole work-group of K/V rows per iteration, without a checked tail.
-        const int sparse_v_mode = ggml_sycl_can_skip_v(V->type, Q->ne[1]) ? ggml_sycl_turbo_sparse_v_mode() : 0;
-        const auto arch = ggml_sycl_info().devices[device].hw_info.arch;
-        const int nthreads = d == 512 ? 128 : ggml_sycl_fattn_vec_get_nthreads_device(arch, sparse_v_mode);
-        const bool vec_ok = K->ne[1] % nthreads == 0;
-        // oneDNN only where XMX or VEC can take over if the partition is declined or execute throws.
-        if (allow_onednn && (xmx_ok || vec_ok) && Q->ne[1] >= 32 &&
-            !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
-            return BEST_FATTN_KERNEL_ONEDNN;
-        }
-        if (xmx_ok) {
-            return BEST_FATTN_KERNEL_XMX;
-        }
-        return vec_ok ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
-#endif
+        return fattn_route_turbo(device, arch, dst, allow_onednn, bias_indexed,
+                                 K_quants_first, V_quants_first, xmx_features_ok);
     }
 
     const bool kv_types_ok = ggml_sycl_fattn_kv_type_supported(K->type) && ggml_sycl_fattn_kv_type_supported(V->type);
-
-    // MKL path: XMX-accelerated GEMM for prompt processing (all KV cache types).
-    // The MKL kernel converts non-F16 K/V to F16 via to_fp16_sycl before GEMM,
-    // so quantized, F16, BF16, and F32 caches all benefit from XMX acceleration.
-    // Activates automatically when flash-attn is enabled (--flash-attn on or -fa)
-    // and n_kv >= 1024. Falls through to TILE/VEC for ALiBi, logit softcap,
-    // and mismatched batch dimensions (unsupported by the MKL kernel).
-    // Set GGML_SYCL_ENABLE_MKL_FA=0 to force TILE/VEC path for A/B testing.
-    // Example: GGML_SYCL_ENABLE_MKL_FA=0 llama-cli -m model.gguf -fa -ngl 99 ...
-    // Note: MKL GEMM calls are incompatible with SYCL graph capture replay.
-    const bool standard_shape = Q->ne[0] >= 64 && Q->ne[0] <= 512 &&
-        Q->ne[0] % 64 == 0 && Q->ne[0] == V->ne[0];
-    // GLM-4.7 Flash's MLA shape is already expressible by the MKL pipeline:
-    // KQ GEMM uses DKQ=576 while VKQ and output use DV=512. Keep this narrow
-    // until other mismatched K/V shapes have independent correctness data.
-    const bool glm_mla_shape = Q->ne[0] == 576 && K->ne[0] == 576 &&
-        V->ne[0] == 512 && gqa_ratio == 20 &&
-        K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
 
     // Prefer fused oneDNN SDPA over oneMKL FA when supported: oneDNN runs systolic SDPA
     // in a single fused partition (up to 1.96x faster than parallel MKL FA on Arc A770).
@@ -691,28 +781,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_ONEDNN;
     }
 
-    if (!direct_kv_rows_tile && g_ggml_sycl_enable_mkl_fa == 1 && kv_types_ok && !bias_indexed && mask && !sinks && gqa_ratio >= 2 &&
-        (standard_shape || glm_mla_shape) &&
-        Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
-        max_bias == 0.0f && logit_softcap == 0.0f &&
-        (Q->ne[3] == K->ne[3] || K->ne[3] == 1)) {
-        // F16 K/V strides must be a multiple of ne[0]*2 (the natural row size
-        // in bytes). This passes both dense (nb1 == ne0*2) and interleaved
-        // (nb1 == H * ne0*2). Only pathological test strides like nb1=32 or
-        // nb1=75 for ne0=40 fall through to TILE.
-        bool kv_strides_ok = true;
-        for (const ggml_tensor * t : {K, V}) {
-            const bool glm_v_stride = glm_mla_shape && t == V &&
-                V->view_src && V->nb[1] == K->nb[1];
-            if (!glm_v_stride && t->type == GGML_TYPE_F16 &&
-                    t->nb[1] % (t->ne[0] * 2) != 0) {
-                kv_strides_ok = false;
-                break;
-            }
-        }
-        if (kv_strides_ok) {
-            return BEST_FATTN_KERNEL_MKL;
-        }
+    if (!direct_kv_rows_tile &&
+        fattn_route_mkl(dst, gqa_ratio, max_bias, logit_softcap, bias_indexed, kv_types_ok) == BEST_FATTN_KERNEL_MKL) {
+        return BEST_FATTN_KERNEL_MKL;
     }
     if (!kv_types_ok) {
         return BEST_FATTN_KERNEL_NONE;
@@ -811,7 +882,6 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_VEC;
     }
 
-
     // XMX (DPAS) path -- opt-in via GGML_SYCL_FA_XMX. Scope: f16 or q8_0 KV,
     // D in {128, 256}, additive mask (ne[2]==1). The math is validated
     // (docs/research/xmx_fa_*.cpp) and oracle-gated; off by default. D=512 is
@@ -820,7 +890,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0) &&
         K->type == V->type &&
         !K_quants_first && !V_quants_first;
-    if (getenv("GGML_SYCL_FA_XMX") && xmx_features_ok && xmx_kv_ok && (Q->ne[0] == 128 || Q->ne[0] == 256)) {
+    if (ggml_sycl_fa_xmx_enabled() && xmx_features_ok && xmx_kv_ok && (Q->ne[0] == 128 || Q->ne[0] == 256)) {
         return BEST_FATTN_KERNEL_XMX;
     }
 
@@ -829,34 +899,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_DPAS;
     }
 
-    // If there are no tensor cores available, use the generic tile kernel:
-    if (can_use_vector_kernel) {
-        if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
-            if (Q->ne[1] == 1) {
-                // BMG (D=256) and Alchemist (D=128, 256): single-query f16 decode runs
-                // substantially faster on VEC than on GQA-optimized TILE (+37%..+40% on A770).
-                const bool bmg_vec_decode = (arch == gpu_arch::intel_gpu_bmg_g21 ||
-                                             arch == gpu_arch::intel_gpu_bmg_g31) && Q->ne[0] == 256;
-                const bool acm_vec_decode = (arch == gpu_arch::intel_gpu_acm_g10 ||
-                                             arch == gpu_arch::intel_gpu_acm_g11 ||
-                                             arch == gpu_arch::intel_gpu_acm_g12) &&
-                                            (Q->ne[0] == 128 || Q->ne[0] == 256);
-                const bool vec_decode = bmg_vec_decode || acm_vec_decode;
-                if (vec_decode || !gqa_opt_applies) {
-                    return BEST_FATTN_KERNEL_VEC;
-                }
-            }
-        } else {
-            if (Q->ne[1] <= 2) {
-                // TILE is faster for quantized KV decode on Xe2 (BMG); keep VEC on untested archs
-                if (arch == gpu_arch::intel_gpu_bmg_g21 || arch == gpu_arch::intel_gpu_bmg_g31) {
-                    return BEST_FATTN_KERNEL_TILE;
-                }
-                return BEST_FATTN_KERNEL_VEC;
-            }
-        }
-    }
-    return BEST_FATTN_KERNEL_TILE;
+    return fattn_route_decode_vec_or_tile(arch, Q, K, V, can_use_vector_kernel, gqa_opt_applies);
 }
 
 bool ggml_backend_sycl_flash_attn_ext_uses_mkl(int device, const ggml_tensor * op) {
@@ -921,6 +964,73 @@ void ggml_sycl_flash_attn_ext_onednn_fallback(ggml_backend_sycl_context & ctx, g
     ggml_sycl_fattn_run(ctx, dst, route == BEST_FATTN_KERNEL_NONE ? BEST_FATTN_KERNEL_TILE : route);
 }
 
+// n_kv watchdog: log when n_kv differs from the last FA call with
+// the same D -- helps detect cache-truncation issues.
+static void fattn_debug_log_nkv(const best_fattn_kernel route, const ggml_tensor * dst) {
+    if (!ggml_sycl_mkl_fa_debug_enabled()) {
+        return;
+    }
+    const ggml_tensor * K_dbg = dst->src[1];
+    const ggml_tensor * V_dbg = dst->src[2];
+    static int64_t last_nkv_d256 = 0;
+    static int64_t last_nkv_d512 = 0;
+    static int     fa_call_seq   = 0;
+    fa_call_seq++;
+    const int64_t cur_nkv = K_dbg->ne[1];
+    const int     Dk      = (int) K_dbg->ne[0];
+    const char *  kname   = fattn_route_names[route];
+    int64_t       delta   = 0;
+    if (Dk == 256) {
+        delta         = cur_nkv - last_nkv_d256;
+        last_nkv_d256 = cur_nkv;
+    } else if (Dk == 512) {
+        delta         = cur_nkv - last_nkv_d512;
+        last_nkv_d512 = cur_nkv;
+    }
+    GGML_LOG_INFO("[FA-DISP] #%d %s D=%d n_kv=%lld delta=%lld V_ne1=%lld\n",
+                  fa_call_seq, kname, Dk, (long long) cur_nkv, (long long) delta,
+                  (long long) V_dbg->ne[1]);
+}
+
+// Output fingerprint (GGML_SYCL_MKL_FA_DIAG=1): copy first 64 float output
+// values to host for comparing MKL vs TILE (GGML_SYCL_ENABLE_MKL_FA=0).
+// Only fingerprints the first 6 FA calls with n_kv >= 1024.
+static void fattn_diag_fingerprint(ggml_backend_sycl_context & ctx, const best_fattn_kernel route,
+                                   const ggml_tensor * dst) {
+    static const bool fa_diag       = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DIAG", 0) == 1;
+    static int        fa_diag_count = 0;
+    if (!fa_diag || fa_diag_count >= 6) {
+        return;
+    }
+    const ggml_tensor * K_diag = dst->src[1];
+    const ggml_tensor * V_diag = dst->src[2];
+    const ggml_tensor * Q_diag = dst->src[0];
+    dpct::queue_ptr     q      = ctx.stream();
+    if (K_diag->ne[1] < 1024 ||
+        q->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
+        return;
+    }
+    fa_diag_count++;
+    float diag_buf[64];
+    q->memcpy(diag_buf, dst->data, sizeof(diag_buf));
+    q->wait();
+    const char * kname = fattn_route_names[route];
+    GGML_LOG_INFO("[FA-DIAG] #%d %s D=%d n_kv=%lld n_q=%lld n_qh=%lld n_kvh=%lld K=%s V=%s "
+                  "nb1=%zu nb2=%zu first 64 floats:\n",
+                  fa_diag_count, kname, (int) K_diag->ne[0], (long long) K_diag->ne[1],
+                  (long long) Q_diag->ne[1], (long long) Q_diag->ne[2], (long long) K_diag->ne[2],
+                  ggml_type_name(K_diag->type), ggml_type_name(V_diag->type),
+                  K_diag->nb[1], K_diag->nb[2]);
+    static_assert(sizeof(uint32_t) == sizeof(float), "unexpected float size");
+    for (int i = 0; i < 64; i += 8) {
+        uint32_t bits[8];
+        std::memcpy(bits, &diag_buf[i], sizeof(bits));
+        GGML_LOG_INFO("  [%2d] %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+                      " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 " %08" PRIx32 "\n",
+                      i, bits[0], bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7]);
+    }
+}
+
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
 
@@ -954,74 +1064,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     const best_fattn_kernel route =
         ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
     ggml_sycl_log_fattn_route(route, dst);
-
-    // n_kv watchdog: log when n_kv differs from the last FA call with
-    // the same D — helps detect cache-truncation issues.
-    static int nkv_debug = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DEBUG", 0);
-    if (nkv_debug == 1) {
-        const ggml_tensor * K_dbg = dst->src[1];
-        const ggml_tensor * V_dbg = dst->src[2];
-        static int64_t last_nkv_d256 = 0, last_nkv_d512 = 0;
-        static int fa_call_seq = 0;
-        fa_call_seq++;
-        int64_t cur_nkv = K_dbg->ne[1];
-        int Dk = (int)K_dbg->ne[0];
-        const char * kname = fattn_route_names[route];
-        int64_t delta = 0;
-        if (Dk == 256) {
-            delta = cur_nkv - last_nkv_d256;
-            last_nkv_d256 = cur_nkv;
-        } else if (Dk == 512) {
-            delta = cur_nkv - last_nkv_d512;
-            last_nkv_d512 = cur_nkv;
-        }
-        GGML_LOG_INFO("[FA-DISP] #%d %s D=%d n_kv=%lld delta=%lld "
-                "V_ne1=%lld\n",
-                fa_call_seq, kname, Dk,
-                (long long)cur_nkv, (long long)delta,
-                (long long)V_dbg->ne[1]);
-    }
+    fattn_debug_log_nkv(route, dst);
 
     ggml_sycl_fattn_run(ctx, dst, route);
-
-    // --- Output fingerprint (GGML_SYCL_MKL_FA_DIAG=1) ---
-    // Copy first 64 float output values to host for fingerprinting.
-    // Compare MKL vs TILE (GGML_SYCL_ENABLE_MKL_FA=0) to detect divergence.
-    // Only fingerprints the first 6 FA calls with n_kv >= 1024.
-    static int fa_diag = ggml_sycl_get_env("GGML_SYCL_MKL_FA_DIAG", 0);
-    static int fa_diag_count = 0;
-    if (fa_diag == 1 && fa_diag_count < 6) {
-        const ggml_tensor * K_diag = dst->src[1];
-        const ggml_tensor * V_diag = dst->src[2];
-        const ggml_tensor * Q_diag = dst->src[0];
-        dpct::queue_ptr q = ctx.stream();
-        if (K_diag->ne[1] >= 1024 && q->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
-            fa_diag_count++;
-            float diag_buf[64];
-            q->memcpy(diag_buf, dst->data, 64 * sizeof(float));
-            q->wait();
-            const char * kname = fattn_route_names[route];
-            GGML_LOG_INFO("[FA-DIAG] #%d %s D=%d n_kv=%lld n_q=%lld "
-                    "n_qh=%lld n_kvh=%lld K=%s V=%s "
-                    "nb1=%zu nb2=%zu first 64 floats:\n",
-                    fa_diag_count, kname,
-                    (int)K_diag->ne[0], (long long)K_diag->ne[1],
-                    (long long)Q_diag->ne[1],
-                    (long long)Q_diag->ne[2], (long long)K_diag->ne[2],
-                    ggml_type_name(K_diag->type),
-                    ggml_type_name(V_diag->type),
-                    K_diag->nb[1], K_diag->nb[2]);
-            for (int i = 0; i < 64; i += 8) {
-                GGML_LOG_INFO("  [%2d] %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                        i,
-                        *(unsigned *)&diag_buf[i+0], *(unsigned *)&diag_buf[i+1],
-                        *(unsigned *)&diag_buf[i+2], *(unsigned *)&diag_buf[i+3],
-                        *(unsigned *)&diag_buf[i+4], *(unsigned *)&diag_buf[i+5],
-                        *(unsigned *)&diag_buf[i+6], *(unsigned *)&diag_buf[i+7]);
-            }
-        }
-    }
-
+    fattn_diag_fingerprint(ctx, route, dst);
 }
 
 bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst) {

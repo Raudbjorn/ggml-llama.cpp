@@ -67,8 +67,7 @@ public:
         // Without this, oneDNN may split K across work-groups and reduce with atomics, so
         // identical batched inputs give run-to-run different results (small-M BF16 GDN gates).
 #if defined(DNNL_VERSION_MAJOR) && (DNNL_VERSION_MAJOR > 3 || (DNNL_VERSION_MAJOR == 3 && DNNL_VERSION_MINOR >= 4))
-        static const bool deterministic = ggml_sycl_get_env("GGML_SYCL_DNNL_DETERMINISTIC", 1) != 0;
-        if (deterministic) {
+        if (ggml_sycl_dnnl_deterministic()) {
             primitive_attr.set_deterministic(true);
         }
 #endif

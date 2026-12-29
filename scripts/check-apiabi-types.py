@@ -108,13 +108,21 @@ def check_library_names(manifest: dict, names: list[str]) -> list[str]:
         return ["duplicate requested library"]
     actual = set(names)
     expected = set(manifest)
-    return ([f"missing library dump: {name}" for name in sorted(expected - actual)] +
-            [f"unlisted library dump: {name}" for name in sorted(actual - expected)])
+    return (
+        [f"missing library dump: {name}" for name in sorted(expected - actual)]
+        + [f"unlisted library dump: {name}" for name in sorted(actual - expected)]
+    )
 
 
 def check_libraries(manifest: dict, directory: Path) -> list[str]:
-    return check_library_names(manifest, [p.name.removesuffix(".abi.xml")
-                                         for p in directory.glob("lib*.abi.xml") if p.is_file()])
+    return check_library_names(
+        manifest,
+        [
+            p.name.removesuffix(".abi.xml")
+            for p in directory.glob("lib*.abi.xml")
+            if p.is_file()
+        ],
+    )
 
 
 def main() -> int:

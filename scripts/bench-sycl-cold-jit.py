@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import math
@@ -18,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
+from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders  # noqa: E402
+from harness_common import library_path, sha256_file  # noqa: E402
 
 T95 = {
     1: 12.706,
@@ -103,14 +103,6 @@ def summarize(values: list[float]) -> dict[str, float | int]:
     }
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def holder_snapshot(render_node: str, **probe_options: Any) -> dict[str, Any]:
     """DRM clients of the device behind render_node, from the kernel's client list."""
     try:
@@ -141,7 +133,7 @@ def _stdout_reader(
 
 def effective_library_path(bin_dir: Path, env_extra: dict[str, str]) -> str:
     inherited = env_extra.get("LD_LIBRARY_PATH", os.environ.get("LD_LIBRARY_PATH", ""))
-    return str(bin_dir) + (f":{inherited}" if inherited else "")
+    return library_path(str(bin_dir), inherited)
 
 
 def run_sample(
@@ -241,9 +233,9 @@ def run_sample(
         if remaining > 0:
             try:
                 returncode = proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 kill_and_reap(proc)
-                raise ColdJitError(f"llama-bench timed out after {timeout_s}s")
+                raise ColdJitError(f"llama-bench timed out after {timeout_s}s") from exc
         else:
             kill_and_reap(proc)
             raise ColdJitError(f"llama-bench timed out after {timeout_s}s")

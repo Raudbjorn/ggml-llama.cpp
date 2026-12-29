@@ -23,11 +23,11 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "perf"))
-import gpu_faults as gf
-from gpu_tenancy import TenancyProbeError, describe_holders, probe_holders
+import gpu_faults as gf  # noqa: E402
+from gpu_tenancy import probe_holders  # noqa: E402
+from harness_common import require_sole_tenancy as _require_sole_tenancy  # noqa: E402
 
 A770_MAX_WORK_ITEMS: int = 1024
-
 
 
 def _cell_workgroup_size(y: int, sg: int) -> int | None:
@@ -258,12 +258,13 @@ def build_matrix(
 
 
 def require_sole_tenancy(render_node: str, **probe_options: Any) -> None:
-    try:
-        holders = probe_holders(render_node, **probe_options)
-    except TenancyProbeError as exc:
-        raise SweepError(f"cannot prove render node is idle: {render_node}\n{exc}") from exc
-    if holders:
-        raise SweepError(f"render node is held: {render_node}\n" + "\n".join(describe_holders(holders)))
+    _require_sole_tenancy(
+        render_node,
+        on_probe_error=lambda exc: SweepError(f"cannot prove render node is idle: {render_node}\n{exc}"),
+        on_held=lambda holders: SweepError(f"render node is held: {render_node}\n" + "\n".join(holders)),
+        probe=probe_holders,
+        **probe_options,
+    )
 
 
 def parse_gate_fail(summary: str) -> bool:

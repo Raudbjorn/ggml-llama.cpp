@@ -33,14 +33,15 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-sys.path.insert(0, str(SCRIPT_DIR))
 
+sys.path.insert(0, str(SCRIPT_DIR))
 from fission_bench_tasks import (  # noqa: E402
     CODING_TASKS,
     ROUTE_TASKS,
     TOOL_CALL_TASKS,
     TOOL_CATALOG,
     split_visible_hidden_harness,
+    validate_json_schema,
 )
 
 CODING_SYSTEM_PROMPT = (
@@ -450,58 +451,6 @@ def run_coding_arm(args: argparse.Namespace) -> int:
     return 0
 
 
-def validate_json_schema(obj: object, schema: dict) -> list[str]:
-    errs: list[str] = []
-    if not isinstance(obj, dict):
-        return [f"expected object, got {type(obj).__name__}"]
-    props = schema.get("properties", {})
-    req = schema.get("required", [])
-    for k in req:
-        if k not in obj:
-            errs.append(f"missing required key '{k}'")
-    if schema.get("additionalProperties") is False:
-        for k in obj:
-            if k not in props:
-                errs.append(f"unexpected key '{k}'")
-    for k, v in obj.items():
-        if k not in props:
-            continue
-        ps = props[k]
-        t = ps.get("type")
-        if t == "string":
-            if not isinstance(v, str):
-                errs.append(f"key '{k}' expected string, got {type(v).__name__}")
-        elif t == "boolean":
-            if not isinstance(v, bool):
-                errs.append(f"key '{k}' expected boolean, got {type(v).__name__}")
-        elif t == "integer":
-            if not isinstance(v, int) or isinstance(v, bool):
-                errs.append(f"key '{k}' expected integer, got {type(v).__name__}")
-            else:
-                if "minimum" in ps and v < ps["minimum"]:
-                    errs.append(f"key '{k}' {v} < min {ps['minimum']}")
-                if "maximum" in ps and v > ps["maximum"]:
-                    errs.append(f"key '{k}' {v} > max {ps['maximum']}")
-        elif t == "number":
-            if not isinstance(v, (int, float)) or isinstance(v, bool):
-                errs.append(f"key '{k}' expected number, got {type(v).__name__}")
-            else:
-                if "minimum" in ps and v < ps["minimum"]:
-                    errs.append(f"key '{k}' {v} < min {ps['minimum']}")
-        elif t == "array":
-            if not isinstance(v, list):
-                errs.append(f"key '{k}' expected array, got {type(v).__name__}")
-            else:
-                item_t = ps.get("items", {}).get("type")
-                if item_t == "string":
-                    for elem in v:
-                        if not isinstance(elem, str):
-                            errs.append(f"key '{k}' array element not string")
-        if "enum" in ps and v not in ps["enum"]:
-            errs.append(f"key '{k}' value {v!r} not in enum {ps['enum']}")
-    return errs
-
-
 def run_tool_eval(args: argparse.Namespace) -> int:
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -596,7 +545,10 @@ def run_tool_eval(args: argparse.Namespace) -> int:
         if idx % 10 == 0 or idx == len(TOOL_CALL_TASKS):
             print(f"[tools:{args.label}] {idx}/{len(TOOL_CALL_TASKS)} passed={passed}/{idx}", flush=True)
     lo, hi = wilson_ci(passed, len(TOOL_CALL_TASKS))
-    print(f"[tools:{args.label}] FINAL: {passed}/{len(TOOL_CALL_TASKS)} ({100*passed/len(TOOL_CALL_TASKS):.1f}%, 95% Wilson CI [{100*lo:.1f}%, {100*hi:.1f}%])")
+    print(
+        f"[tools:{args.label}] FINAL: {passed}/{len(TOOL_CALL_TASKS)} "
+        f"({100 * passed / len(TOOL_CALL_TASKS):.1f}%, 95% Wilson CI [{100 * lo:.1f}%, {100 * hi:.1f}%])"
+    )
     return 0
 
 
@@ -696,7 +648,7 @@ def summarize_dir(summary_dir: Path) -> int:
             "pred_tokens_per_solved": pred_per_solved, "total_tokens_per_solved": tot_per_solved,
         }
         print(
-            f"| `{arm}` | `{mode_label}` | {k}/{n} | {kv}/{n} | {100*k/n:.1f}% | [{100*lo:.1f}%, {100*hi:.1f}%] | "
+            f"| `{arm}` | `{mode_label}` | {k}/{n} | {kv}/{n} | {100 * k / n:.1f}% | [{100 * lo:.1f}%, {100 * hi:.1f}%] | "
             f"{mean_w:.2f} | {p95_w:.2f} | {eff_tps:.2f} | {gen_tps:.2f} | "
             f"{pred_per_solved:.0f} | {tot_per_solved:.0f} |"
         )
@@ -711,7 +663,7 @@ def summarize_dir(summary_dir: Path) -> int:
         mw = statistics.mean(r["wall_ms"] for r in rows) if rows else 0.0
         label = tp.stem.replace("tools_", "")
         summary["tools"][label] = {"n": n, "passed": k, "pass_rate": k / n if n else 0.0, "ci_lo": lo, "ci_hi": hi, "mean_wall_ms": mw}
-        print(f"| `{label}` | {k}/{n} | {100*k/n:.1f}% | [{100*lo:.1f}%, {100*hi:.1f}%] | {mw:.0f} |")
+        print(f"| `{label}` | {k}/{n} | {100 * k / n:.1f}% | [{100 * lo:.1f}%, {100 * hi:.1f}%] | {mw:.0f} |")
     (summary_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return 0
 

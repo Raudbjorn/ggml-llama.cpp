@@ -18,7 +18,8 @@
  * 
  * @tparam D The dimension of the transform. Must be a power of 2.
  * @tparam T The data type (e.g., float, sycl::half).
- * @tparam SG_SIZE Subgroup size, defaults to 32 for Intel Arc.
+ * @tparam SG_SIZE Subgroup size hint, defaults to WARP_SIZE (16 on Intel Arc).
+ *                Actual hardware subgroup size is queried dynamically.
  * @param val The value held by the current thread. Each thread in the 
  *            work-group (of size D) should hold one element.
  * @param item_ct1 The nd_item for the current kernel execution.
@@ -60,33 +61,7 @@ static __dpct_inline__ void turbo_wht(T &val, const sycl::nd_item<DIM> &item_ct1
     }
 }
 
-/**
- * Verification of WHT:
- * WHT is its own inverse up to a scale factor of D.
- * To verify correctness:
- * 1. Apply turbo_wht(x)
- * 2. Apply turbo_wht(x) again
- * 3. Result should be D * original_x
- * 
- * Alternatively, apply turbo_wht(x) and divide by sqrt(D) for a unitary transform.
- */
-
-/**
- * Example verification kernel:
- * 
- * template <int D, typename T>
- * void verify_wht_kernel(T *data, const sycl::nd_item<3> &item_ct1, T *shared_mem) {
- *     const int tid = item_ct1.get_local_id(2);
- *     T val = data[tid];
- *     
- *     // Round-trip
- *     turbo_wht<D>(val, item_ct1, shared_mem);
- *     turbo_wht<D>(val, item_ct1, shared_mem);
- *     
- *     // After two transforms, data should be original * D
- *     data[tid] = val / (T)D; 
- * }
- */
+// WHT is self-inverse up to scale D (unitary when divided by sqrt(D)).
 
 // ---- Public API -------------------------------------------------------
 // Called from ggml-sycl.cpp to dispatch GGML_OP_TURBO_WHT on SYCL devices.

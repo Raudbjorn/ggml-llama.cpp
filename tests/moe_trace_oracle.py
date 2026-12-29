@@ -69,7 +69,7 @@ def main() -> int:
         t = tensors[name]
         if t.tensor_type != gguf.GGMLQuantizationType.F32:
             raise SystemExit(f"{name}: the oracle needs F32 weights")
-        return np.asarray(t.data, dtype=np.float64)
+        return np.asarray(t.data, dtype=np.float64).squeeze()
 
     with open(hidden_path, "rb") as f:
         header = hidden.read_header(f)

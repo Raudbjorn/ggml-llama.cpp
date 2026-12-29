@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "fattn-onednn.hpp"
+#include "fattn-common.hpp"
 #include "fattn.hpp"
 #include "convert.hpp"
 
@@ -72,7 +73,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
                 return true;
             }
 #ifdef GGML_SYCL_TURBO_QUANT
-            if (t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0) {
+            if (ggml_sycl_is_turbo_kv_type(t)) {
                 return true;
             }
 #endif
