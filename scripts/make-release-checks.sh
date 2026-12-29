@@ -67,12 +67,20 @@ else
 fi
 
 echo "Checking that tag ${VERSION} does not already exist..."
-REMOTE_TAGS=$(git ls-remote --tags origin "${VERSION}")
-if grep -q "${VERSION}" <<< "${REMOTE_TAGS}"; then
+if ! REMOTE_TAGS=$(git ls-remote --tags origin "${VERSION}"); then
+    if [[ "$DRY_RUN" == "true" ]]; then
+        echo "Warning: could not list tags on origin (dry run, continuing)."
+        CHECKS_PASSED=false
+    else
+        echo "Error: could not list tags on origin"
+        exit 1
+    fi
+elif grep -q "${VERSION}" <<< "${REMOTE_TAGS}"; then
     echo "Error: tag ${VERSION} already exists on remote"
     exit 1
+else
+    echo "Tag ${VERSION} does not exist on remote - OK"
 fi
-echo "Tag ${VERSION} does not exist on remote - OK"
 
 # NOTE: two upstream release gates were removed here rather than reworked:
 # (1) a byte-for-byte diff of ggml/src, ggml/include and ggml/CMakeLists.txt
