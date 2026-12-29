@@ -542,7 +542,7 @@ sys.path.insert(0, sys.argv[1])
 import gguf
 model = gguf.GGUFReader(sys.argv[2], "r+")
 gate = next(t for t in model.tensors if t.name == "blk.0.ffn_gate_inp.weight")
-gate.data[1] += 0.5  # numpy rows are experts
+gate.data.reshape(-1, gate.data.shape[-1])[1] += 0.5  # numpy rows are experts
 model.data.flush()
 PY
     for m in qwen3moe-moe row1; do
