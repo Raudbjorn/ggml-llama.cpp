@@ -85,6 +85,26 @@ static void test_adaptive_mode_matrix() {
     check(llama_kv_cache_adaptive_mode_changes_v(-1), 0, "negative adaptive mode does not change V");
 }
 
+// "engages" must agree with what the per-layer selectors actually do.
+static void test_adaptive_mode_engages() {
+    const ggml_type types[] = { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0 };
+    for (int mode : { 0, 1, 2, 3, 5, 6, 7 }) {
+        for (ggml_type type_k : types) {
+            for (ggml_type type_v : types) {
+                for (uint32_t n_layer : { 7u, 8u, 28u }) {
+                    bool changed = false;
+                    for (uint32_t il = 0; il < n_layer; ++il) {
+                        changed |= llama_kv_cache_turbo_layer_adaptive_type_k(mode, type_k, type_v, il, n_layer) != type_k;
+                        changed |= llama_kv_cache_turbo_layer_adaptive_type_v(mode, type_k, type_v, il, n_layer) != type_v;
+                    }
+                    check(llama_kv_cache_adaptive_mode_engages(mode, type_k, type_v, n_layer), changed,
+                          "adaptive mode engages exactly when it changes a layer");
+                }
+            }
+        }
+    }
+}
+
 static void test_q8_kv_repack_round_trip() {
     constexpr size_t blocks_per_group = 4;
     constexpr size_t quants_per_block = 32;
@@ -525,6 +545,12 @@ static void test_context_kv_block_size_validation() {
         props->description = "Mock GPU backed by CPU";
         props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
     };
+    mock_gpu.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+        if (op->op == GGML_OP_SET_ROWS && (op->type == GGML_TYPE_TQ3_1S || op->type == GGML_TYPE_TQ4_1S)) {
+            return false;
+        }
+        return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+    };
 
     auto make_model = [&](uint32_t head_k, uint32_t head_v, uint32_t n_head, uint32_t n_head_kv,
                           uint32_t n_layer, bool use_gpu) -> llama_model_ptr {
@@ -569,7 +595,7 @@ static void test_context_kv_block_size_validation() {
     }, &errors);
 
     auto try_init = [&](llama_model * model, ggml_type type_k, ggml_type type_v,
-                        const char * auto_asym, const char * adaptive) -> bool {
+                        const char * auto_asym, const char * adaptive, bool offload_kqv = false) -> bool {
         common_set_env("TURBO_AUTO_ASYMMETRIC", auto_asym ? auto_asym : "");
         common_set_env("TURBO_LAYER_ADAPTIVE",  adaptive  ? adaptive  : "");
         errors.clear();
@@ -580,7 +606,7 @@ static void test_context_kv_block_size_validation() {
         cparams.type_k          = type_k;
         cparams.type_v          = type_v;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cparams.offload_kqv     = false;
+        cparams.offload_kqv     = offload_kqv;
         llama_context_ptr ctx(llama_init_from_model(model, cparams));
         return ctx != nullptr;
     };
@@ -631,6 +657,27 @@ static void test_context_kv_block_size_validation() {
         }
     }
 
+    // (c) A cache type the device cannot SET_ROWS into is a clean error, on either side alone.
+    {
+        auto gpu_128 = make_model(128, 128, 4, 4, 8, true);
+        for (ggml_type type : { GGML_TYPE_TQ3_1S, GGML_TYPE_TQ4_1S }) {
+            check(try_init(gpu_128.get(), type, GGML_TYPE_F16, "0", "0", true) ? 1 : 0, 0,
+                  "unwritable device K type rejected");
+            check(errors.find("K cache type") != std::string::npos &&
+                  errors.find("cannot be written on") != std::string::npos ? 1 : 0, 1,
+                  "unwritable device K type reports the reason");
+            check(try_init(gpu_128.get(), GGML_TYPE_F16, type, "0", "0", true) ? 1 : 0, 0,
+                  "unwritable device V type rejected");
+            check(errors.find("V cache type") != std::string::npos &&
+                  errors.find("cannot be written on") != std::string::npos ? 1 : 0, 1,
+                  "unwritable device V type reports the reason");
+            check(try_init(gpu_128.get(), type, type, "0", "0", false) ? 1 : 0, 1,
+                  "host-resident cache still accepts the type");
+        }
+        check(try_init(gpu_128.get(), GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0, "0", "0", true) ? 1 : 0, 1,
+              "writable device cache types accepted");
+    }
+
     llama_log_set(nullptr, nullptr);
     common_set_env("TURBO_LAYER_ADAPTIVE", old_mode);
     common_set_env("TURBO_AUTO_ASYMMETRIC", old_auto);
@@ -673,6 +720,7 @@ int main() {
     test_hybrid_kv_layer_ordinals();
     test_extreme_gqa_warning();
     test_context_kv_block_size_validation();
+    test_adaptive_mode_engages();
 
     if (failures == 0) {
         std::printf("test-kv-cache-adaptive-mode: all cases PASS\n");

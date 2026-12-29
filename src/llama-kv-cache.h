@@ -104,6 +104,9 @@ int llama_kv_cache_adaptive_mode(const char * env_val, ggml_type type_v, uint32_
 bool llama_kv_cache_adaptive_mode_is_supported(int mode);
 bool llama_kv_cache_adaptive_mode_changes_k(int mode);
 bool llama_kv_cache_adaptive_mode_changes_v(int mode);
+// True when the mode changes at least one layer for these resolved types: modes that
+// change K need turbo K, V-only modes need turbo V, and all need at least 8 KV layers.
+bool llama_kv_cache_adaptive_mode_engages(int mode, ggml_type type_k, ggml_type type_v, uint32_t n_layer);
 
 // Decides whether to auto-upgrade turbo K to q8_0 to prevent quality
 // degradation, given the two independent triggers (GQA ratio, Qwen-family

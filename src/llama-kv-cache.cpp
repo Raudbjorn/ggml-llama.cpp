@@ -366,6 +366,14 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
     return type_v;
 }
 
+bool llama_kv_cache_adaptive_mode_engages(int mode, ggml_type type_k, ggml_type type_v, uint32_t n_layer) {
+    const auto * spec = llama_kv_adaptive_mode_lookup(mode);
+    if (spec == nullptr || n_layer < 8) {
+        return false;
+    }
+    return spec->changes_k ? ggml_type_is_turbo(type_k) : (spec->is_v_only && ggml_type_is_turbo(type_v));
+}
+
 struct llama_kv_quants_first_policy {
     bool requested       = true;
     bool explicit_opt_in = false;
@@ -406,13 +414,7 @@ static int llama_kv_resolve_and_log_adaptive_mode(
         // The per-layer switch ignores the mode for non-turbo KV types or
         // shallow models; only log "enabled" when the mode will actually
         // engage so users are not misled.
-        const bool is_turbo_k  = ggml_type_is_turbo(type_k);
-        const bool is_turbo_v  = ggml_type_is_turbo(type_v);
-        const bool n_layer_ok  = n_kv_layer >= 8;
-        const bool will_engage = n_layer_ok && (
-            (llama_kv_cache_adaptive_mode_changes_k(adaptive_mode) && is_turbo_k) ||
-            (llama_kv_cache_adaptive_mode_changes_v(adaptive_mode) && is_turbo_v));
-        if (!will_engage) {
+        if (!llama_kv_cache_adaptive_mode_engages(adaptive_mode, type_k, type_v, n_kv_layer)) {
             LLAMA_LOG_WARN("llama_kv_cache: layer-adaptive mode %d requested but inert for type_k=%s type_v=%s n_kv_layer=%u (ignored)\n",
                 adaptive_mode, ggml_type_name(type_k), ggml_type_name(type_v), n_kv_layer);
         } else if (env != nullptr) {
@@ -493,22 +495,31 @@ static void llama_kv_log_turbo_layer_padding(
 }
 
 static void llama_kv_check_device_cache_type(
-        ggml_backend_dev_t dev, ggml_type layer_type_k, ggml_type layer_type_v, bool has_v, const char * dev_name) {
+        ggml_backend_dev_t dev, ggml_tensor * k, ggml_tensor * v, const char * dev_name) {
     if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
         return;
     }
-    // SET_ROWS writes through a view of the cache. A CPU fallback cannot write a device allocation.
-    auto check_side = [&](ggml_type type, const char * kv) {
-        if (llama_kv_cache_is_cpu_only_turbo(type)) {
-            throw std::runtime_error(format("%s cache type %s is CPU-only, but the cache is on %s; "
+    // SET_ROWS writes through a view of the cache. A CPU fallback cannot write a device allocation,
+    // so ask the device about the store cpy_k()/cpy_v() will build.
+    auto check_side = [&](ggml_tensor * cache, const char * kv) {
+        if (!cache || cache->type == GGML_TYPE_F32 || cache->type == GGML_TYPE_F16 || cache->type == GGML_TYPE_BF16) {
+            return;
+        }
+        ggml_context_ptr ctx(ggml_init({ 4*ggml_tensor_overhead(), nullptr, true }));
+        if (!ctx) {
+            throw std::runtime_error("failed to create ggml context for the kv cache type check");
+        }
+        ggml_tensor * dst  = ggml_view_2d(ctx.get(), cache, cache->ne[0], cache->ne[1], cache->nb[1], 0);
+        ggml_tensor * src  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, cache->ne[0], 1);
+        ggml_tensor * idxs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+        if (!ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dst, src, idxs))) {
+            throw std::runtime_error(format("%s cache type %s cannot be written on %s; "
                                             "keep the KV cache in host memory (-nkvo)",
-                                            kv, ggml_type_name(type), dev_name));
+                                            kv, ggml_type_name(cache->type), dev_name));
         }
     };
-    check_side(layer_type_k, "K");
-    if (has_v) {
-        check_side(layer_type_v, "V");
-    }
+    check_side(k, "K");
+    check_side(v, "V");
 }
 
 static void llama_kv_apply_q8_quants_first(
@@ -825,8 +836,6 @@ llama_kv_cache::llama_kv_cache(
                 n_embd_head_k, n_embd_head_v, head_cache,
                 n_embd_k_gqa, n_embd_v_gqa, n_embd_k_gqa_eff, n_embd_v_gqa_eff);
 
-        llama_kv_check_device_cache_type(dev, layer_type_k, layer_type_v, has_v, dev_name);
-
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa_eff, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa_eff, kv_size, n_stream) : nullptr;
 
@@ -836,6 +845,10 @@ llama_kv_cache::llama_kv_cache(
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+
+        if (!in_file) {
+            llama_kv_check_device_cache_type(dev, k, v, dev_name);
+        }
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
