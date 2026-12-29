@@ -473,6 +473,42 @@ static void probe_q8_0_layout_copy(
     verdict(label, compare(test, expected), Tol::STD, Exp::GATE);
 }
 
+// (2b) SET_ROWS shapes and types the device kernels cannot write must be rejected, not run.
+static void probe_set_rows_support(ggml_backend_t sycl) {
+    struct support_case { const char * label; ggml_type type; int64_t ne2; bool strided_idx; bool want; };
+    const support_case cases[] = {
+        { "turbo3_0 one slice",       GGML_TYPE_TURBO3_0, 1, false, true  },
+        { "turbo3_0 two slices",      GGML_TYPE_TURBO3_0, 2, false, false },
+        { "turbo3_0 strided indices", GGML_TYPE_TURBO3_0, 1, true,  false },
+        { "iq4_xs",                   GGML_TYPE_IQ4_XS,   1, false, true  },
+        { "iq1_s",                    GGML_TYPE_IQ1_S,    1, false, false },
+        { "iq1_m",                    GGML_TYPE_IQ1_M,    1, false, false },
+        { "iq2_xxs",                  GGML_TYPE_IQ2_XXS,  1, false, false },
+        { "iq2_xs",                   GGML_TYPE_IQ2_XS,   1, false, false },
+        { "iq2_s",                    GGML_TYPE_IQ2_S,    1, false, false },
+        { "iq3_xxs",                  GGML_TYPE_IQ3_XXS,  1, false, false },
+        { "iq3_s",                    GGML_TYPE_IQ3_S,    1, false, false },
+    };
+    for (const auto & c : cases) {
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 8, nullptr, true });
+        ggml_tensor * dst = ggml_new_tensor_3d(ctx, c.type, 256, 8, c.ne2);
+        ggml_tensor * src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 3, c.ne2);
+        ggml_tensor * ids = nullptr;
+        if (c.strided_idx) {
+            // one column of a [2, 3] index matrix (view before transpose so source nb[0] is contiguous)
+            ggml_tensor * mat = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 2, 3);
+            ids = ggml_transpose(ctx, ggml_view_2d(ctx, mat, 1, 3, mat->nb[1], 0));
+        } else {
+            ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 3, c.ne2);
+        }
+        const bool got = ggml_backend_supports_op(sycl, ggml_set_rows(ctx, dst, src, ids));
+        const bool ok  = got == c.want;
+        printf("  [%s] set_rows support: %s -> %s\n", ok ? "PASS" : "FAIL", c.label, got ? "yes" : "no");
+        if (!ok) g_failures++;
+        ggml_free(ctx);
+    }
+}
+
 // (2b) SET_ROWS turbo quantize-store path: F32 -> turbo write, on-device.
 // probe_dequant (above) only exercises CPY reading pre-quantized bytes; it
 // never runs the GPU's own quantize kernel (k_set_rows_turbo_generic in
@@ -1180,6 +1216,7 @@ int main() {
         sycl, true, true, "cpy q8 quants-first->quants-first");
 
     printf("\n[2b] SET_ROWS quantize-store (F32 -> turbo write, on-device)\n"); // GATE
+    probe_set_rows_support(sycl);
     for (int64_t K : {128, 256}) {
         probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO2_0, "turbo2_0", K, 16);
         probe_set_rows_turbo(cpu, sycl, GGML_TYPE_TURBO3_0, "turbo3_0", K, 16);

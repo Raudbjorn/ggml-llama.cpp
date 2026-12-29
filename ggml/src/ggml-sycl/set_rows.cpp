@@ -273,8 +273,6 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
 template<typename blockType>
 using quantize_row_qk_t = void (*)(const float *, blockType *, int64_t);
 
-using quantize_rows_f_t = size_t (*)(const float *, void *, int64_t, int64_t, const float *);
-
 template <typename TIn, typename TIdx, typename blockType, int qk, typename QuantFn>
 static void set_rows_sycl_host_quant(
         const ggml_tensor * src0,
@@ -501,15 +499,6 @@ struct set_rows_sycl_dispatcher {
             [](const float * s, blockType * d, int64_t n) { quantize_row(s, d, n); });
     }
 
-    template <typename blockType, int qk, quantize_rows_f_t quantize_rows>
-    void iq_host() const {
-        set_rows_sycl_host_quant<TIn, TIdx, blockType, qk>(
-            src0, src1, dst,
-            ne00, ne01, ne02, ne03, ne11, ne12,
-            nb01, nb02, nb03, nb10, nb11, nb12, nb1, nb2, nb3, stream,
-            [](const float * s, blockType * d, int64_t n) { quantize_rows(s, d, 1, n, nullptr); });
-    }
-
     template <typename block_t, int QK,
               void (*quantize_fn)(float, block_t *, const sycl::nd_item<1> &),
               uint8_t (*nearest_centroid_fn)(float),
@@ -577,13 +566,6 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
         case GGML_TYPE_Q4_K:     dispatch.template qk_host<block_q4_K,    QK_K, quantize_row_q4_K_ref>();    break;
         case GGML_TYPE_Q5_K:     dispatch.template qk_host<block_q5_K,    QK_K, quantize_row_q5_K_ref>();    break;
         case GGML_TYPE_Q6_K:     dispatch.template qk_host<block_q6_K,    QK_K, quantize_row_q6_K_ref>();    break;
-        case GGML_TYPE_IQ2_XXS:  dispatch.template iq_host<block_iq2_xxs, QK_K, quantize_iq2_xxs>();         break;
-        case GGML_TYPE_IQ2_XS:   dispatch.template iq_host<block_iq2_xs,  QK_K, quantize_iq2_xs>();          break;
-        case GGML_TYPE_IQ2_S:    dispatch.template iq_host<block_iq2_s,   QK_K, quantize_iq2_s>();           break;
-        case GGML_TYPE_IQ3_XXS:  dispatch.template qk_host<block_iq3_xxs, QK_K, quantize_row_iq3_xxs_ref>(); break;
-        case GGML_TYPE_IQ3_S:    dispatch.template qk_host<block_iq3_s,   QK_K, quantize_row_iq3_s_ref>();   break;
-        case GGML_TYPE_IQ1_S:    dispatch.template iq_host<block_iq1_s,   QK_K, quantize_iq1_s>();           break;
-        case GGML_TYPE_IQ1_M:    dispatch.template iq_host<block_iq1_m,   QK_K, quantize_iq1_m>();           break;
         case GGML_TYPE_IQ4_XS:   dispatch.template qk_host<block_iq4_xs,  QK_K, quantize_row_iq4_xs_ref>();  break;
         case GGML_TYPE_TURBO2_0:
             dispatch.template turbo<block_turbo2_0, QK_TURBO2, quantize_turbo2_0<1>, turbo_nearest_centroid_2bit, TURBO_CENTROIDS_2BIT>(GGML_TYPE_TURBO2_0);

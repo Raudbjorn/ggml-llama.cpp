@@ -8510,6 +8510,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     op->src[0]->ne[0] % 128 != 0) {
                     return false;
                 }
+                if (ggml_type_is_turbo(op->type) &&
+                    (op->src[0]->ne[2] != 1 || op->src[0]->ne[3] != 1 ||
+                     op->src[1]->nb[0] != ggml_type_size(op->src[1]->type))) {
+                    return false; // the turbo kernel writes one 2D slice and reads packed indices
+                }
+                // IQ1/IQ2/IQ3 need ggml_quantize_init() tables or importance weights; the CPU backend rejects them too
                 return scalar_dst ||
                          op->type == GGML_TYPE_Q8_0 || op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q5_0 ||
                          op->type == GGML_TYPE_Q1_0 || op->type == GGML_TYPE_Q2_0 ||
@@ -8517,9 +8523,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                          op->type == GGML_TYPE_MXFP4 || op->type == GGML_TYPE_NVFP4 ||
                          op->type == GGML_TYPE_Q2_K || op->type == GGML_TYPE_Q3_K || op->type == GGML_TYPE_Q4_K ||
                          op->type == GGML_TYPE_Q5_K || op->type == GGML_TYPE_Q6_K ||
-                         op->type == GGML_TYPE_IQ2_XXS || op->type == GGML_TYPE_IQ2_XS || op->type == GGML_TYPE_IQ2_S ||
-                         op->type == GGML_TYPE_IQ3_XXS || op->type == GGML_TYPE_IQ3_S ||
-                         op->type == GGML_TYPE_IQ1_S || op->type == GGML_TYPE_IQ1_M || op->type == GGML_TYPE_IQ4_XS ||
+                         op->type == GGML_TYPE_IQ4_XS ||
                          ggml_type_is_turbo(op->type);
             }
         case GGML_OP_DSV4_HC_PRE:
