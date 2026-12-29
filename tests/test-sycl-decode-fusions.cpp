@@ -23,6 +23,9 @@ using metrics = sycl_test::compare_metrics;
 
 metrics compare_f32(const std::vector<float> & ref, const std::vector<float> & got) {
     metrics m = sycl_test::compare_f32(got, ref);
+    if (!m.finite) {
+        m.max_abs = INFINITY;
+    }
     if (m.finite && m.max_abs == 0.0 && m.cosine == 0.0) {
         m.cosine = 1.0;
     }
@@ -94,7 +97,7 @@ void test_rms_norm_gated(ggml_backend_t sycl, ggml_backend_t cpu, bool with_resh
         std::vector<float> first(n_elems), cur(n_elems);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
             if (r == 0) {
                 first = cur;
@@ -151,7 +154,7 @@ void test_rms_norm_self_gated_declines(ggml_backend_t sycl, ggml_backend_t cpu) 
         std::vector<float> first(n_elems), cur(n_elems);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
             if (r == 0) {
                 first = cur;
@@ -203,7 +206,7 @@ void test_moe_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu) {
         std::vector<float> first(n_embd), cur(n_embd);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(sum, cur.data(), 0, ggml_nbytes(sum));
             if (r == 0) {
                 first = cur;
@@ -265,7 +268,7 @@ void test_sibling_matvec(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtyp
         std::vector<float> first(nrows_a + nrows_b), cur(nrows_a + nrows_b);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(ma, cur.data(), 0, nrows_a * sizeof(float));
             ggml_backend_tensor_get(mb, cur.data() + nrows_a, 0, nrows_b * sizeof(float));
             if (r == 0) {
@@ -333,7 +336,7 @@ void test_mul_mat_id_glu(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtyp
         std::vector<float> first(nrows * n_used), cur(nrows * n_used);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
             if (r == 0) {
                 first = cur;
@@ -389,7 +392,7 @@ void test_native_dmmv(ggml_backend_t sycl, ggml_backend_t cpu, ggml_type wtype, 
         std::vector<float> first(nrows * n_tokens), cur(nrows * n_tokens);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(out, cur.data(), 0, ggml_nbytes(out));
             if (r == 0) {
                 first = cur;
@@ -507,7 +510,7 @@ void test_mul_mat_id_weighted_sum(ggml_backend_t sycl, ggml_backend_t cpu, ggml_
         std::vector<float> first(n_embd), cur(n_embd);
         det_diff = 0.0f;
         for (int r = 0; r < reps; ++r) {
-            ggml_backend_graph_compute(backend, gf);
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(sum, cur.data(), 0, ggml_nbytes(sum));
             if (r == 0) {
                 first = cur;

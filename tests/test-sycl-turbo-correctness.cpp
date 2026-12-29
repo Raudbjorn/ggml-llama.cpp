@@ -520,7 +520,13 @@ static void probe_set_rows_turbo(ggml_backend_t cpu, ggml_backend_t sycl,
         ggml_build_forward_expand(gf, out_cpu);
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx_cpu, cpu);
         set_inputs(ctx_cpu);
-        ggml_backend_graph_compute(cpu, gf);
+        if (ggml_backend_graph_compute(cpu, gf) != GGML_STATUS_SUCCESS) {
+            printf("  [FAIL] %s CPU graph computation failed\n", label);
+            g_failures++;
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx_cpu);
+            return;
+        }
         cpu_bytes.resize(ggml_nbytes(out_cpu));
         ggml_backend_tensor_get(out_cpu, cpu_bytes.data(), 0, cpu_bytes.size());
         ggml_backend_buffer_free(buf);
@@ -1464,7 +1470,7 @@ int main() {
             float k_scale = ggml_innerq_state_k_squared_scale(pass_key);
             // k_squared_scale == 1.0 iff k_should_be_one else != 1.0.
             int is_one = (k_scale == 1.0f) ? 1 : 0;
-            if (is_one != c.k_should_be_one) {
+            if (!std::isfinite(k_scale) || is_one != c.k_should_be_one) {
                 printf("   [8a] FAIL: %s expected k_one=%d, got k_scale=%f\n",
                        c.label, c.k_should_be_one, (double) k_scale);
                 ++k_scale_failures;
@@ -1522,7 +1528,7 @@ int main() {
             ggml_innerq_compute_k_squared_profile(probe_const.data(), n_probe, 128, scales);
             const float expected = 1.0f / std::sqrt(1.0f + c * c);
             for (int d = 0; d < 128; ++d) {
-                if (std::fabs(scales[d] - expected) > 1e-5f) {
+                if (!std::isfinite(scales[d]) || std::fabs(scales[d] - expected) > 1e-5f) {
                     printf("   [8b] FAIL: const-input probe scale[%d] = %f, expected %f\n",
                            d, (double) scales[d], (double) expected);
                     ++k2_failures;
@@ -1546,7 +1552,7 @@ int main() {
                 const double v1 = 0.05 * (127 - d);
                 const double ms = (v0 * v0 + v1 * v1) / 2.0;
                 const float expected = (float)(1.0 / std::sqrt(1.0 + ms));
-                if (std::fabs(scales[d] - expected) > 1e-4f) {
+                if (!std::isfinite(scales[d]) || std::fabs(scales[d] - expected) > 1e-4f) {
                     printf("   [8b] FAIL: per-position probe scale[%d] = %f, expected %f\n",
                            d, (double) scales[d], (double) expected);
                     ++k2_failures;
@@ -1648,12 +1654,12 @@ int main() {
                 for (int d = 0; d < 128; ++d) {
                     const float cpu = scales_cpu[d];
                     const float gpu = scales_sycl[d];
-                    if (std::fabs(cpu - expected) > 1e-5f) {
+                    if (!std::isfinite(cpu) || std::fabs(cpu - expected) > 1e-5f) {
                         printf("   [8c] FAIL: const-input d=%d cpu=%f, expected %f\n",
                                d, (double) cpu, (double) expected);
                         ++k3_failures;
                     }
-                    if (std::fabs(gpu - expected) > 1e-5f) {
+                    if (!std::isfinite(gpu) || std::fabs(gpu - expected) > 1e-5f) {
                         printf("   [8c] FAIL: const-input d=%d sycl=%f, expected %f\n",
                                d, (double) gpu, (double) expected);
                         ++k3_failures;
@@ -1673,7 +1679,8 @@ int main() {
                 ggml_innerq_compute_k_squared_profile(probe.data(), 2, 128, scales_cpu);
                 ggml_innerq_compute_k_squared_profile_sycl(probe.data(), 2, 128, scales_sycl);
                 for (int d = 0; d < 128; ++d) {
-                    if (std::fabs(scales_cpu[d] - scales_sycl[d]) > 1e-5f) {
+                    if (!std::isfinite(scales_cpu[d]) || !std::isfinite(scales_sycl[d]) ||
+                        std::fabs(scales_cpu[d] - scales_sycl[d]) > 1e-5f) {
                         printf("   [8c] FAIL: per-position d=%d cpu=%f sycl=%f (delta %g)\n",
                                d, (double) scales_cpu[d], (double) scales_sycl[d],
                                (double) std::fabs(scales_cpu[d] - scales_sycl[d]));

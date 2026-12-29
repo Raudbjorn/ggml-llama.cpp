@@ -200,7 +200,7 @@ static bool run_shape_phase(
         ggml_backend_tensor_get(out, out_host.data(), 0, n_elem * sizeof(float));
         for (size_t i = 0; i < n_elem; ++i) {
             const float expected = (a_host[i] + b_host[i]) * scale_val + b_host[i];
-            if (std::fabs(out_host[i] - expected) > 1e-4f) {
+            if (!std::isfinite(out_host[i]) || std::fabs(out_host[i] - expected) > 1e-4f) {
                 std::fprintf(stderr,
                              "FAIL: shape %lldx%lld iter %d idx %zu mismatch: got %f want %f\n",
                              (long long) n_cols, (long long) n_rows, iter, i, out_host[i], expected);

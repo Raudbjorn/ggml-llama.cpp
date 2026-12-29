@@ -47,7 +47,7 @@ int main() {
 
     std::vector<float> input_data(d * batch);
     for (size_t i = 0; i < input_data.size(); ++i) {
-        input_data[i] = static_cast<float>((i % 23) - 11) * 0.125f;
+        input_data[i] = (static_cast<float>(i % 23) - 11.0f) * 0.125f;
     }
     ggml_backend_tensor_set(input, input_data.data(), 0, input_data.size() * sizeof(float));
 
