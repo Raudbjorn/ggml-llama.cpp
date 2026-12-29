@@ -902,7 +902,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 // Block offsets are in blocks; iqs must be <= 126. The caller applies get_dm()
 // scaling; values remain in the rotated domain.
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    // 2-bit centroids, must match CENTROIDS_2BIT in ggml/src/ggml-turbo-quant.c
+    // 2-bit centroids, must match TURBO_CENTROIDS_2BIT in ggml/src/ggml-turbo-centroids.h
     const float centroids[4] = float[4](-0.133462, -0.039994, 0.039994, 0.133462);
 
     // iqs is the element index within the block (0..127), decode 2 consecutive elements
@@ -942,7 +942,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 // Block offsets are in blocks; iqs must be <= 126. The caller applies get_dm()
 // scaling; values remain in the rotated domain.
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    // 4-bit centroids, must match CENTROIDS_4BIT in ggml/src/ggml-turbo-quant.c
+    // 4-bit centroids, must match TURBO_CENTROIDS_4BIT in ggml/src/ggml-turbo-centroids.h
     const float centroids[16] = float[16](
         -0.241529, -0.182877, -0.143016, -0.111036,
         -0.083292, -0.058050, -0.034299, -0.011349,
@@ -992,7 +992,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 #if defined(DATA_A_TQ3_1S)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
     // TQ3_1S: 8-level Lloyd-Max centroids for N(0,1). ASYMMETRIC -- must match
-    // TQ3_0_CENTROIDS in ggml/src/ggml-turbo-quant.c byte for byte.
+    // TQ_CENTROIDS_3BIT in ggml/src/ggml-turbo-centroids.h byte for byte.
     const float centroids[8] = float[8](
         -1.996684, -1.291398, -0.740341, -0.247508,
          0.230106,  0.725222,  1.277503,  1.988943

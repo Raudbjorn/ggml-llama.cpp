@@ -7,8 +7,6 @@ class TestTurboTables(unittest.TestCase):
     def test_cpu_sycl_vulkan_centroids_agree(self):
         root = Path(__file__).resolve().parents[2] / "ggml" / "src"
         paths = [
-            "ggml-turbo-quant.c",
-            "ggml-sycl/turbo-quants.hpp",
             "ggml-vulkan/vulkan-shaders/copy_to_quant.comp",
             "ggml-vulkan/vulkan-shaders/dequant_turbo3_0.comp",
             "ggml-vulkan/vulkan-shaders/dequant_funcs.glsl",
@@ -16,17 +14,20 @@ class TestTurboTables(unittest.TestCase):
             "ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl",
         ]
         pattern = r"float\s+\w+\[8\]\s*=\s*(?:float\[8\])?[({]([^})]+)[})]"
-        expected = None
+
+        def values(text):
+            return [float(x) for x in re.findall(r"-?\d+\.\d+", text)]
+
+        # CPU and SYCL share this header; it holds the KV table, then the TQ3 weight table.
+        header = (root / "ggml-turbo-centroids.h").read_text()
+        kv, tq3 = map(values, re.findall(r"_CENTROIDS_3BIT_INIT((?:.*\\\n)+.*)", header))
+        self.assertEqual((len(kv), len(tq3)), (8, 8))
         for path in paths:
             with self.subTest(path=path):
-                tables = re.findall(pattern, (root / path).read_text())
-                self.assertGreaterEqual(len(tables), 1)
-                # Later eight-entry tables belong to the TQ3 weight format.
-                values = [float(x) for x in re.findall(r"-?\d+\.\d+", tables[0])]
-                self.assertEqual(len(values), 8)
-                if expected is None:
-                    expected = values
-                self.assertEqual(values, expected)
+                tables = [values(t) for t in re.findall(pattern, (root / path).read_text())]
+                self.assertIn(kv, tables)
+                for table in tables:
+                    self.assertIn(table, (kv, tq3))
 
 
 if __name__ == "__main__":

@@ -310,7 +310,7 @@ Gate: `v->type == GGML_TYPE_TURBO{2,3,4}_0`. Three call sites: standard KV, K-on
 | `ggml-sycl/fattn-common.hpp` | Shared FA: `vec_dot_KQ`, `dequantize_V` dispatch (53KB) |
 | `ggml-sycl/fattn-vec.hpp` | VEC kernel: register-tile, nthreads, reductions (29KB) |
 | `ggml-sycl/fattn-tile.hpp` | TILE kernel: SLM, barrier per KV iter (57KB) |
-| `ggml-sycl/turbo-quants.hpp` | Device centroid tables, dequant/quantize helpers |
+| `ggml-sycl/turbo-quants.hpp` | Device dequant/quantize helpers (shared tables in `ggml-turbo-centroids.h`) |
 | `ggml-sycl/turbo-wht.cpp` | WHT kernel: forward/inverse, group 32/64/128 |
 | `ggml-sycl/set_rows.cpp` | SET_ROWS turbo quantize dispatch (:428-454) |
 | `ggml-sycl/innerq.cpp` | K-squared profile kernel + C fallback |
@@ -322,7 +322,7 @@ Gate: `v->type == GGML_TYPE_TURBO{2,3,4}_0`. Three call sites: standard KV, K-on
 | ------ | ------ |
 | `src/llama-graph.cpp` | WHT wiring around `build_attn_mha()` |
 | `src/llama-kv-cache.cpp` | Auto-asymmetric, layer-adaptive, zero-padding, rotation init |
-| `ggml/src/ggml-turbo-quant.c` | CPU reference: centroids, WHT, quantize/dequantize |
+| `ggml/src/ggml-turbo-quant.c` | CPU reference: WHT, quantize/dequantize (shared tables in `ggml-turbo-centroids.h`) |
 | `ggml/src/ggml-innerq.c` | InnerQ host policy: decide, k_squared_scale, recovery |
 | `ggml/src/ggml-common.h` | Block layouts + static_asserts (:260-343) |
 

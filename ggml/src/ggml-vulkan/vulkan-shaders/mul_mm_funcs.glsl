@@ -437,7 +437,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     const uint ib  = idx / 4u;   // 4 groups of 8 per 32-element block
     const uint iqs = idx & 3u;   // which 3-byte group
 
-    // ASYMMETRIC -- must match TQ3_0_CENTROIDS in ggml-turbo-quant.c
+    // ASYMMETRIC -- must match TQ_CENTROIDS_3BIT in ggml/src/ggml-turbo-centroids.h
     // byte for byte, and dequant_funcs.glsl / dequant_tq3_1s.comp.
     const float centroids[8] = float[8](
         -1.996684, -1.291398, -0.740341, -0.247508,

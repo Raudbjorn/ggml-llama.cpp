@@ -8,14 +8,14 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // Lloyd-Max centroids for TQ3_1S (3-bit, 8 levels) -- N(0, 1) optimal.
 // These are ASYMMETRIC (unlike TQ4's mirrored table); they must match
-// TQ3_0_CENTROIDS in ggml/src/ggml-turbo-quant.c byte for byte.
+// TQ_CENTROIDS_3BIT in ggml/src/ggml-turbo-centroids.h byte for byte.
 const float TQ3_CENTROIDS[8] = float[8](
     -1.996684, -1.291398, -0.740341, -0.247508,
      0.230106,  0.725222,  1.277503,  1.988943
 );
 
 // WHT sign pattern for 32-element blocks (shared by TQ3 and TQ4);
-// TQ3_0_SIGNS in ggml-turbo-quant.c, TQ_WEIGHT_SIGNS in turbo-quant.cuh.
+// TQ_SIGNS in ggml/src/ggml-turbo-centroids.h, TQ_WEIGHT_SIGNS in turbo-quant.cuh.
 const float TQ3_SIGNS[32] = float[32](
     +1.0, -1.0, +1.0, -1.0, +1.0, +1.0, -1.0, +1.0,
     -1.0, -1.0, +1.0, -1.0, +1.0, +1.0, -1.0, +1.0,

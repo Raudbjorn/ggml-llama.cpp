@@ -44,7 +44,7 @@ See [docs/backend/SYCL.md](../../../docs/backend/SYCL.md) for build recipes, run
 - `fattn-mkl.{hpp,cpp}`, `fattn-onednn.{hpp,cpp}`: oneMKL online-softmax and oneDNN FA paths.
 - `fattn-sparse.{hpp,cpp}`, `fattn-grf.hpp`: sparse FA and 256-GRF variant policy.
 - `template-instances/`: pre-compiled explicit instantiations for `fattn-vec` and `fattn-tile` (gated by `GGML_SYCL_FA_ALL_QUANTS` and `GGML_SYCL_TURBO_QUANT`).
-- `turbo-quants.hpp`, `turbo-wht.{hpp,cpp}`, `innerq.cpp`: TurboQuant device centroid tables, `GGML_OP_TURBO_WHT` butterfly kernels, and InnerQ calibration helper.
+- `turbo-quants.hpp`, `turbo-wht.{hpp,cpp}`, `innerq.cpp`: TurboQuant device quantize/dequantize helpers (shared tables in `../ggml-turbo-centroids.h`), `GGML_OP_TURBO_WHT` butterfly kernels, and InnerQ calibration helper.
 
 ### Fusions, MoE, and Recurrent / SSM / GDN Ops
 - `fusion.{hpp,cpp}`, `graph-topology.hpp`: subgraph fusability checks (`ggml_sycl_can_fuse`) and graph topology tracking.
